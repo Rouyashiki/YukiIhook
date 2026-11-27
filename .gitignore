@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Rouyashiki <https://rouyashiki.org>
+
+# Build artifacts and local evidence
+out/
+build*/
+.cache/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.d
+*.pch
+*.gch
+*.ko
+*.mod
+*.mod.c
+*.symvers
+*.order
+
+# Local agent instructions and tools
+AGENTS.md
+CLAUDE.md
+.claude/
+__pycache__/
+*.py[cod]
