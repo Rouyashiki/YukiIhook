@@ -13,6 +13,7 @@ set(YUKIIHOOK_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/../src/runtime/sync.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/runtime/quiesce.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/runtime/patch_backend.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/runtime/fork.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/runtime/pool.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/runtime/arm32_deflector.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/runtime/trap_dispatch.cpp"
@@ -24,8 +25,18 @@ set(YUKIIHOOK_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/../src/elf/insn_decode.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/elf/pattern_scan.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/unwind/backtracer.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/unwind/backtrace_bridge.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/arch/arm64_reloc.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/arch/arm32_reloc.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/arch/arm64_dispatch.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/arch/arm32_dispatch.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/engine/thread_table.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/engine/proxy_dispatch.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/engine/hook_install.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/engine/hook_lifecycle.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/engine/chain_hook.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/engine/listener.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/engine/slot_interceptor.cpp"
 )
 
 set(YUKIIHOOK_COMPILE_DEFINITIONS)

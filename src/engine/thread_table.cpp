@@ -1,0 +1,3450 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Rouyashiki <https://rouyashiki.org>
+
+#include <pthread.h>
+
+#include "engine/internal_state.hpp"
+#include "internal/backtracer.hpp"
+#include "internal/fork_guard.hpp"
+#include "internal/zero_tls.hpp"
+
+#pragma GCC visibility push(hidden)
+
+namespace yukiihook::detail::engine_internal {
+
+arena::InternalMutex g_tx_mutex{};
+std::atomic<pid_t> g_tx_mutex_owner_tid{0};
+
+constexpr pid_t kReclaimingTid = static_cast<pid_t>(-1);
+constexpr pid_t kInitializingTid = static_cast<pid_t>(-2);
+EngineThreadTable g_thread_table{};
+std::atomic<uint64_t> g_next_slot_cookie{0ULL};
+
+struct FastThreadSlotCacheEntry {
+  std::atomic<uint64_t> cookie{0ULL};
+  std::atomic<uint64_t> starttime{0ULL};
+  std::atomic<uintptr_t> tp{0U};
+  std::atomic<EngineThreadSlot*> slot{nullptr};
+  std::atomic<uint32_t> pid{0U};
+  std::atomic<pid_t> tid{0};
+  std::atomic<uint32_t> verify_tick{0U};
+};
+constexpr size_t kFastSlotCacheCap = 128U;
+FastThreadSlotCacheEntry g_fast_slot_cache[kFastSlotCacheCap]{};
+
+struct InitializingTidTable {
+  static constexpr size_t kCap = 64U;
+  std::atomic<pid_t> tids[kCap]{};
+
+  [[nodiscard]] bool contains(pid_t self) const noexcept {
+    if (self <= 0) return false;
+    const size_t base = (static_cast<size_t>(self) * 2654435761U) & (kCap - 1U);
+    for (size_t i = 0U; i != kCap; ++i) {
+      if (tids[(base + i) & (kCap - 1U)].load(std::memory_order_acquire) == self) return true;
+    }
+    return false;
+  }
+
+  [[nodiscard]] size_t enter(pid_t self) noexcept {
+    if (self <= 0) return kCap;
+    const size_t base = (static_cast<size_t>(self) * 2654435761U) & (kCap - 1U);
+    for (size_t i = 0U; i != kCap; ++i) {
+      const size_t idx = (base + i) & (kCap - 1U);
+      pid_t expected = 0;
+      if (tids[idx].compare_exchange_strong(expected, self, std::memory_order_acq_rel,
+                                            std::memory_order_relaxed)) {
+        return idx;
+      }
+      if (expected == self) return kCap;
+    }
+    return kCap;
+  }
+
+  void leave(size_t idx, pid_t self) noexcept {
+    if (idx < kCap) {
+      pid_t expected = self;
+      (void)tids[idx].compare_exchange_strong(expected, 0, std::memory_order_release,
+                                              std::memory_order_relaxed);
+    }
+  }
+
+  void reset_after_fork() noexcept {
+    for (size_t i = 0U; i != kCap; ++i) {
+      tids[i].store(0, std::memory_order_release);
+    }
+  }
+} g_initializing_tids{};
+
+class ScopedInitializingTid {
+ public:
+  explicit ScopedInitializingTid(pid_t self) noexcept
+      : self_(self), idx_(g_initializing_tids.enter(self)) {}
+  ScopedInitializingTid(const ScopedInitializingTid&) = delete;
+  ScopedInitializingTid& operator=(const ScopedInitializingTid&) = delete;
+  ~ScopedInitializingTid() noexcept { g_initializing_tids.leave(idx_, self_); }
+
+ private:
+  pid_t self_ = 0;
+  size_t idx_ = InitializingTidTable::kCap;
+};
+
+[[nodiscard]] inline size_t fast_cache_index(uintptr_t tp, pid_t tid) noexcept {
+  uint64_t x = tp != 0U ? static_cast<uint64_t>(tp) : static_cast<uint64_t>(tid);
+  x ^= x >> 33U;
+  x *= 0xff51afd7ed558ccdULL;
+  x ^= x >> 33U;
+  return static_cast<size_t>(x) & (kFastSlotCacheCap - 1U);
+}
+
+[[nodiscard]] inline bool is_inline_thread_slot(const EngineThreadSlot* slot) noexcept {
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(slot);
+  const uintptr_t lo = reinterpret_cast<uintptr_t>(&g_thread_table.inline_slots[0]);
+  const uintptr_t hi =
+      reinterpret_cast<uintptr_t>(&g_thread_table.inline_slots[EngineThreadTable::kInlineCap]);
+  return addr >= lo && addr < hi;
+}
+
+#if YUKIIHOOK_ENABLE_PTHREAD_TSD
+std::atomic<uint32_t> g_fast_slot_tls_key_state{0U};  // 0: uninit, 1: init, 2: ready, 3: failed
+pthread_key_t g_fast_slot_tls_key{};
+#endif
+
+[[nodiscard]] inline bool current_thread_on_altstack() noexcept {
+  stack_t alt{};
+  return raw_sys::sys_sigaltstack(nullptr, &alt) == 0 && (alt.ss_flags & SS_ONSTACK) != 0;
+}
+
+[[nodiscard]] inline bool ensure_fast_slot_tls_key_ready() noexcept {
+#if YUKIIHOOK_ENABLE_PTHREAD_TSD
+  const uint32_t st = g_fast_slot_tls_key_state.load(std::memory_order_acquire);
+  if (st == 2U) return true;
+  if (st != 0U) return false;
+  if (current_thread_on_altstack() || arena::is_locked_by_current_thread()) return false;
+  uint32_t expected = 0U;
+  if (!g_fast_slot_tls_key_state.compare_exchange_strong(expected, 1U, std::memory_order_acq_rel)) {
+    return expected == 2U;
+  }
+  // Null destructor avoids dlclose hazards when libyukiihook.a is statically linked into a DSO,
+  // while libc zero-initialization on pthread_create guarantees recycled (tid, tp) threads always
+  // start with pthread_getspecific() == nullptr and miss the fast cache on first use.
+  if (pthread_key_create(&g_fast_slot_tls_key, nullptr) == 0) {
+    g_fast_slot_tls_key_state.store(2U, std::memory_order_release);
+    return true;
+  }
+  g_fast_slot_tls_key_state.store(3U, std::memory_order_release);
+#endif
+  return false;
+}
+
+[[nodiscard]] inline bool fast_slot_tls_key_is_ready() noexcept {
+#if YUKIIHOOK_ENABLE_PTHREAD_TSD
+  return g_fast_slot_tls_key_state.load(std::memory_order_acquire) == 2U;
+#else
+  return false;
+#endif
+}
+
+[[nodiscard]] inline void* get_fast_slot_tls_specific() noexcept {
+#if YUKIIHOOK_ENABLE_PTHREAD_TSD
+  return pthread_getspecific(g_fast_slot_tls_key);
+#else
+  return nullptr;
+#endif
+}
+
+[[nodiscard]] inline bool set_fast_slot_tls_specific(void* val) noexcept {
+#if YUKIIHOOK_ENABLE_PTHREAD_TSD
+  return pthread_setspecific(g_fast_slot_tls_key, val) == 0;
+#else
+  (void)val;
+  return false;
+#endif
+}
+
+std::atomic<uintptr_t> g_tls_probe_active_tps[64]{};
+
+struct ScopedTlsProbeGuard {
+  size_t slot_idx = 64U;
+  uintptr_t tp = 0U;
+  bool entered = false;
+
+  explicit ScopedTlsProbeGuard(uintptr_t cur_tp) noexcept : tp(cur_tp) {
+    if (cur_tp == 0U) return;
+    const size_t base = (static_cast<size_t>(cur_tp >> 4U) * 2654435761U) & 63U;
+    for (size_t i = 0U; i != 64U; ++i) {
+      if (g_tls_probe_active_tps[(base + i) & 63U].load(std::memory_order_acquire) == cur_tp) {
+        return;  // Already inside pthread_getspecific/setspecific on this thread (hooked).
+      }
+    }
+    for (size_t i = 0U; i != 64U; ++i) {
+      const size_t idx = (base + i) & 63U;
+      uintptr_t expected = 0U;
+      if (g_tls_probe_active_tps[idx].compare_exchange_strong(
+              expected, cur_tp, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        slot_idx = idx;
+        entered = true;
+        return;
+      }
+      if (expected == cur_tp) return;
+    }
+  }
+
+  ~ScopedTlsProbeGuard() noexcept {
+    if (entered && slot_idx < 64U) {
+      g_tls_probe_active_tps[slot_idx].store(0U, std::memory_order_release);
+    }
+  }
+};
+
+#if defined(__aarch64__) || defined(__arm__)
+constexpr size_t kErrnoProbeCap = 256U;
+std::atomic<uint32_t> g_errno_probe_active_count{0U};
+std::atomic<uintptr_t> g_errno_probe_active_keys[kErrnoProbeCap]{};
+
+[[nodiscard]] inline uintptr_t current_errno_probe_key() noexcept {
+  const uintptr_t tp = zero_tls::hw_thread_tp();
+  if (tp != 0U) return tp;
+  const pid_t tid = raw_sys::sys_gettid();
+  return tid > 0 ? static_cast<uintptr_t>(tid) : uintptr_t{1U};
+}
+
+struct ScopedErrnoAccessGuard {
+  EngineThreadSlot* bound_slot = nullptr;
+  size_t slot_idx = kErrnoProbeCap;
+  bool entered = false;
+
+  ScopedErrnoAccessGuard() noexcept {
+    if (EngineThreadSlot* ts = find_current_thread_slot(true)) {
+      bound_slot = ts;
+      ts->errno_access_depth.fetch_add(1U, std::memory_order_acq_rel);
+      g_errno_probe_active_count.fetch_add(1U, std::memory_order_acq_rel);
+      entered = true;
+      return;
+    }
+    const uintptr_t key = current_errno_probe_key();
+    const size_t base = (static_cast<size_t>(key >> 4U) * 2654435761U) & (kErrnoProbeCap - 1U);
+    for (size_t i = 0U; i != kErrnoProbeCap; ++i) {
+      if (g_errno_probe_active_keys[(base + i) & (kErrnoProbeCap - 1U)].load(
+              std::memory_order_acquire) == key) {
+        return;
+      }
+    }
+    for (size_t i = 0U; i != kErrnoProbeCap; ++i) {
+      const size_t idx = (base + i) & (kErrnoProbeCap - 1U);
+      uintptr_t expected = 0U;
+      if (g_errno_probe_active_keys[idx].compare_exchange_strong(
+              expected, key, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        g_errno_probe_active_count.fetch_add(1U, std::memory_order_acq_rel);
+        slot_idx = idx;
+        entered = true;
+        return;
+      }
+      if (expected == key) return;
+    }
+  }
+
+  ~ScopedErrnoAccessGuard() noexcept {
+    if (!entered) return;
+    if (bound_slot != nullptr) {
+      bound_slot->errno_access_depth.fetch_sub(1U, std::memory_order_release);
+      g_errno_probe_active_count.fetch_sub(1U, std::memory_order_release);
+    } else if (slot_idx < kErrnoProbeCap) {
+      g_errno_probe_active_keys[slot_idx].store(0U, std::memory_order_release);
+      g_errno_probe_active_count.fetch_sub(1U, std::memory_order_release);
+    }
+  }
+};
+
+bool in_internal_errno_access() noexcept {
+  if (g_errno_probe_active_count.load(std::memory_order_acquire) == 0U) return false;
+  if (const EngineThreadSlot* ts = find_current_thread_slot(true)) {
+    if (ts->errno_access_depth.load(std::memory_order_acquire) != 0U) return true;
+  }
+  const uintptr_t key = current_errno_probe_key();
+  const size_t base = (static_cast<size_t>(key >> 4U) * 2654435761U) & (kErrnoProbeCap - 1U);
+  for (size_t i = 0U; i != kErrnoProbeCap; ++i) {
+    if (g_errno_probe_active_keys[(base + i) & (kErrnoProbeCap - 1U)].load(
+            std::memory_order_acquire) == key) {
+      return true;
+    }
+  }
+  return false;
+}
+
+int read_errno_no_recurse() noexcept {
+  if (in_internal_errno_access()) return 0;
+  ScopedErrnoAccessGuard guard;
+  if (!guard.entered) return 0;
+  return errno;
+}
+
+void write_errno_no_recurse(int err_val) noexcept {
+  if (in_internal_errno_access()) return;
+  ScopedErrnoAccessGuard guard;
+  if (!guard.entered) return;
+  errno = err_val;
+}
+#endif
+
+inline void publish_fast_slot_cache(uintptr_t tp, uint32_t pid, pid_t tid, uint64_t cookie,
+                                    uint64_t starttime, EngineThreadSlot* slot,
+                                    bool allow_pthread_tls = true) noexcept {
+  // Never cache overflow EngineThreadSegment pointers: segments can be munmap()'d upon reclaim.
+  if (!is_inline_thread_slot(slot)) return;
+  if (allow_pthread_tls && !current_thread_on_altstack()) {
+    ScopedTlsProbeGuard tls_guard(tp);
+    if (tls_guard.entered && ensure_fast_slot_tls_key_ready()) {
+      if (set_fast_slot_tls_specific(slot)) {
+        slot->tls_key_bound.store(true, std::memory_order_release);
+      }
+    }
+  }
+  FastThreadSlotCacheEntry& e = g_fast_slot_cache[fast_cache_index(tp, tid)];
+  e.tp.store(0U, std::memory_order_release);
+  e.slot.store(slot, std::memory_order_relaxed);
+  e.cookie.store(cookie, std::memory_order_relaxed);
+  e.starttime.store(starttime, std::memory_order_relaxed);
+  e.tid.store(tid, std::memory_order_relaxed);
+  e.pid.store(pid, std::memory_order_relaxed);
+  e.verify_tick.store(0U, std::memory_order_relaxed);
+  e.tp.store(tp, std::memory_order_release);
+}
+
+inline void invalidate_fast_slot_cache_for_slot(const EngineThreadSlot* slot) noexcept {
+  if (!is_inline_thread_slot(slot)) return;
+  for (size_t i = 0U; i != kFastSlotCacheCap; ++i) {
+    if (g_fast_slot_cache[i].slot.load(std::memory_order_acquire) == slot) {
+      g_fast_slot_cache[i].tp.store(0U, std::memory_order_release);
+      g_fast_slot_cache[i].starttime.store(0ULL, std::memory_order_relaxed);
+      g_fast_slot_cache[i].slot.store(nullptr, std::memory_order_release);
+    }
+  }
+}
+
+inline void clear_all_fast_slot_caches() noexcept {
+  for (size_t i = 0U; i != kFastSlotCacheCap; ++i) {
+    g_fast_slot_cache[i].tp.store(0U, std::memory_order_relaxed);
+    g_fast_slot_cache[i].pid.store(0U, std::memory_order_relaxed);
+    g_fast_slot_cache[i].tid.store(0, std::memory_order_relaxed);
+    g_fast_slot_cache[i].cookie.store(0ULL, std::memory_order_relaxed);
+    g_fast_slot_cache[i].starttime.store(0ULL, std::memory_order_relaxed);
+    g_fast_slot_cache[i].verify_tick.store(0U, std::memory_order_relaxed);
+    g_fast_slot_cache[i].slot.store(nullptr, std::memory_order_release);
+  }
+}
+#if defined(__aarch64__) || defined(__arm__)
+void* g_post_fork_dead_listener_overflows = nullptr;
+ActiveDispatchOverflowChunk* g_post_fork_dead_dispatch_chunks = nullptr;
+#endif
+ActiveInvocationOverflowNode* g_post_fork_dead_inv_overflows = nullptr;
+SuspendedTxOverflowNode* g_post_fork_dead_suspended_tx_overflows = nullptr;
+
+[[nodiscard]] uint64_t query_tid_starttime(pid_t pid, pid_t tid) noexcept {
+  if (pid <= 0 || tid <= 0) return 0ULL;
+  char path[64]{};
+  size_t pos = 0U;
+  auto append_str = [&](const char* s) noexcept {
+    while (*s != '\0' && pos + 1U < sizeof(path)) path[pos++] = *s++;
+  };
+  auto append_uint = [&](uint64_t v) noexcept {
+    char rev[24]{};
+    size_t n = 0U;
+    do {
+      rev[n++] = static_cast<char>('0' + (v % 10ULL));
+      v /= 10ULL;
+    } while (v != 0ULL && n < sizeof(rev));
+    while (n != 0U && pos + 1U < sizeof(path)) path[pos++] = rev[--n];
+  };
+  append_str("/proc/");
+  append_uint(static_cast<uint64_t>(pid));
+  append_str("/task/");
+  append_uint(static_cast<uint64_t>(tid));
+  append_str("/stat");
+  path[pos] = '\0';
+
+  const int fd = raw_sys::sys_openat_ro(path);
+  if (fd < 0) return 0ULL;
+  char buf[512];
+  raw_sys::raw_zero_bytes(buf, sizeof(buf));
+  const ssize_t n = raw_sys::sys_read(fd, buf, sizeof(buf) - 1U);
+  (void)raw_sys::sys_close(fd);
+  if (n <= 0) return 0ULL;
+  buf[n] = '\0';
+  const char* rparen = raw_sys::raw_find_last_char(buf, static_cast<size_t>(n), ')');
+  if (rparen == nullptr || rparen[1] != ' ') return 0ULL;
+  const char* p = rparen + 2;
+  // Field 3 is state; field 22 is starttime -> skip 19 space-delimited fields.
+  for (unsigned field = 3U; field < 22U; ++field) {
+    while (*p != '\0' && *p != ' ') ++p;
+    while (*p == ' ') ++p;
+    if (*p == '\0') return 0ULL;
+  }
+  uint64_t val = 0ULL;
+  bool any = false;
+  while (*p >= '0' && *p <= '9') {
+    val = (val * 10ULL) + static_cast<uint64_t>(*p - '0');
+    any = true;
+    ++p;
+  }
+  return any ? val : 0ULL;
+}
+
+[[nodiscard]] bool thread_slot_owner_dead_or_recycled(pid_t pid, pid_t tid,
+                                                      const EngineThreadSlot& slot) noexcept {
+  if (!quiesce_detail::tid_alive(pid, tid)) return true;
+  const uint64_t recorded = slot.owner_starttime.load(std::memory_order_acquire);
+  if (recorded == 0ULL) return false;
+  const uint64_t cur_start = query_tid_starttime(pid, tid);
+  return cur_start != 0ULL && cur_start != recorded;
+}
+
+#if defined(__aarch64__) || defined(__arm__)
+inline void release_dispatch_frame_pins(const ActiveDispatchFrame& d) noexcept {
+  if (d.inst_rec != nullptr) {
+    d.inst_rec->active_calls.fetch_sub(1U, std::memory_order_release);
+  }
+  if (d.enter_only_hub != nullptr) {
+    if (d.enter_only_hub->chain_pin != nullptr) {
+      d.enter_only_hub->chain_pin->active_calls.fetch_sub(1U, std::memory_order_release);
+    }
+    d.enter_only_hub->active_calls.fetch_sub(1U, std::memory_order_release);
+  }
+}
+
+inline void free_dispatch_frame_heaps(const ActiveDispatchFrame& d) noexcept {
+  if (d.leave_overflow_slots != nullptr) arena::free_bytes(d.leave_overflow_slots);
+  if (d.enter_snap_heap != nullptr) arena::free_bytes(d.enter_snap_heap);
+  if (d.enter_leave_heap != nullptr) arena::free_bytes(d.enter_leave_heap);
+}
+
+template <typename DeferFn>
+inline void defer_dispatch_frame_heaps(ActiveDispatchFrame& d, DeferFn&& defer_fn) noexcept {
+  defer_fn(d.leave_overflow_slots);
+  d.leave_overflow_slots = nullptr;
+  defer_fn(d.enter_snap_heap);
+  d.enter_snap_heap = nullptr;
+  defer_fn(d.enter_leave_heap);
+  d.enter_leave_heap = nullptr;
+}
+#endif
+
+inline void reset_slot_runtime_fields(EngineThreadSlot& slot) noexcept {
+  slot.hook_ctx = {};
+  slot.active_inv_stack.depth = 0U;
+  slot.ignore_depth = 0U;
+  slot.active_dispatch_depth = 0U;
+  slot.stack_vma_lo = 0U;
+  slot.stack_vma_hi = 0U;
+  slot.bypassed_thunk_target = 0U;
+  slot.bypassed_thunk_sp = 0U;
+  slot.bypassed_thunk_lr = 0U;
+  slot.next_shadow_seq = 0ULL;
+#if defined(__arm__)
+  slot.ehabi_phase1_ucbp = 0U;
+  slot.ehabi_phase1_sp = 0U;
+  slot.ehabi_phase1_expected_pc = 0U;
+  slot.ehabi_phase1_max_seq = 0ULL;
+#endif
+  slot.owner_pid.store(0U, std::memory_order_relaxed);
+  slot.owner_tp.store(0U, std::memory_order_relaxed);
+  slot.owner_cookie.store(0ULL, std::memory_order_relaxed);
+  slot.owner_starttime.store(0ULL, std::memory_order_relaxed);
+}
+
+[[nodiscard]] TxBatchList::Chunk* reset_abandoned_thread_slot(EngineThreadSlot& slot,
+                                                              bool* had_tx_out = nullptr) noexcept {
+  if (had_tx_out != nullptr) *had_tx_out = false;
+#if defined(__aarch64__)
+  if (slot.deferred_a64_unwind_slot_plus1 != 0U) {
+    release_a64_unwind_slot_bit(static_cast<int32_t>(slot.deferred_a64_unwind_slot_plus1 - 1U));
+    slot.deferred_a64_unwind_slot_plus1 = 0U;
+  }
+#endif
+#if defined(__aarch64__) || defined(__arm__)
+  while (slot.proxy_stack.depth != 0U) {
+    const ProxyShadowFrame frame = slot.proxy_stack.frames[--slot.proxy_stack.depth];
+#if defined(__aarch64__)
+    release_a64_unwind_slot_bit(frame.unwind_slot);
+    if (frame.full_sve) dec_a64_full_sve_exits();
+#endif
+    if (frame.record != nullptr) {
+      if (frame.record->chain_pin != nullptr) {
+        frame.record->chain_pin->active_calls.fetch_sub(1U, std::memory_order_release);
+      }
+      frame.record->active_calls.fetch_sub(1U, std::memory_order_release);
+    }
+  }
+  if (void* p_ext = slot.proxy_stack.detach_ext_raw()) {
+    arena::free_bytes(p_ext);
+  }
+  while (slot.listener_stack.depth != 0U) {
+    ListenerShadowFrame frame = slot.listener_stack.frames[--slot.listener_stack.depth];
+    slot.listener_stack.frames[slot.listener_stack.depth].overflow_slots = nullptr;
+    free_listener_frame_overflow(frame);
+#if defined(__aarch64__)
+    release_a64_unwind_slot_bit(frame.unwind_slot);
+    if (frame.full_sve) dec_a64_full_sve_exits();
+#endif
+    if (frame.hub != nullptr) {
+      if (frame.hub->chain_pin != nullptr) {
+        frame.hub->chain_pin->active_calls.fetch_sub(1U, std::memory_order_release);
+      }
+      frame.hub->active_calls.fetch_sub(1U, std::memory_order_release);
+    }
+  }
+  if (void* l_ext = slot.listener_stack.detach_ext_raw()) {
+    arena::free_bytes(l_ext);
+  }
+  while (ActiveDispatchOverflowChunk* top = slot.dispatch_stack.overflow_top) {
+    while (top->count != 0U) {
+      const ActiveDispatchFrame d = top->frames[--top->count];
+      release_dispatch_frame_pins(d);
+      free_dispatch_frame_heaps(d);
+    }
+    slot.dispatch_stack.overflow_top = top->prev;
+    arena::free_obj(top);
+  }
+  while (slot.dispatch_stack.depth != 0U) {
+    const ActiveDispatchFrame d = slot.dispatch_stack.frames[--slot.dispatch_stack.depth];
+    release_dispatch_frame_pins(d);
+    free_dispatch_frame_heaps(d);
+  }
+  slot.dispatch_stack.pushed_depth = 0U;
+  slot.dispatch_stack.failed_push_count = 0U;
+#endif
+  TxBatchList::Chunk* c = nullptr;
+  {
+    const pid_t self_tid = raw_sys::sys_gettid();
+    const bool tx_already_held =
+        (self_tid > 0 && g_tx_mutex_owner_tid.load(std::memory_order_acquire) == self_tid);
+    if (!tx_already_held) {
+      g_tx_mutex.lock();
+      g_tx_mutex_owner_tid.store(self_tid, std::memory_order_release);
+    }
+    if (had_tx_out != nullptr &&
+        (slot.tx.depth != 0U || slot.tx.head != nullptr || slot.suspended_tx_count != 0U ||
+         slot.suspended_tx_overflow != nullptr)) {
+      *had_tx_out = true;
+    }
+    TxBatchList::Chunk* tail = nullptr;
+    auto append_list = [&](TxBatchList& list) noexcept {
+      if (list.head != nullptr) {
+        if (c == nullptr) {
+          c = list.head;
+        } else if (tail != nullptr) {
+          tail->next = list.head;
+        }
+        for (TxBatchList::Chunk* it = list.head; it != nullptr; it = it->next) {
+          tail = it;
+        }
+      }
+      list = {};
+    };
+    SuspendedTxOverflowNode* dead_ov_list = slot.suspended_tx_overflow;
+    slot.suspended_tx_overflow = nullptr;
+    for (SuspendedTxOverflowNode* ov = dead_ov_list; ov != nullptr; ov = ov->next) {
+      append_list(ov->tx);
+    }
+    for (uint32_t s = 0U; s < slot.suspended_tx_count && s < EngineThreadSlot::kMaxSuspendedTx;
+         ++s) {
+      append_list(slot.suspended_tx[s]);
+    }
+    slot.suspended_tx_count = 0U;
+    append_list(slot.tx);
+    if (!tx_already_held) {
+      g_tx_mutex_owner_tid.store(0, std::memory_order_release);
+      g_tx_mutex.unlock();
+    }
+    while (dead_ov_list != nullptr) {
+      SuspendedTxOverflowNode* next_ov = dead_ov_list->next;
+      free_suspended_tx_overflow_node(dead_ov_list);
+      dead_ov_list = next_ov;
+    }
+  }
+  slot.tls_key_bound.store(false, std::memory_order_release);
+  while (ActiveInvocationOverflowNode* ov = slot.active_inv_stack.overflow_top) {
+    slot.active_inv_stack.overflow_top = ov->prev;
+    if (ov->frame.listener_node != nullptr) {
+      ov->frame.listener_node->active_callbacks.fetch_sub(1U, std::memory_order_release);
+    }
+    arena::free_obj(ov);
+  }
+  while (slot.active_inv_stack.depth != 0U) {
+    const uint32_t idx = slot.active_inv_stack.depth - 1U;
+    const ActiveInvocationFrame inv_f = slot.active_inv_stack.frames[idx];
+    slot.active_inv_stack.frames[idx] = {};
+    slot.active_inv_stack.depth = idx;
+    if (inv_f.listener_node != nullptr) {
+      inv_f.listener_node->active_callbacks.fetch_sub(1U, std::memory_order_release);
+    }
+  }
+  slot.errno_access_depth.store(0U, std::memory_order_relaxed);
+  slot.shadow_mut_tid.store(0, std::memory_order_release);
+  reset_slot_runtime_fields(slot);
+  return c;
+}
+
+void bind_slot_to_current_thread(EngineThreadSlot& slot, pid_t self,
+                                 bool allow_pthread_tls = true) noexcept {
+  invalidate_fast_slot_cache_for_slot(&slot);
+  const pid_t raw_pid = raw_sys::sys_getpid();
+  const uint32_t cur_pid = raw_pid > 0 ? static_cast<uint32_t>(raw_pid) : 1U;
+  const uintptr_t tp = zero_tls::hw_thread_tp();
+  const uint64_t cur_start = query_tid_starttime(raw_pid, self);
+  uint64_t cookie = g_next_slot_cookie.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+  if (cookie == 0ULL) {
+    cookie = g_next_slot_cookie.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+  }
+  slot.tls_key_bound.store(false, std::memory_order_relaxed);
+  slot.owner_pid.store(cur_pid, std::memory_order_relaxed);
+  slot.owner_tp.store(tp, std::memory_order_relaxed);
+  slot.owner_starttime.store(cur_start, std::memory_order_release);
+  slot.owner_cookie.store(cookie, std::memory_order_release);
+  publish_fast_slot_cache(tp, cur_pid, self, cookie, cur_start, &slot, allow_pthread_tls);
+}
+
+[[nodiscard]] bool verify_slot_not_recycled(EngineThreadSlot& slot, pid_t self,
+                                            uint64_t observed_state,
+                                            bool non_blocking = false) noexcept {
+  const pid_t raw_pid = raw_sys::sys_getpid();
+  const uint32_t cur_pid = raw_pid > 0 ? static_cast<uint32_t>(raw_pid) : 1U;
+  const uintptr_t tp = zero_tls::hw_thread_tp();
+  const uint32_t slot_pid = slot.owner_pid.load(std::memory_order_acquire);
+  const uintptr_t slot_tp = slot.owner_tp.load(std::memory_order_acquire);
+  const uint64_t slot_cookie = slot.owner_cookie.load(std::memory_order_acquire);
+  const uint64_t recorded_start = slot.owner_starttime.load(std::memory_order_acquire);
+  const uint64_t cur_start = query_tid_starttime(raw_pid, self);
+  const bool same_pid = (slot_pid == 0U || slot_pid == cur_pid);
+  const bool recycled_by_tp = (same_pid && tp != 0U && slot_tp != 0U && slot_tp != tp);
+  const bool recycled_by_time =
+      (same_pid && recorded_start != 0ULL && cur_start != 0ULL && cur_start != recorded_start);
+  bool recycled_by_tls_key = false;
+  if (same_pid && !recycled_by_tp && !recycled_by_time && !non_blocking &&
+      is_inline_thread_slot(&slot) && slot.tls_key_bound.load(std::memory_order_acquire) &&
+      fast_slot_tls_key_is_ready() && !current_thread_on_altstack()) {
+    ScopedTlsProbeGuard tls_guard(tp);
+    if (tls_guard.entered && get_fast_slot_tls_specific() != &slot) {
+      recycled_by_tls_key = true;
+    }
+  }
+  if (slot_cookie != 0ULL && slot_pid == cur_pid && tp != 0U && slot_tp == tp &&
+      !recycled_by_time && !recycled_by_tls_key) {
+    publish_fast_slot_cache(tp, cur_pid, self, slot_cookie,
+                            recorded_start != 0ULL ? recorded_start : cur_start, &slot,
+                            !non_blocking);
+    return true;
+  }
+  if (!same_pid) {
+    // Inherited across fork() under FORK_NONE on the same numerical TID or adopted slot:
+    // rebind pid/tp/starttime in-place while preserving active shadow return frames.
+    if (tp == 0U || slot_tp == 0U || slot_tp == tp) {
+      slot.tx = {};
+      slot.owner_pid.store(cur_pid, std::memory_order_relaxed);
+      slot.owner_tp.store(tp, std::memory_order_relaxed);
+      slot.owner_starttime.store(cur_start, std::memory_order_release);
+      uint64_t cookie = slot_cookie;
+      if (cookie == 0ULL) {
+        cookie = g_next_slot_cookie.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+        slot.owner_cookie.store(cookie, std::memory_order_release);
+      }
+      publish_fast_slot_cache(tp, cur_pid, self, cookie, cur_start, &slot, !non_blocking);
+      return true;
+    }
+  }
+  if (recycled_by_tp || recycled_by_time || recycled_by_tls_key || !same_pid) {
+    ScopedInitializingTid init_guard(self);
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    uint64_t expected_state = observed_state;
+    const uint32_t gen = EngineThreadSlot::owner_state_gen(expected_state);
+    if (!slot.owner_state.compare_exchange_strong(
+            expected_state, EngineThreadSlot::pack_owner_state(gen + 1U, kReclaimingTid),
+            std::memory_order_acq_rel, std::memory_order_acquire)) {
+      return false;
+    }
+    invalidate_fast_slot_cache_for_slot(&slot);
+    bool had_tx = false;
+    TxBatchList::Chunk* dead_tx = reset_abandoned_thread_slot(slot, &had_tx);
+    uint64_t cookie = g_next_slot_cookie.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+    if (cookie == 0ULL) {
+      cookie = g_next_slot_cookie.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+    }
+    slot.owner_pid.store(cur_pid, std::memory_order_relaxed);
+    slot.owner_tp.store(tp, std::memory_order_relaxed);
+    slot.owner_starttime.store(cur_start, std::memory_order_release);
+    slot.owner_cookie.store(cookie, std::memory_order_release);
+    slot.owner_state.store(EngineThreadSlot::pack_owner_state(gen + 2U, self),
+                           std::memory_order_release);
+    publish_fast_slot_cache(tp, cur_pid, self, cookie, cur_start, &slot, !non_blocking);
+    if (dead_tx != nullptr || had_tx) {
+      defer_abandoned_tx_chunks(dead_tx, (same_pid && had_tx) ? self : 0);
+    }
+    return true;
+  }
+  if (slot_cookie != 0ULL) {
+    if (slot_pid == 0U) slot.owner_pid.store(cur_pid, std::memory_order_relaxed);
+    if (tp != 0U && slot_tp == 0U) slot.owner_tp.store(tp, std::memory_order_relaxed);
+    publish_fast_slot_cache(tp, cur_pid, self, slot_cookie,
+                            recorded_start != 0ULL ? recorded_start : cur_start, &slot,
+                            !non_blocking);
+    return true;
+  }
+  bind_slot_to_current_thread(slot, self, !non_blocking);
+  return true;
+}
+
+void reclaim_dead_and_empty_thread_segments() noexcept {
+  const pid_t self = raw_sys::sys_gettid();
+  if (self <= 0 || g_initializing_tids.contains(self) ||
+      g_thread_table.mutex_owner_tid.load(std::memory_order_relaxed) == self)
+    return;
+  TxBatchList::Chunk* dead_tx_head = nullptr;
+  pid_t dead_tx_tids[64]{};
+  size_t dead_tx_tid_count = 0U;
+  auto append_dead_tx = [&](TxBatchList::Chunk* chunk_list, pid_t dead_tid, bool had_tx) noexcept {
+    if (had_tx && dead_tid > 0 && dead_tx_tid_count < 64U) {
+      dead_tx_tids[dead_tx_tid_count++] = dead_tid;
+    }
+    if (chunk_list == nullptr) return;
+    TxBatchList::Chunk* tail = chunk_list;
+    while (tail->next != nullptr) tail = tail->next;
+    tail->next = dead_tx_head;
+    dead_tx_head = chunk_list;
+  };
+
+  {
+    ScopedInitializingTid init_guard(self);
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    arena::LockGuard<arena::InternalMutex> lock(g_thread_table.overflow_mutex);
+    g_thread_table.mutex_owner_tid.store(self, std::memory_order_relaxed);
+    struct ReclaimInitGuard {
+      ~ReclaimInitGuard() noexcept {
+        g_thread_table.mutex_owner_tid.store(0, std::memory_order_relaxed);
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+      }
+    } rguard{};
+    if (g_thread_table.retired_segments != nullptr &&
+        g_thread_table.active_walkers.load(std::memory_order_seq_cst) == 0U) {
+      EngineThreadSegment* r = g_thread_table.retired_segments;
+      g_thread_table.retired_segments = nullptr;
+      while (r != nullptr) {
+        EngineThreadSegment* rnext = r->retired_next;
+        arena::free_obj(r);
+        r = rnext;
+      }
+    }
+
+    const pid_t pid = raw_sys::sys_getpid();
+    for (size_t i = 0U; i != EngineThreadTable::kInlineCap; ++i) {
+      EngineThreadSlot& slot = g_thread_table.inline_slots[i];
+      uint64_t st = slot.owner_state.load(std::memory_order_acquire);
+      const pid_t tid = EngineThreadSlot::owner_state_tid(st);
+      if (tid > 0 && tid != self) {
+        const uint32_t gen = EngineThreadSlot::owner_state_gen(st);
+        if (thread_slot_owner_dead_or_recycled(pid, tid, slot) &&
+            slot.owner_state.compare_exchange_strong(
+                st, EngineThreadSlot::pack_owner_state(gen + 1U, kReclaimingTid),
+                std::memory_order_acq_rel, std::memory_order_relaxed)) {
+          invalidate_fast_slot_cache_for_slot(&slot);
+          bool had_tx = false;
+          TxBatchList::Chunk* dead = reset_abandoned_thread_slot(slot, &had_tx);
+          append_dead_tx(dead, tid, had_tx);
+          slot.owner_state.store(EngineThreadSlot::pack_owner_state(gen + 2U, 0),
+                                 std::memory_order_release);
+        }
+      }
+    }
+
+    EngineThreadSegment* prev = nullptr;
+    EngineThreadSegment* cur = g_thread_table.overflow_head.load(std::memory_order_acquire);
+    while (cur != nullptr) {
+      bool any_live = false;
+      for (size_t i = 0U; i != EngineThreadSegment::kCap; ++i) {
+        EngineThreadSlot& slot = cur->slots[i];
+        uint64_t st = slot.owner_state.load(std::memory_order_acquire);
+        const pid_t tid = EngineThreadSlot::owner_state_tid(st);
+        if (tid == 0) continue;
+        if (tid > 0 && tid != self) {
+          const uint32_t gen = EngineThreadSlot::owner_state_gen(st);
+          if (thread_slot_owner_dead_or_recycled(pid, tid, slot)) {
+            if (slot.owner_state.compare_exchange_strong(
+                    st, EngineThreadSlot::pack_owner_state(gen + 1U, kReclaimingTid),
+                    std::memory_order_acq_rel, std::memory_order_relaxed)) {
+              bool had_tx = false;
+              TxBatchList::Chunk* dead = reset_abandoned_thread_slot(slot, &had_tx);
+              append_dead_tx(dead, tid, had_tx);
+              slot.owner_state.store(EngineThreadSlot::pack_owner_state(gen + 2U, 0),
+                                     std::memory_order_release);
+            } else {
+              any_live = true;
+            }
+          } else {
+            any_live = true;
+          }
+        } else {
+          any_live = true;
+        }
+      }
+      EngineThreadSegment* next = cur->next.load(std::memory_order_acquire);
+      if (!any_live) {
+        if (prev != nullptr)
+          prev->next.store(next, std::memory_order_seq_cst);
+        else
+          g_thread_table.overflow_head.store(next, std::memory_order_seq_cst);
+        if (g_thread_table.active_walkers.load(std::memory_order_seq_cst) == 0U) {
+          arena::free_obj(cur);
+        } else {
+          cur->retired_next = g_thread_table.retired_segments;
+          g_thread_table.retired_segments = cur;
+        }
+      } else {
+        prev = cur;
+      }
+      cur = next;
+    }
+    g_thread_table.mutex_owner_tid.store(0, std::memory_order_relaxed);
+  }
+
+  if (dead_tx_head != nullptr) {
+    defer_abandoned_tx_chunks(dead_tx_head, dead_tx_tid_count != 0U ? dead_tx_tids[0] : 0);
+    for (size_t i = 1U; i < dead_tx_tid_count; ++i) {
+      defer_abandoned_tx_chunks(nullptr, dead_tx_tids[i]);
+    }
+  } else {
+    for (size_t i = 0U; i < dead_tx_tid_count; ++i) {
+      defer_abandoned_tx_chunks(nullptr, dead_tx_tids[i]);
+    }
+  }
+}
+
+int32_t trim_thread_table_if_idle(bool can_reclaim_idle) noexcept {
+  reclaim_dead_and_empty_thread_segments();
+  const pid_t self = raw_sys::sys_gettid();
+  if (self <= 0 || arena::is_locked_by_current_thread() ||
+      g_thread_table.mutex_owner_tid.load(std::memory_order_relaxed) == self) {
+    return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+  }
+
+  arena::LockGuard<arena::InternalMutex> lock(g_thread_table.overflow_mutex);
+  g_thread_table.mutex_owner_tid.store(self, std::memory_order_relaxed);
+  auto clear_owner = [&]() noexcept {
+    g_thread_table.mutex_owner_tid.store(0, std::memory_order_relaxed);
+  };
+
+  if (g_thread_table.active_walkers.load(std::memory_order_seq_cst) != 0U) {
+    clear_owner();
+    return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+  }
+  for (size_t i = 0U; i != InitializingTidTable::kCap; ++i) {
+    if (g_initializing_tids.tids[i].load(std::memory_order_acquire) != 0) {
+      clear_owner();
+      return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+    }
+  }
+  for (size_t i = 0U; i != 64U; ++i) {
+    if (g_tls_probe_active_tps[i].load(std::memory_order_acquire) != 0U) {
+      clear_owner();
+      return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+    }
+  }
+  while (g_thread_table.retired_segments != nullptr) {
+    EngineThreadSegment* r = g_thread_table.retired_segments;
+    g_thread_table.retired_segments = r->retired_next;
+    arena::free_obj(r);
+  }
+
+  auto slot_is_idle_and_trim_heaps = [](EngineThreadSlot& slot, int32_t* err_out) noexcept -> bool {
+    if (slot.tx.depth != 0U || slot.tx.head != nullptr || slot.suspended_tx_count != 0U ||
+        slot.suspended_tx_overflow != nullptr || slot.ignore_depth != 0U) {
+      *err_out = YUKIIHOOK_C_INVALID_ARGUMENT;
+      return false;
+    }
+    if (slot.committing_tx_head != nullptr || slot.active_dispatch_depth != 0U ||
+        slot.active_inv_stack.depth != 0U || slot.active_inv_stack.overflow_top != nullptr ||
+        slot.errno_access_depth.load(std::memory_order_acquire) != 0U ||
+        slot.shadow_mut_tid.load(std::memory_order_acquire) != 0) {
+      *err_out = YUKIIHOOK_C_CONCURRENT_UNSAFE;
+      return false;
+    }
+#if defined(__aarch64__)
+    if (slot.deferred_a64_unwind_slot_plus1 != 0U) {
+      flush_deferred_a64_unwind_slot(&slot);
+    }
+#endif
+#if defined(__aarch64__) || defined(__arm__)
+    if (slot.proxy_stack.depth != 0U || slot.listener_stack.depth != 0U ||
+        slot.dispatch_stack.depth != 0U || slot.dispatch_stack.overflow_top != nullptr) {
+      *err_out = YUKIIHOOK_C_CONCURRENT_UNSAFE;
+      return false;
+    }
+    if (void* p_ext = slot.proxy_stack.detach_ext_raw()) {
+      arena::free_bytes(p_ext);
+    }
+    if (void* l_ext = slot.listener_stack.detach_ext_raw()) {
+      arena::free_bytes(l_ext);
+    }
+#endif
+    return true;
+  };
+
+  for (size_t i = 0U; i != EngineThreadTable::kInlineCap; ++i) {
+    EngineThreadSlot& slot = g_thread_table.inline_slots[i];
+    const uint64_t st = slot.owner_state.load(std::memory_order_acquire);
+    const pid_t tid = EngineThreadSlot::owner_state_tid(st);
+    if (tid == 0) continue;
+    if (tid < 0) {
+      clear_owner();
+      return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+    }
+    int32_t err = YUKIIHOOK_C_CONCURRENT_UNSAFE;
+    if (!slot_is_idle_and_trim_heaps(slot, &err)) {
+      clear_owner();
+      return err;
+    }
+    if (can_reclaim_idle) {
+      const uint32_t gen = EngineThreadSlot::owner_state_gen(st);
+      reset_slot_runtime_fields(slot);
+      slot.tls_key_bound.store(false, std::memory_order_relaxed);
+      slot.owner_state.store(EngineThreadSlot::pack_owner_state(gen + 1U, 0),
+                             std::memory_order_release);
+    }
+  }
+
+  for (EngineThreadSegment* seg = g_thread_table.overflow_head.load(std::memory_order_acquire);
+       seg != nullptr; seg = seg->next.load(std::memory_order_acquire)) {
+    for (size_t i = 0U; i != EngineThreadSegment::kCap; ++i) {
+      EngineThreadSlot& slot = seg->slots[i];
+      const uint64_t st = slot.owner_state.load(std::memory_order_acquire);
+      const pid_t tid = EngineThreadSlot::owner_state_tid(st);
+      if (tid == 0) continue;
+      if (tid < 0) {
+        clear_owner();
+        return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+      }
+      int32_t err = YUKIIHOOK_C_CONCURRENT_UNSAFE;
+      if (!slot_is_idle_and_trim_heaps(slot, &err)) {
+        clear_owner();
+        return err;
+      }
+      if (can_reclaim_idle) {
+        const uint32_t gen = EngineThreadSlot::owner_state_gen(st);
+        reset_slot_runtime_fields(slot);
+        slot.tls_key_bound.store(false, std::memory_order_relaxed);
+        slot.owner_state.store(EngineThreadSlot::pack_owner_state(gen + 1U, 0),
+                               std::memory_order_release);
+      } else {
+        clear_owner();
+        return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+      }
+    }
+  }
+
+  if (g_thread_table.overflow_head.load(std::memory_order_acquire) != nullptr) {
+    if (!can_reclaim_idle || g_thread_table.active_walkers.load(std::memory_order_seq_cst) != 0U) {
+      clear_owner();
+      return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+    }
+    EngineThreadSegment* seg =
+        g_thread_table.overflow_head.exchange(nullptr, std::memory_order_seq_cst);
+    if (g_thread_table.active_walkers.load(std::memory_order_seq_cst) != 0U) {
+      g_thread_table.overflow_head.store(seg, std::memory_order_seq_cst);
+      clear_owner();
+      return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+    }
+    while (seg != nullptr) {
+      EngineThreadSegment* next = seg->next.load(std::memory_order_relaxed);
+      arena::free_obj(seg);
+      seg = next;
+    }
+  }
+
+  clear_all_fast_slot_caches();
+
+#if YUKIIHOOK_ENABLE_PTHREAD_TSD
+  const uint32_t key_st = g_fast_slot_tls_key_state.load(std::memory_order_acquire);
+  if (key_st == 1U) {
+    clear_owner();
+    return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+  }
+  if (key_st == 2U) {
+    if (!can_reclaim_idle || current_thread_on_altstack()) {
+      clear_owner();
+      return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+    }
+    for (size_t i = 0U; i != 64U; ++i) {
+      if (g_tls_probe_active_tps[i].load(std::memory_order_acquire) != 0U) {
+        clear_owner();
+        return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+      }
+    }
+    uint32_t expected_ready = 2U;
+    if (!g_fast_slot_tls_key_state.compare_exchange_strong(expected_ready, 1U,
+                                                           std::memory_order_acq_rel)) {
+      clear_owner();
+      return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+    }
+    for (size_t i = 0U; i != 64U; ++i) {
+      if (g_tls_probe_active_tps[i].load(std::memory_order_acquire) != 0U) {
+        g_fast_slot_tls_key_state.store(2U, std::memory_order_release);
+        clear_owner();
+        return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+      }
+    }
+    (void)pthread_setspecific(g_fast_slot_tls_key, nullptr);
+    if (pthread_key_delete(g_fast_slot_tls_key) != 0) {
+      g_fast_slot_tls_key_state.store(2U, std::memory_order_release);
+      clear_owner();
+      return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+    }
+    for (size_t i = 0U; i != EngineThreadTable::kInlineCap; ++i) {
+      g_thread_table.inline_slots[i].tls_key_bound.store(false, std::memory_order_release);
+    }
+    g_fast_slot_tls_key_state.store(0U, std::memory_order_release);
+  } else if (key_st == 3U && can_reclaim_idle) {
+    g_fast_slot_tls_key_state.store(0U, std::memory_order_release);
+  }
+#endif
+
+  clear_owner();
+  return YUKIIHOOK_C_SUCCESS;
+}
+
+[[nodiscard]] bool try_adopt_fork_inherited_slot(EngineThreadSlot& slot, uint32_t cur_pid,
+                                                 pid_t raw_pid, pid_t self, uintptr_t tp,
+                                                 bool non_blocking = false) noexcept {
+  uint64_t st = slot.owner_state.load(std::memory_order_acquire);
+  const pid_t prev_tid = EngineThreadSlot::owner_state_tid(st);
+  if (prev_tid <= 0 || prev_tid == self) return false;
+  const uint32_t slot_pid = slot.owner_pid.load(std::memory_order_acquire);
+  if (slot_pid == 0U || slot_pid == cur_pid) return false;
+  const uintptr_t slot_tp = slot.owner_tp.load(std::memory_order_acquire);
+  bool matches_forking_thread = (tp != 0U && slot_tp == tp);
+#if defined(__aarch64__) || defined(__arm__)
+  if (!matches_forking_thread && tp == 0U &&
+      (slot.proxy_stack.depth != 0U || slot.listener_stack.depth != 0U)) {
+    const uintptr_t cur_sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    bounds_detail::ParsedVma vma{};
+    if (cur_sp != 0U && bounds_detail::query_covering_vma(cur_sp, &vma)) {
+      const uintptr_t ref_sp = slot.proxy_stack.depth != 0U
+                                   ? slot.proxy_stack.frames[0].entry_sp
+                                   : slot.listener_stack.frames[0].entry_sp;
+      if (ref_sp >= vma.begin && ref_sp <= vma.end) matches_forking_thread = true;
+    }
+  }
+#endif
+  if (!matches_forking_thread) return false;
+  ScopedInitializingTid init_guard(self);
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  const uint32_t gen = EngineThreadSlot::owner_state_gen(st);
+  if (!slot.owner_state.compare_exchange_strong(
+          st, EngineThreadSlot::pack_owner_state(gen + 1U, kInitializingTid),
+          std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    return false;
+  }
+  slot.tx = {};
+  const uint64_t cur_start = query_tid_starttime(raw_pid, self);
+  slot.owner_pid.store(cur_pid, std::memory_order_relaxed);
+  slot.owner_tp.store(tp, std::memory_order_relaxed);
+  slot.owner_starttime.store(cur_start, std::memory_order_release);
+  uint64_t cookie = slot.owner_cookie.load(std::memory_order_relaxed);
+  if (cookie == 0ULL) {
+    cookie = g_next_slot_cookie.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+    slot.owner_cookie.store(cookie, std::memory_order_release);
+  }
+  slot.owner_state.store(EngineThreadSlot::pack_owner_state(gen + 2U, self),
+                         std::memory_order_release);
+  publish_fast_slot_cache(tp, cur_pid, self, cookie, cur_start, &slot, !non_blocking);
+  return true;
+}
+
+template <typename Pred>
+[[nodiscard]] EngineThreadSlot* find_in_overflow_segments(Pred&& pred) noexcept {
+  if (g_thread_table.overflow_head.load(std::memory_order_acquire) == nullptr) return nullptr;
+  g_thread_table.active_walkers.fetch_add(1U, std::memory_order_seq_cst);
+  EngineThreadSlot* found = nullptr;
+  for (EngineThreadSegment* seg = g_thread_table.overflow_head.load(std::memory_order_seq_cst);
+       seg != nullptr && found == nullptr; seg = seg->next.load(std::memory_order_seq_cst)) {
+    for (size_t i = 0U; i != EngineThreadSegment::kCap; ++i) {
+      if (pred(seg->slots[i])) {
+        found = &seg->slots[i];
+        break;
+      }
+    }
+  }
+  g_thread_table.active_walkers.fetch_sub(1U, std::memory_order_release);
+  return found;
+}
+
+[[nodiscard]] bool try_claim_free_slot(EngineThreadSlot& slot, pid_t self, bool is_overflow,
+                                       bool allow_pthread_tls) noexcept {
+  uint64_t expected = slot.owner_state.load(std::memory_order_acquire);
+  if (EngineThreadSlot::owner_state_tid(expected) != 0) return false;
+  const uint32_t gen = EngineThreadSlot::owner_state_gen(expected);
+  if (!slot.owner_state.compare_exchange_strong(
+          expected, EngineThreadSlot::pack_owner_state(gen + 1U, kInitializingTid),
+          std::memory_order_acq_rel, std::memory_order_acquire)) {
+    return false;
+  }
+  slot.is_overflow = is_overflow;
+  slot.stack_vma_lo = 0U;
+  slot.stack_vma_hi = 0U;
+  bind_slot_to_current_thread(slot, self, allow_pthread_tls);
+  slot.owner_state.store(EngineThreadSlot::pack_owner_state(gen + 2U, self),
+                         std::memory_order_release);
+  return true;
+}
+
+[[nodiscard]] EngineThreadSlot* find_current_thread_slot(bool non_blocking) noexcept {
+  const pid_t self = raw_sys::sys_gettid();
+  if (self <= 0) return nullptr;
+  const pid_t raw_pid = raw_sys::sys_getpid();
+  const uint32_t cur_pid = raw_pid > 0 ? static_cast<uint32_t>(raw_pid) : 1U;
+  const uintptr_t tp = zero_tls::hw_thread_tp();
+  if (tp != 0U) {
+    FastThreadSlotCacheEntry& ce = g_fast_slot_cache[fast_cache_index(tp, self)];
+    if (ce.tp.load(std::memory_order_acquire) == tp &&
+        ce.pid.load(std::memory_order_relaxed) == cur_pid &&
+        ce.tid.load(std::memory_order_relaxed) == self) {
+      EngineThreadSlot* cached = ce.slot.load(std::memory_order_acquire);
+      const uint64_t cached_cookie = ce.cookie.load(std::memory_order_relaxed);
+      const uint64_t cached_start = ce.starttime.load(std::memory_order_relaxed);
+      if (cached != nullptr && is_inline_thread_slot(cached) && cached_cookie != 0ULL &&
+          cached->load_owner_tid(std::memory_order_acquire) == self &&
+          cached->owner_tp.load(std::memory_order_acquire) == tp &&
+          cached->owner_pid.load(std::memory_order_relaxed) == cur_pid &&
+          cached->owner_cookie.load(std::memory_order_acquire) == cached_cookie &&
+          cached->owner_starttime.load(std::memory_order_acquire) == cached_start) {
+        bool tls_key_bound = false;
+        bool tls_probe_reentered = false;
+        bool tls_key_mismatch = false;
+        if (!non_blocking && fast_slot_tls_key_is_ready()) {
+          ScopedTlsProbeGuard tls_guard(tp);
+          if (tls_guard.entered) {
+            void* bound_val = get_fast_slot_tls_specific();
+            tls_key_bound = (bound_val == cached);
+            if (!tls_key_bound && cached->tls_key_bound.load(std::memory_order_acquire)) {
+              tls_key_mismatch = true;
+            }
+          } else {
+            tls_probe_reentered = true;
+          }
+        }
+        if (tls_key_bound) {
+          return cached;
+        }
+        if (tls_key_mismatch) {
+          invalidate_fast_slot_cache_for_slot(cached);
+        } else if (cached_start != 0ULL) {
+          const uint64_t live_start = query_tid_starttime(raw_pid, self);
+          if (live_start != 0ULL && live_start != cached_start) {
+            invalidate_fast_slot_cache_for_slot(cached);
+          } else {
+            if (!non_blocking && !tls_probe_reentered && !current_thread_on_altstack()) {
+              ScopedTlsProbeGuard tls_guard(tp);
+              if (tls_guard.entered && ensure_fast_slot_tls_key_ready()) {
+                if (set_fast_slot_tls_specific(cached)) {
+                  cached->tls_key_bound.store(true, std::memory_order_release);
+                }
+              }
+            }
+            return cached;
+          }
+        } else {
+          return cached;
+        }
+      }
+    }
+  }
+  const size_t base =
+      (static_cast<size_t>(self) * 2654435761U) & (EngineThreadTable::kInlineCap - 1U);
+  for (size_t step = 0U; step != EngineThreadTable::kInlineCap; ++step) {
+    EngineThreadSlot& slot =
+        g_thread_table.inline_slots[(base + step) & (EngineThreadTable::kInlineCap - 1U)];
+    const uint64_t st = slot.owner_state.load(std::memory_order_acquire);
+    if (EngineThreadSlot::owner_state_tid(st) == self) {
+      if (verify_slot_not_recycled(slot, self, st, non_blocking)) return &slot;
+    }
+  }
+  if (EngineThreadSlot* found = find_in_overflow_segments([&](EngineThreadSlot& s) noexcept {
+        const uint64_t st = s.owner_state.load(std::memory_order_acquire);
+        return EngineThreadSlot::owner_state_tid(st) == self &&
+               verify_slot_not_recycled(s, self, st, non_blocking);
+      })) {
+    return found;
+  }
+
+  // FORK_NONE fallback: if a worker thread (parent_tid != child_tid) forked inside a hooked call,
+  // adopt its inherited slot matched by hardware thread pointer / live stack VMA.
+  for (size_t i = 0U; i != EngineThreadTable::kInlineCap; ++i) {
+    if (try_adopt_fork_inherited_slot(g_thread_table.inline_slots[i], cur_pid, raw_pid, self, tp,
+                                      non_blocking)) {
+      return &g_thread_table.inline_slots[i];
+    }
+  }
+  return find_in_overflow_segments([&](EngineThreadSlot& s) noexcept {
+    return try_adopt_fork_inherited_slot(s, cur_pid, raw_pid, self, tp, non_blocking);
+  });
+}
+
+[[nodiscard]] EngineThreadSlot* get_or_alloc_thread_slot() noexcept {
+  if (EngineThreadSlot* existing = find_current_thread_slot()) return existing;
+  const pid_t self = raw_sys::sys_gettid();
+  if (self <= 0) return nullptr;
+  // Async signal interrupting slot allocation on this thread must not allocate a duplicate slot.
+  if (g_initializing_tids.contains(self)) return nullptr;
+  const size_t base =
+      (static_cast<size_t>(self) * 2654435761U) & (EngineThreadTable::kInlineCap - 1U);
+  for (size_t step = 0U; step != EngineThreadTable::kInlineCap; ++step) {
+    EngineThreadSlot& slot =
+        g_thread_table.inline_slots[(base + step) & (EngineThreadTable::kInlineCap - 1U)];
+    uint64_t expected = slot.owner_state.load(std::memory_order_acquire);
+    if (EngineThreadSlot::owner_state_tid(expected) == 0) {
+      const uint32_t gen = EngineThreadSlot::owner_state_gen(expected);
+      ScopedInitializingTid init_guard(self);
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+      if (slot.owner_state.compare_exchange_strong(
+              expected, EngineThreadSlot::pack_owner_state(gen + 1U, kInitializingTid),
+              std::memory_order_acq_rel, std::memory_order_acquire)) {
+        slot.is_overflow = false;
+        slot.stack_vma_lo = 0U;
+        slot.stack_vma_hi = 0U;
+        bind_slot_to_current_thread(slot, self);
+        slot.owner_state.store(EngineThreadSlot::pack_owner_state(gen + 2U, self),
+                               std::memory_order_release);
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        return &slot;
+      }
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+    }
+    if (EngineThreadSlot::owner_state_tid(expected) == self &&
+        verify_slot_not_recycled(slot, self, expected)) {
+      return &slot;
+    }
+  }
+
+  if (g_thread_table.mutex_owner_tid.load(std::memory_order_relaxed) == self) return nullptr;
+  reclaim_dead_and_empty_thread_segments();
+  EngineThreadSlot* claimed_inline = nullptr;
+  {
+    ScopedInitializingTid ov_init_guard(self);
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    arena::LockGuard<arena::InternalMutex> lock(g_thread_table.overflow_mutex);
+    g_thread_table.mutex_owner_tid.store(self, std::memory_order_relaxed);
+    struct OverflowInitGuard {
+      ~OverflowInitGuard() noexcept {
+        g_thread_table.mutex_owner_tid.store(0, std::memory_order_relaxed);
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+      }
+    } ov_guard{};
+    for (size_t i = 0U; i != EngineThreadTable::kInlineCap; ++i) {
+      if (try_claim_free_slot(g_thread_table.inline_slots[i], self, false, false)) {
+        claimed_inline = &g_thread_table.inline_slots[i];
+        break;
+      }
+    }
+    if (claimed_inline == nullptr) {
+      for (EngineThreadSegment* seg = g_thread_table.overflow_head.load(std::memory_order_relaxed);
+           seg != nullptr; seg = seg->next.load(std::memory_order_relaxed)) {
+        for (size_t i = 0U; i != EngineThreadSegment::kCap; ++i) {
+          if (try_claim_free_slot(seg->slots[i], self, true, false)) {
+            return &seg->slots[i];
+          }
+        }
+      }
+      auto* extra = arena::alloc_obj<EngineThreadSegment>();
+      if (extra == nullptr) {
+        return nullptr;
+      }
+      for (size_t i = 0U; i != EngineThreadSegment::kCap; ++i) {
+        extra->slots[i].is_overflow = true;
+      }
+      extra->slots[0].owner_state.store(EngineThreadSlot::pack_owner_state(1U, kInitializingTid),
+                                        std::memory_order_relaxed);
+      bind_slot_to_current_thread(extra->slots[0], self, /*allow_pthread_tls=*/false);
+      extra->slots[0].owner_state.store(EngineThreadSlot::pack_owner_state(2U, self),
+                                        std::memory_order_release);
+      extra->next.store(g_thread_table.overflow_head.load(std::memory_order_relaxed),
+                        std::memory_order_relaxed);
+      g_thread_table.overflow_head.store(extra, std::memory_order_seq_cst);
+      return &extra->slots[0];
+    }
+  }
+  if (!current_thread_on_altstack()) {
+    const uintptr_t tp = zero_tls::hw_thread_tp();
+    ScopedTlsProbeGuard tls_guard(tp);
+    if (tls_guard.entered && ensure_fast_slot_tls_key_ready()) {
+      if (set_fast_slot_tls_specific(claimed_inline)) {
+        claimed_inline->tls_key_bound.store(true, std::memory_order_release);
+      }
+    }
+  }
+  return claimed_inline;
+}
+
+[[nodiscard]] __attribute__((noinline)) bool current_stack_references_range(
+    uintptr_t start, uintptr_t end) noexcept {
+  if (start >= end) return false;
+  return alloc_detail::current_stack_references_inverted_range(
+      ~start, ~end, reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
+}
+
+void engine_lock_for_fork_prepare() noexcept {
+  // Prewarm the forking thread's slot before locking overflow_mutex -> g_tx_mutex -> ArenaState
+  // so hooks invoked inside fork preparation do not re-enter overflow_mutex or g_tx_mutex.
+  (void)get_or_alloc_thread_slot();
+  const pid_t self = raw_sys::sys_gettid();
+  g_thread_table.overflow_mutex.lock();
+  g_thread_table.mutex_owner_tid.store(self, std::memory_order_relaxed);
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  g_tx_mutex.lock();
+  g_tx_mutex_owner_tid.store(self, std::memory_order_release);
+  arena::lock_for_fork_prepare();
+}
+
+bool engine_try_lock_for_fork_prepare_until(uint64_t deadline_ns) noexcept {
+  (void)get_or_alloc_thread_slot();
+  const pid_t self = raw_sys::sys_gettid();
+  if (self > 0 && g_thread_table.mutex_owner_tid.load(std::memory_order_relaxed) == self) {
+    return false;
+  }
+  if (!g_thread_table.overflow_mutex.try_lock_until_ns(deadline_ns)) return false;
+  g_thread_table.mutex_owner_tid.store(self, std::memory_order_relaxed);
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  if (!g_tx_mutex.try_lock_until_ns(deadline_ns)) {
+    g_thread_table.mutex_owner_tid.store(0, std::memory_order_relaxed);
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    g_thread_table.overflow_mutex.unlock();
+    return false;
+  }
+  g_tx_mutex_owner_tid.store(self, std::memory_order_release);
+  if (!arena::try_lock_for_fork_prepare_until(deadline_ns)) {
+    g_tx_mutex_owner_tid.store(0, std::memory_order_release);
+    g_tx_mutex.unlock();
+    g_thread_table.mutex_owner_tid.store(0, std::memory_order_relaxed);
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    g_thread_table.overflow_mutex.unlock();
+    return false;
+  }
+  return true;
+}
+
+void engine_unlock_after_fork_parent() noexcept {
+  arena::unlock_after_fork_parent();
+  g_tx_mutex_owner_tid.store(0, std::memory_order_release);
+  g_tx_mutex.unlock();
+  g_thread_table.mutex_owner_tid.store(0, std::memory_order_relaxed);
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  g_thread_table.overflow_mutex.unlock();
+}
+
+[[maybe_unused]] [[nodiscard]] bool single_threaded_and_outside_dispatch() noexcept {
+  if (!single_threaded_process()) return false;
+  const EngineThreadSlot* tslot = find_current_thread_slot();
+  if (tslot == nullptr) return true;
+  if (tslot->active_dispatch_depth != 0U) return false;
+#if defined(__aarch64__) || defined(__arm__)
+  if (tslot->proxy_stack.depth != 0U || tslot->listener_stack.depth != 0U) return false;
+#endif
+  return true;
+}
+
+#if defined(__aarch64__) || defined(__arm__)
+[[nodiscard]] bool query_rw_stack_vma(uintptr_t addr, bounds_detail::ParsedVma* out_vma) noexcept {
+  if (addr == 0U || out_vma == nullptr) return false;
+  if (bounds_detail::query_covering_vma(addr, out_vma) &&
+      (out_vma->prot & (PROT_READ | PROT_WRITE)) == (PROT_READ | PROT_WRITE)) {
+    return true;
+  }
+  if (addr > sizeof(void*) && bounds_detail::query_covering_vma(addr - sizeof(void*), out_vma) &&
+      (out_vma->prot & (PROT_READ | PROT_WRITE)) == (PROT_READ | PROT_WRITE) &&
+      addr <= out_vma->end) {
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool same_stack_region(EngineThreadSlot& tslot, uintptr_t sp_a,
+                                     uintptr_t sp_b) noexcept {
+  if (sp_a == 0U || sp_b == 0U) return false;
+  uintptr_t ss_lo = 0U;
+  uintptr_t ss_hi = 0U;
+  if (raw_sys::sys_query_sigaltstack(&ss_lo, &ss_hi, nullptr)) {
+    const bool a_in_ss = sp_a >= ss_lo && sp_a <= ss_hi;
+    const bool b_in_ss = sp_b >= ss_lo && sp_b <= ss_hi;
+    if (a_in_ss != b_in_ss) return false;
+  }
+  const uintptr_t lo = sp_a < sp_b ? sp_a : sp_b;
+  const uintptr_t hi = sp_a < sp_b ? sp_b : sp_a;
+  if (hi - lo > (uintptr_t{16U} << 20U)) return false;
+  if (hi - lo <= (uintptr_t{512U} << 10U) && tslot.stack_vma_lo < tslot.stack_vma_hi &&
+      lo >= tslot.stack_vma_lo && hi <= tslot.stack_vma_hi) {
+    return true;
+  }
+  bounds_detail::ParsedVma vma{};
+  if (!query_rw_stack_vma(lo, &vma)) {
+    return false;
+  }
+  if (lo >= vma.begin && hi <= vma.end) {
+    if (hi - lo > (uintptr_t{512U} << 10U) &&
+        (vma.path[0] == '\0' || strstr(vma.path, "stack") == nullptr)) {
+      return false;
+    }
+    tslot.stack_vma_lo = vma.begin;
+    tslot.stack_vma_hi = vma.end;
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool frame_on_exited_altstack_or_unmapped(uintptr_t frame_sp,
+                                                        uintptr_t current_sp) noexcept {
+  if (frame_sp == 0U) return false;
+  uintptr_t ss_lo = 0U;
+  uintptr_t ss_hi = 0U;
+  bool on_stack = false;
+  if (raw_sys::sys_query_sigaltstack(&ss_lo, &ss_hi, &on_stack)) {
+    const bool frame_in_ss = frame_sp >= ss_lo && frame_sp <= ss_hi;
+    const bool cur_in_ss = current_sp >= ss_lo && current_sp <= ss_hi;
+    if (frame_in_ss && (!on_stack || !cur_in_ss)) return true;
+  }
+  bounds_detail::ParsedVma vma{};
+  if (!query_rw_stack_vma(frame_sp, &vma)) {
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool pc_in_shadow_dispatch_transition(uintptr_t pc) noexcept {
+  const uintptr_t clean = strip_pac_insn_ptr(pc) & ~uintptr_t{1};
+  const uintptr_t asm_begin =
+      reinterpret_cast<uintptr_t>(&yukiihook_asm_dispatch_begin) & ~uintptr_t{1};
+  const uintptr_t asm_end =
+      reinterpret_cast<uintptr_t>(&yukiihook_asm_dispatch_end) & ~uintptr_t{1};
+  if (asm_begin >= asm_end || clean < asm_begin || clean >= asm_end) return false;
+#if YUKIIHOOK_ENABLE_INSTRUMENT
+#if defined(__aarch64__)
+  const uintptr_t inst_begin =
+      reinterpret_cast<uintptr_t>(&yukiihook_instrument_dispatch_a64) & ~uintptr_t{1};
+  const uintptr_t inst_end =
+      reinterpret_cast<uintptr_t>(&yukiihook_instrument_dispatch_a64_end) & ~uintptr_t{1};
+#elif defined(__arm__)
+  const uintptr_t inst_begin =
+      reinterpret_cast<uintptr_t>(&yukiihook_instrument_dispatch_a32) & ~uintptr_t{1};
+  const uintptr_t inst_end =
+      reinterpret_cast<uintptr_t>(&yukiihook_instrument_dispatch_a32_end) & ~uintptr_t{1};
+#else
+  const uintptr_t inst_begin = 0U;
+  const uintptr_t inst_end = 0U;
+#endif
+  if (inst_begin < inst_end && clean >= inst_begin && clean < inst_end) return false;
+#endif
+  return true;
+}
+
+#if defined(__aarch64__)
+[[nodiscard]] bool step_a64_eh_frame_cached(
+    backtracer::detail::UnwindModuleTable& cached_tbl, uintptr_t lookup_pc, bool cur_is_exact_pc,
+    bool avoid_dl_iterate, uint64_t (&regs)[backtracer::detail::DwarfState::kMaxRegs],
+    uintptr_t cur_sp, uintptr_t max_sp_exclusive, uintptr_t* next_raw_pc_out, bool* reached_end_out,
+    bool* sig_frame_out, uintptr_t* end_sp_out = nullptr) noexcept {
+  const bool cached_hit =
+      cached_tbl.eh_frame_hdr != 0U &&
+      bounds_detail::ptr_in_vmas(cached_tbl.vmas, cached_tbl.vma_count, lookup_pc, 4U);
+  if (!cached_hit && (!backtracer::detail::find_unwind_table_for_pc(
+                          lookup_pc, avoid_dl_iterate, avoid_dl_iterate, &cached_tbl) ||
+                      cached_tbl.eh_frame_hdr == 0U)) {
+    return false;
+  }
+  uint64_t tmp_regs[backtracer::detail::DwarfState::kMaxRegs];
+  raw_sys::raw_copy_bytes(tmp_regs, regs, sizeof(tmp_regs));
+  const bool dwarf_ok =
+      sig_guard::guarded_run([&]() noexcept {
+        if (!backtracer::detail::step_dwarf_eh_frame(
+                cached_tbl.vmas, cached_tbl.vma_count, cached_tbl.eh_frame_hdr, lookup_pc,
+                cur_is_exact_pc, tmp_regs, next_raw_pc_out, reached_end_out, sig_frame_out)) {
+          *next_raw_pc_out = 0U;
+        }
+      }) &&
+      *next_raw_pc_out != 0U;
+  if (end_sp_out != nullptr) *end_sp_out = static_cast<uintptr_t>(tmp_regs[31]);
+  if (!dwarf_ok) return false;
+  const uintptr_t next_sp = static_cast<uintptr_t>(tmp_regs[31]);
+  if (max_sp_exclusive != 0U && next_sp >= max_sp_exclusive) {
+    *end_sp_out = next_sp;
+    return true;
+  }
+  if (next_sp >= cur_sp && next_sp - cur_sp <= (uintptr_t{16U} << 20U)) {
+    raw_sys::raw_copy_bytes(regs, tmp_regs, sizeof(regs));
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] __attribute__((noinline)) bool a64_shadow_frame_still_on_stack(
+    const EngineThreadSlot& tslot, uintptr_t target_sp, uintptr_t target_override_lr,
+    uintptr_t start_pc, uintptr_t start_sp, uintptr_t start_fp, uintptr_t start_lr = 0U,
+    bool start_is_exact_pc = false, const yukiihook_c_register_context* opt_ctx = nullptr,
+    uintptr_t target_gcs_fp = 0U, uintptr_t target_cpp_fp = 0U, bool force_no_dl_iterate = false,
+    bool is_peer_unwind = false) noexcept {
+  target_override_lr = strip_pac_insn_ptr(target_override_lr);
+  if (target_gcs_fp == 0U && target_cpp_fp == 0U && target_override_lr == 0U) return true;
+  if (start_pc == 0U || start_sp == 0U) return true;
+  raw_sys::ScopedMteTagCheckOverride mte_tco;
+
+  uint64_t regs[backtracer::detail::DwarfState::kMaxRegs]{};
+  if (opt_ctx != nullptr && opt_ctx->arch == YUKIIHOOK_C_ARCH_ARM64) {
+    for (size_t i = 0U; i < 29U; ++i) regs[i] = opt_ctx->regs.arm64.x[i];
+  }
+  regs[29] = static_cast<uint64_t>(start_fp);
+  regs[30] = static_cast<uint64_t>(start_lr);
+  regs[31] = static_cast<uint64_t>(start_sp);
+
+  const uintptr_t asm_begin =
+      reinterpret_cast<uintptr_t>(&yukiihook_asm_dispatch_begin) & ~uintptr_t{1};
+  const uintptr_t asm_end =
+      reinterpret_cast<uintptr_t>(&yukiihook_asm_dispatch_end) & ~uintptr_t{1};
+  const uintptr_t slots_base = reinterpret_cast<uintptr_t>(yukiihook_a64_unwind_slots_base);
+#if YUKIIHOOK_ENABLE_LISTENER
+  constexpr uintptr_t kA64UnwindSlotCount = 1024U;
+#else
+  constexpr uintptr_t kA64UnwindSlotCount = 512U;
+#endif
+  const uintptr_t slots_end = slots_base + (kA64UnwindSlotCount * 16U);
+  const uintptr_t p_exit =
+      strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(yukiihook_proxy_exit_a64));
+#if YUKIIHOOK_ENABLE_LISTENER
+  const uintptr_t l_exit =
+      strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(yukiihook_listener_exit_a64));
+#else
+  const uintptr_t l_exit = 0U;
+#endif
+  uint64_t proxy_consumed = 0ULL;
+  uint32_t listener_consumed = 0U;
+  const bool avoid_dl_iterate = force_no_dl_iterate || symbol_monitor_active_on_current_thread() ||
+                                current_thread_on_altstack() ||
+                                arena::is_locked_by_current_thread() ||
+                                image_provider_detail::current_thread_in_provider();
+
+  backtracer::detail::UnwindModuleTable cached_tbl{};
+  uintptr_t cur_pc = strip_pac_insn_ptr(start_pc);
+  bool cur_is_exact_pc = start_is_exact_pc;
+  bool sp_may_underestimate = false;
+
+  for (size_t step = 0U; step < 96U && cur_pc != 0U; ++step) {
+    const uintptr_t cur_sp = static_cast<uintptr_t>(regs[31]);
+    const uintptr_t cur_fp = static_cast<uintptr_t>(regs[29]);
+
+    if (target_gcs_fp != 0U) {
+      if ((cur_fp == target_gcs_fp || cur_sp == target_gcs_fp ||
+           static_cast<uintptr_t>(regs[19]) == target_gcs_fp) &&
+          asm_begin < asm_end && cur_pc >= asm_begin && cur_pc < asm_end) {
+        return true;
+      }
+      if (cur_sp > target_gcs_fp) return false;
+    }
+    if (target_cpp_fp != 0U) {
+      if (cur_fp == target_cpp_fp || cur_sp == target_cpp_fp) {
+        return true;
+      }
+      if (cur_sp > target_cpp_fp) return false;
+    }
+
+    for (unsigned hop = 0U; hop < 96U && !cur_is_exact_pc; ++hop) {
+      if (target_gcs_fp == 0U && target_cpp_fp == 0U &&
+          (cur_sp == target_sp || (sp_may_underestimate && cur_sp <= target_sp)) &&
+          cur_pc == target_override_lr) {
+        return true;
+      }
+      if (cur_pc >= slots_base && cur_pc < slots_end) {
+        const size_t slot_idx = static_cast<size_t>((cur_pc - slots_base) / 16U);
+        if (cur_sp <= target_sp && target_override_lr >= slots_base &&
+            target_override_lr < slots_end &&
+            static_cast<size_t>((target_override_lr - slots_base) / 16U) == slot_idx) {
+          return true;
+        }
+        const uintptr_t orig_lr =
+            __atomic_load_n(&yukiihook_a64_unwind_lr[slot_idx], __ATOMIC_RELAXED);
+        if (orig_lr == 0U) return true;
+        const uintptr_t next_lr = strip_pac_insn_ptr(orig_lr);
+        if (next_lr == cur_pc) return true;
+        cur_pc = next_lr;
+        continue;
+      }
+      if (cur_pc == p_exit || cur_pc + 4U == p_exit) {
+        bool matched = false;
+        for (uint32_t i = tslot.proxy_stack.depth; i != 0U; --i) {
+          const uint32_t idx = i - 1U;
+          if (idx >= 64U || (proxy_consumed & (uint64_t{1} << idx)) != 0ULL) continue;
+          const ProxyShadowFrame& pf = tslot.proxy_stack.frames[idx];
+          if ((pf.entry_sp == cur_sp || (sp_may_underestimate && cur_sp <= pf.entry_sp)) &&
+              strip_pac_insn_ptr(pf.override_lr) == p_exit) {
+            proxy_consumed |= (uint64_t{1} << idx);
+            cur_pc = strip_pac_insn_ptr(pf.caller_lr);
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) return true;
+        continue;
+      }
+      if (cur_pc == l_exit || cur_pc + 4U == l_exit) {
+        bool matched = false;
+        for (uint32_t i = tslot.listener_stack.depth; i != 0U; --i) {
+          const uint32_t idx = i - 1U;
+          if (idx >= 32U || (listener_consumed & (uint32_t{1} << idx)) != 0U) continue;
+          const ListenerShadowFrame& lf = tslot.listener_stack.frames[idx];
+          if ((lf.entry_sp == cur_sp || (sp_may_underestimate && cur_sp <= lf.entry_sp)) &&
+              strip_pac_insn_ptr(lf.override_lr) == l_exit) {
+            listener_consumed |= (uint32_t{1} << idx);
+            cur_pc = strip_pac_insn_ptr(lf.caller_lr);
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) return true;
+        continue;
+      }
+      break;
+    }
+
+    if (target_cpp_fp == 0U && cur_sp > target_sp) return false;
+    if (target_cpp_fp == 0U && target_gcs_fp == 0U && (cur_is_exact_pc || is_peer_unwind) &&
+        pc_in_shadow_dispatch_transition(cur_pc)) {
+      return true;
+    }
+
+    uintptr_t lookup_base = cur_pc;
+    uintptr_t orig_pc = 0U;
+    if (translate_trampoline_pc_for_unwind(cur_pc, &orig_pc) && orig_pc != 0U) {
+      lookup_base = orig_pc;
+    }
+    const uintptr_t lookup_pc =
+        cur_is_exact_pc ? (lookup_base & ~uintptr_t{3}) : ((lookup_base & ~uintptr_t{3}) - 1U);
+
+    uintptr_t next_raw_pc = 0U;
+    bool stepped = false;
+    bool reached_end = false;
+    bool sig_frame = false;
+
+    if (step_a64_eh_frame_cached(cached_tbl, lookup_pc, cur_is_exact_pc, avoid_dl_iterate, regs,
+                                 cur_sp, 0U, &next_raw_pc, &reached_end, &sig_frame)) {
+      sp_may_underestimate = false;
+      stepped = true;
+    }
+    if (reached_end) return target_cpp_fp == 0U && cur_sp < target_sp;
+
+    if (!stepped) {
+      if (cur_is_exact_pc) {
+        uintptr_t fp_saved_lr = 0U;
+        const bool fp_valid = cur_fp != 0U && (cur_fp & 7U) == 0U &&
+                              sig_guard::safe_read_bytes(cur_fp + 8U, &fp_saved_lr, 8U);
+        const uintptr_t live_lr = strip_pac_insn_ptr(static_cast<uintptr_t>(regs[30]));
+        if (live_lr != 0U && (!fp_valid || strip_pac_insn_ptr(fp_saved_lr) != live_lr)) {
+          next_raw_pc = static_cast<uintptr_t>(regs[30]);
+          regs[30] = 0U;
+          sp_may_underestimate = true;
+          stepped = true;
+        }
+      }
+      if (!stepped) {
+        if (cur_fp == 0U || (cur_fp & 7U) != 0U || cur_fp < cur_sp ||
+            cur_fp - cur_sp > (uintptr_t{1U} << 20U)) {
+          return true;
+        }
+        uintptr_t pair[2]{};
+        if (!sig_guard::safe_read_bytes(cur_fp, pair, sizeof(pair))) return true;
+        if (pair[1] == 0U) {
+          return pair[0] != 0U || (target_cpp_fp == 0U && cur_fp + 16U < target_sp);
+        }
+        next_raw_pc = pair[1];
+        regs[29] = (pair[0] > cur_fp && pair[0] - cur_fp <= (uintptr_t{1U} << 20U)) ? pair[0] : 0U;
+        regs[31] = cur_fp + 16U;
+        sp_may_underestimate = true;
+        stepped = true;
+      }
+    }
+
+    if (!stepped || next_raw_pc == 0U) return true;
+    const uintptr_t next_clean_pc = strip_pac_insn_ptr(next_raw_pc);
+    if (!cur_is_exact_pc && next_clean_pc == cur_pc && static_cast<uintptr_t>(regs[31]) == cur_sp &&
+        static_cast<uintptr_t>(regs[29]) == cur_fp) {
+      return true;
+    }
+    cur_pc = next_clean_pc;
+    cur_is_exact_pc = sig_frame;
+  }
+  return true;
+}
+#elif defined(__arm__)
+[[nodiscard]] bool step_a32_unwind_cached(backtracer::detail::UnwindModuleTable& cached_tbl,
+                                          uintptr_t lookup_pc, bool cur_is_exact_pc,
+                                          bool avoid_dl_iterate, uint32_t (&regs)[16],
+                                          uintptr_t cur_sp, uintptr_t max_sp_exclusive,
+                                          uintptr_t* next_raw_pc_out, bool* reached_end_out,
+                                          bool* cantunwind_out, bool* sig_frame_out,
+                                          uintptr_t* end_sp_out = nullptr) noexcept {
+  *cantunwind_out = false;
+  const bool cached_hit =
+      (cached_tbl.eh_frame_hdr != 0U || cached_tbl.arm_exidx != 0U) &&
+      bounds_detail::ptr_in_vmas(cached_tbl.vmas, cached_tbl.vma_count, lookup_pc, 2U);
+  if (!cached_hit && (!backtracer::detail::find_unwind_table_for_pc(
+                          lookup_pc, avoid_dl_iterate, avoid_dl_iterate, &cached_tbl) ||
+                      (cached_tbl.eh_frame_hdr == 0U && cached_tbl.arm_exidx == 0U))) {
+    return false;
+  }
+  if (cached_tbl.eh_frame_hdr != 0U) {
+    uint32_t tmp_regs[16];
+    raw_sys::raw_copy_bytes(tmp_regs, regs, sizeof(tmp_regs));
+    const bool dwarf_ok =
+        sig_guard::guarded_run([&]() noexcept {
+          if (!backtracer::detail::step_arm32_dwarf_eh_frame(
+                  cached_tbl.vmas, cached_tbl.vma_count, cached_tbl.eh_frame_hdr, lookup_pc,
+                  cur_is_exact_pc, tmp_regs, next_raw_pc_out, reached_end_out, sig_frame_out)) {
+            *next_raw_pc_out = 0U;
+          }
+        }) &&
+        *next_raw_pc_out != 0U;
+    if (end_sp_out != nullptr) *end_sp_out = static_cast<uintptr_t>(tmp_regs[13]);
+    if (*reached_end_out) return false;
+    if (dwarf_ok) {
+      const uintptr_t next_sp = static_cast<uintptr_t>(tmp_regs[13]);
+      if (max_sp_exclusive != 0U && next_sp >= max_sp_exclusive) return true;
+      if (next_sp >= cur_sp && next_sp - cur_sp <= (uintptr_t{16U} << 20U)) {
+        raw_sys::raw_copy_bytes(regs, tmp_regs, sizeof(regs));
+        return true;
+      }
+    }
+  }
+  if (cached_tbl.arm_exidx != 0U) {
+    uint32_t tmp_regs[16];
+    raw_sys::raw_copy_bytes(tmp_regs, regs, sizeof(tmp_regs));
+    const bool exidx_ok = sig_guard::guarded_run([&]() noexcept {
+                            if (!backtracer::detail::step_arm_exidx(
+                                    cached_tbl.vmas, cached_tbl.vma_count, cached_tbl.arm_exidx,
+                                    cached_tbl.arm_exidx_bytes, lookup_pc, cur_is_exact_pc,
+                                    tmp_regs, next_raw_pc_out, cantunwind_out)) {
+                              *next_raw_pc_out = 0U;
+                            }
+                          }) &&
+                          *next_raw_pc_out != 0U;
+    if (*cantunwind_out) return false;
+    if (exidx_ok) {
+      const uintptr_t next_sp = static_cast<uintptr_t>(tmp_regs[13]);
+      if (end_sp_out != nullptr) *end_sp_out = next_sp;
+      if (max_sp_exclusive != 0U && next_sp >= max_sp_exclusive) return true;
+      if (next_sp >= cur_sp && next_sp - cur_sp <= (uintptr_t{16U} << 20U)) {
+        raw_sys::raw_copy_bytes(regs, tmp_regs, sizeof(regs));
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool a32_shadow_frame_still_on_stack(const EngineThreadSlot& tslot,
+                                                   uintptr_t target_sp,
+                                                   uintptr_t target_override_lr,
+                                                   const void* uctx_raw,
+                                                   uintptr_t target_cpp_fp = 0U) noexcept {
+  target_override_lr &= ~uintptr_t{1};
+  if ((target_cpp_fp == 0U && target_override_lr == 0U) || uctx_raw == nullptr) return true;
+  const auto* uc = static_cast<const ucontext_t*>(uctx_raw);
+  uint32_t regs[16]{
+      static_cast<uint32_t>(uc->uc_mcontext.arm_r0),  static_cast<uint32_t>(uc->uc_mcontext.arm_r1),
+      static_cast<uint32_t>(uc->uc_mcontext.arm_r2),  static_cast<uint32_t>(uc->uc_mcontext.arm_r3),
+      static_cast<uint32_t>(uc->uc_mcontext.arm_r4),  static_cast<uint32_t>(uc->uc_mcontext.arm_r5),
+      static_cast<uint32_t>(uc->uc_mcontext.arm_r6),  static_cast<uint32_t>(uc->uc_mcontext.arm_r7),
+      static_cast<uint32_t>(uc->uc_mcontext.arm_r8),  static_cast<uint32_t>(uc->uc_mcontext.arm_r9),
+      static_cast<uint32_t>(uc->uc_mcontext.arm_r10), static_cast<uint32_t>(uc->uc_mcontext.arm_fp),
+      static_cast<uint32_t>(uc->uc_mcontext.arm_ip),  static_cast<uint32_t>(uc->uc_mcontext.arm_sp),
+      static_cast<uint32_t>(uc->uc_mcontext.arm_lr),  static_cast<uint32_t>(uc->uc_mcontext.arm_pc),
+  };
+  if (regs[13] == 0U || regs[15] == 0U) return true;
+
+  const uintptr_t p_exit = reinterpret_cast<uintptr_t>(yukiihook_proxy_exit_a32) & ~uintptr_t{1};
+#if YUKIIHOOK_ENABLE_LISTENER
+  const uintptr_t l_exit = reinterpret_cast<uintptr_t>(yukiihook_listener_exit_a32) & ~uintptr_t{1};
+#else
+  const uintptr_t l_exit = 0U;
+#endif
+  uint64_t proxy_consumed = 0ULL;
+  uint32_t listener_consumed = 0U;
+  backtracer::detail::UnwindModuleTable cached_tbl{};
+  uintptr_t cur_pc = static_cast<uintptr_t>(regs[15]) & ~uintptr_t{1};
+  bool cur_is_exact_pc = true;
+
+  for (size_t step = 0U; step < 96U && cur_pc != 0U; ++step) {
+    const uintptr_t cur_sp = static_cast<uintptr_t>(regs[13]);
+    if (target_cpp_fp != 0U) {
+      if (static_cast<uintptr_t>(regs[7]) == target_cpp_fp ||
+          static_cast<uintptr_t>(regs[11]) == target_cpp_fp || cur_sp == target_cpp_fp) {
+        return true;
+      }
+      if (cur_sp > target_cpp_fp) return false;
+    }
+
+    for (unsigned hop = 0U; hop < 96U && !cur_is_exact_pc; ++hop) {
+      if (target_cpp_fp == 0U && cur_sp == target_sp && cur_pc == target_override_lr) {
+        return true;
+      }
+      if (cur_pc == p_exit) {
+        bool matched = false;
+        for (uint32_t i = tslot.proxy_stack.depth; i != 0U; --i) {
+          const uint32_t idx = i - 1U;
+          if (idx >= 64U || (proxy_consumed & (uint64_t{1} << idx)) != 0ULL) continue;
+          const ProxyShadowFrame& pf = tslot.proxy_stack.frames[idx];
+          if (pf.entry_sp == cur_sp && (pf.override_lr & ~uintptr_t{1}) == p_exit) {
+            proxy_consumed |= (uint64_t{1} << idx);
+            cur_pc = pf.caller_lr & ~uintptr_t{1};
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) return true;
+        continue;
+      }
+      if (l_exit != 0U && cur_pc == l_exit) {
+        bool matched = false;
+        for (uint32_t i = tslot.listener_stack.depth; i != 0U; --i) {
+          const uint32_t idx = i - 1U;
+          if (idx >= 32U || (listener_consumed & (uint32_t{1} << idx)) != 0U) continue;
+          const ListenerShadowFrame& lf = tslot.listener_stack.frames[idx];
+          if (lf.entry_sp == cur_sp && (lf.override_lr & ~uintptr_t{1}) == l_exit) {
+            listener_consumed |= (uint32_t{1} << idx);
+            cur_pc = lf.caller_lr & ~uintptr_t{1};
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) return true;
+        continue;
+      }
+      break;
+    }
+
+    if (target_cpp_fp == 0U && cur_sp > target_sp) return false;
+    if (target_cpp_fp == 0U && pc_in_shadow_dispatch_transition(cur_pc)) {
+      return true;
+    }
+
+    uintptr_t lookup_base = cur_pc;
+    uintptr_t orig_pc = 0U;
+    if (translate_trampoline_pc_for_unwind(cur_pc, &orig_pc) && orig_pc != 0U) {
+      lookup_base = orig_pc & ~uintptr_t{1};
+    }
+    const uintptr_t lookup_pc = cur_is_exact_pc ? lookup_base : (lookup_base - 1U);
+
+    uintptr_t next_raw_pc = 0U;
+    bool stepped = false;
+    bool reached_end = false;
+    bool sig_frame = false;
+    bool cantunwind = false;
+    stepped = step_a32_unwind_cached(cached_tbl, lookup_pc, cur_is_exact_pc, true, regs, cur_sp, 0U,
+                                     &next_raw_pc, &reached_end, &cantunwind, &sig_frame);
+    if (reached_end || cantunwind) return target_cpp_fp == 0U && cur_sp < target_sp;
+    if (!stepped && cur_is_exact_pc && regs[14] != 0U) {
+      next_raw_pc = static_cast<uintptr_t>(regs[14]);
+      regs[14] = 0U;
+      stepped = true;
+    }
+    if (!stepped || next_raw_pc == 0U) return true;
+    const uintptr_t next_clean_pc = next_raw_pc & ~uintptr_t{1};
+    if (!cur_is_exact_pc && next_clean_pc == cur_pc && static_cast<uintptr_t>(regs[13]) == cur_sp) {
+      return true;
+    }
+    cur_pc = next_clean_pc;
+    cur_is_exact_pc = sig_frame;
+  }
+  return true;
+}
+#endif
+
+#if defined(__arm__)
+[[nodiscard]] __attribute__((noinline)) bool arm32_stack_window_references_range(
+    uintptr_t scan_lo, uintptr_t scan_hi, uintptr_t start, uintptr_t end) noexcept {
+  if (start >= end || scan_lo == 0U) return false;
+  const uintptr_t inv_start = ~start;
+  const uintptr_t inv_end = ~end;
+  const uintptr_t aligned_lo = scan_lo & ~(sizeof(uintptr_t) - 1U);
+  uintptr_t scan_end = scan_hi;
+  const uintptr_t max_end = aligned_lo <= UINTPTR_MAX - (uintptr_t{2U} << 20U)
+                                ? aligned_lo + (uintptr_t{2U} << 20U)
+                                : UINTPTR_MAX;
+  if (scan_end > max_end) scan_end = max_end;
+  bounds_detail::ParsedVma vma{};
+  if (bounds_detail::query_covering_vma(aligned_lo, &vma) && vma.end < scan_end) {
+    scan_end = vma.end;
+  }
+  if (aligned_lo >= scan_end) return false;
+  const size_t ps = raw_sys::page_size();
+  uintptr_t cur = aligned_lo;
+  while (cur <= scan_end - sizeof(uintptr_t)) {
+    const size_t rem = ps - (cur & (ps - 1U));
+    const uintptr_t page_end = cur <= UINTPTR_MAX - rem ? cur + rem : UINTPTR_MAX;
+    const uintptr_t chunk_end = page_end < scan_end ? page_end : scan_end;
+    bool hit = false;
+#if YUKIIHOOK_ENABLE_SIG_GUARD
+    const bool ok = sig_guard::guarded_run([cur, chunk_end, inv_start, inv_end, &hit]() noexcept {
+      for (uintptr_t a = cur; a <= chunk_end - sizeof(uintptr_t); a += sizeof(uintptr_t)) {
+        const uintptr_t word = *reinterpret_cast<const volatile uintptr_t*>(a);
+        const uintptr_t code_pc = word & ~uintptr_t{1};
+        if (code_pc >= (~inv_start) && code_pc < (~inv_end)) {
+          hit = true;
+          return;
+        }
+        if (UINTPTR_MAX - a < sizeof(uintptr_t)) break;
+      }
+    });
+#else
+    bool ok = true;
+    uintptr_t words[32];
+    for (uintptr_t a = cur; a <= chunk_end - sizeof(uintptr_t);) {
+      const size_t rem_words = (chunk_end - a) / sizeof(uintptr_t);
+      const size_t n = rem_words < 32U ? rem_words : 32U;
+      if (!sig_guard::safe_read_bytes(a, words, n * sizeof(uintptr_t))) {
+        ok = false;
+        break;
+      }
+      for (size_t i = 0U; i != n; ++i) {
+        const uintptr_t code_pc = words[i] & ~uintptr_t{1};
+        if (code_pc >= (~inv_start) && code_pc < (~inv_end)) {
+          hit = true;
+          break;
+        }
+      }
+      if (hit || UINTPTR_MAX - a < n * sizeof(uintptr_t)) break;
+      a += n * sizeof(uintptr_t);
+    }
+#endif
+    if (hit || !ok) return true;
+    if (chunk_end <= cur) break;
+    cur = chunk_end;
+  }
+  return false;
+}
+
+[[nodiscard]] bool arm32_override_lr_chain_matches(const EngineThreadSlot& tslot,
+                                                   uintptr_t frame_entry_sp, uintptr_t override_lr,
+                                                   uintptr_t scan_lo, uintptr_t scan_hi,
+                                                   uintptr_t clean_cur_lr) noexcept {
+  const uintptr_t init_lr = override_lr & ~uintptr_t{1};
+  if (init_lr == 0U) return false;
+  uintptr_t queue[8]{init_lr};
+  size_t q_head = 0U;
+  size_t q_tail = 1U;
+  auto enqueue = [&](uintptr_t lr) noexcept {
+    const uintptr_t clean = lr & ~uintptr_t{1};
+    if (clean == 0U || q_tail >= 8U) return;
+    for (size_t i = 0U; i != q_tail; ++i) {
+      if (queue[i] == clean) return;
+    }
+    queue[q_tail++] = clean;
+  };
+  while (q_head < q_tail) {
+    const uintptr_t lr = queue[q_head++];
+    if (clean_cur_lr != 0U && clean_cur_lr == lr) return true;
+    if (scan_hi > scan_lo && arm32_stack_window_references_range(scan_lo, scan_hi, lr, lr + 4U)) {
+      return true;
+    }
+    // Follow tail-call stacked frames at the same entry_sp that hijacked LR from `lr`.
+    for (uint32_t i = 0U; i != tslot.proxy_stack.depth; ++i) {
+      const ProxyShadowFrame& pf = tslot.proxy_stack.frames[i];
+      if (pf.entry_sp == frame_entry_sp && (pf.caller_lr & ~uintptr_t{1}) == lr) {
+        enqueue(pf.override_lr);
+      }
+    }
+    for (uint32_t i = 0U; i != tslot.listener_stack.depth; ++i) {
+      const ListenerShadowFrame& lf = tslot.listener_stack.frames[i];
+      if (lf.entry_sp == frame_entry_sp && (lf.caller_lr & ~uintptr_t{1}) == lr) {
+        enqueue(lf.override_lr);
+      }
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool arm32_shadow_frame_still_live(const EngineThreadSlot& tslot,
+                                                 uintptr_t frame_entry_sp, uintptr_t override_lr,
+                                                 uintptr_t current_entry_sp,
+                                                 uintptr_t current_caller_lr) noexcept {
+  return arm32_override_lr_chain_matches(tslot, frame_entry_sp, override_lr, current_entry_sp,
+                                         frame_entry_sp, current_caller_lr & ~uintptr_t{1});
+}
+#endif
+
+// Detects a suspended coroutine stack occupying lower addresses inside a shared/merged anonymous
+// VMA when another coroutine executes at `current_entry_sp > frame_entry_sp`. On a genuine single
+// stack unwind (`siglongjmp`), unwinding upward from `(frame_entry_sp, genuine_caller_lr)` crosses
+// `>= current_entry_sp`; on a separate coroutine slab, it reaches end-of-stack strictly below
+// `current_entry_sp`.
+[[nodiscard]] __attribute__((noinline)) bool shadow_frame_is_separate_lower_coro_stack(
+    const EngineThreadSlot& tslot, uintptr_t frame_entry_sp, uintptr_t frame_caller_lr,
+    uintptr_t frame_caller_fp, uintptr_t frame_caller_alt_fp, uintptr_t frame_override_lr,
+    uint64_t frame_seq, uintptr_t current_entry_sp) noexcept {
+  if (frame_entry_sp == 0U || current_entry_sp <= frame_entry_sp ||
+      current_entry_sp - frame_entry_sp < 4096U) {
+    return false;
+  }
+  bounds_detail::ParsedVma vma;
+  if (!query_rw_stack_vma(frame_entry_sp, &vma)) return false;
+  if (vma.path[0] != '\0' && strstr(vma.path, "stack") != nullptr) return false;
+
+  const uintptr_t genuine_lr =
+      unwrap_genuine_caller_lr(tslot, frame_entry_sp, frame_caller_lr, frame_seq);
+  if (genuine_lr == 0U) return false;
+  const bool avoid_dl_iterate =
+      symbol_monitor_active_on_current_thread() || current_thread_on_altstack() ||
+      arena::is_locked_by_current_thread() || image_provider_detail::current_thread_in_provider();
+  backtracer::detail::UnwindModuleTable cached_tbl{};
+
+#if defined(__aarch64__)
+  (void)frame_caller_alt_fp;
+  (void)frame_override_lr;
+  raw_sys::ScopedMteTagCheckOverride mte_tco;
+  uint64_t regs[backtracer::detail::DwarfState::kMaxRegs];
+  raw_sys::raw_zero_bytes(regs, sizeof(regs));
+  regs[29] = static_cast<uint64_t>(frame_caller_fp);
+  regs[31] = static_cast<uint64_t>(frame_entry_sp);
+  uintptr_t cur_pc = strip_pac_insn_ptr(genuine_lr);
+  for (size_t step = 0U; step < 16U && cur_pc != 0U; ++step) {
+    const uintptr_t cur_sp = static_cast<uintptr_t>(regs[31]);
+    if (cur_sp >= current_entry_sp) return false;
+    if (step > 0U) {
+      cur_pc = strip_pac_insn_ptr(unwrap_genuine_caller_lr(tslot, cur_sp, cur_pc, frame_seq));
+      if (cur_pc == 0U) return false;
+    }
+    uintptr_t lookup_base = cur_pc;
+    uintptr_t orig_pc = 0U;
+    if (translate_trampoline_pc_for_unwind(cur_pc, &orig_pc) && orig_pc != 0U) {
+      lookup_base = orig_pc;
+    }
+    const uintptr_t lookup_pc = (lookup_base & ~uintptr_t{3}) - 1U;
+    uintptr_t next_raw_pc = 0U;
+    bool reached_end = false;
+    bool sig_frame = false;
+    bool stepped = false;
+    uintptr_t end_sp = 0U;
+    const bool eh_stepped =
+        step_a64_eh_frame_cached(cached_tbl, lookup_pc, false, avoid_dl_iterate, regs, cur_sp,
+                                 current_entry_sp, &next_raw_pc, &reached_end, &sig_frame, &end_sp);
+    if (reached_end) return end_sp < current_entry_sp;
+    if (eh_stepped) {
+      if (end_sp >= current_entry_sp) return false;
+      stepped = true;
+    }
+    if (!stepped) {
+      if (step > 0U && regs[29] == 0U && cur_sp < current_entry_sp) return true;
+      return false;
+    }
+    cur_pc = strip_pac_insn_ptr(next_raw_pc);
+  }
+  return false;
+#elif defined(__arm__)
+  if ((frame_override_lr & ~uintptr_t{1}) != 0U) {
+    const uintptr_t scan_lo = frame_entry_sp > 1024U ? (frame_entry_sp - 1024U) : 0U;
+    if (!arm32_override_lr_chain_matches(tslot, frame_entry_sp, frame_override_lr, scan_lo,
+                                         frame_entry_sp, 0U)) {
+      return false;
+    }
+  }
+  uint32_t regs[16];
+  raw_sys::raw_zero_bytes(regs, sizeof(regs));
+  regs[7] = static_cast<uint32_t>(frame_caller_alt_fp);
+  regs[11] = static_cast<uint32_t>(frame_caller_fp);
+  regs[13] = static_cast<uint32_t>(frame_entry_sp);
+  uintptr_t cur_pc = genuine_lr & ~uintptr_t{1};
+  for (size_t step = 0U; step < 16U && cur_pc != 0U; ++step) {
+    const uintptr_t cur_sp = static_cast<uintptr_t>(regs[13]);
+    if (cur_sp >= current_entry_sp) return false;
+    if (step > 0U) {
+      cur_pc = unwrap_genuine_caller_lr(tslot, cur_sp, cur_pc, frame_seq) & ~uintptr_t{1};
+      if (cur_pc == 0U) return false;
+    }
+    uintptr_t lookup_base = cur_pc;
+    uintptr_t orig_pc = 0U;
+    if (translate_trampoline_pc_for_unwind(cur_pc, &orig_pc) && orig_pc != 0U) {
+      lookup_base = orig_pc & ~uintptr_t{1};
+    }
+    const uintptr_t lookup_pc = lookup_base - 1U;
+    uintptr_t next_raw_pc = 0U;
+    bool reached_end = false;
+    bool sig_frame = false;
+    bool stepped = false;
+    bool cantunwind = false;
+    uintptr_t end_sp = 0U;
+    const bool a32_stepped = step_a32_unwind_cached(cached_tbl, lookup_pc, false, avoid_dl_iterate,
+                                                    regs, cur_sp, current_entry_sp, &next_raw_pc,
+                                                    &reached_end, &cantunwind, &sig_frame, &end_sp);
+    if (reached_end) return end_sp < current_entry_sp;
+    if (cantunwind) return step > 0U && cur_sp < current_entry_sp;
+    if (a32_stepped) {
+      if (end_sp >= current_entry_sp) return false;
+      stepped = true;
+    }
+    if (!stepped) return false;
+    cur_pc = next_raw_pc & ~uintptr_t{1};
+  }
+  return false;
+#else
+  (void)frame_caller_fp;
+  (void)frame_caller_alt_fp;
+  (void)frame_override_lr;
+  return false;
+#endif
+}
+
+template <typename Frame>
+[[nodiscard]] bool shadow_frame_keep_on_prune(
+    EngineThreadSlot& tslot, const Frame& top, uintptr_t current_entry_sp,
+    uintptr_t current_caller_lr, [[maybe_unused]] uintptr_t current_caller_fp,
+    [[maybe_unused]] uintptr_t current_exact_lr, [[maybe_unused]] bool start_is_exact_pc,
+    [[maybe_unused]] const yukiihook_c_register_context* opt_ctx,
+    bool* settled_cur_stack) noexcept {
+  if (top.entry_sp == 0U) return true;
+  if (!same_stack_region(tslot, top.entry_sp, current_entry_sp)) {
+    return !frame_on_exited_altstack_or_unmapped(top.entry_sp, current_entry_sp);
+  }
+  if (*settled_cur_stack) return true;
+  if (top.override_lr == 0U && top.gcs_frame_fp != 0U) {
+#if defined(__aarch64__)
+    if (current_entry_sp <= top.gcs_frame_fp &&
+        (current_caller_lr == 0U ||
+         a64_shadow_frame_still_on_stack(tslot, top.entry_sp, 0U, current_caller_lr,
+                                         current_entry_sp, current_caller_fp, current_exact_lr,
+                                         start_is_exact_pc, opt_ctx, top.gcs_frame_fp))) {
+      *settled_cur_stack = true;
+      return true;
+    }
+#else
+    if (top.entry_sp >= current_entry_sp) {
+      *settled_cur_stack = true;
+      return true;
+    }
+#endif
+  } else if (!start_is_exact_pc && top.entry_sp == current_entry_sp &&
+             strip_pac_insn_ptr(current_caller_lr) == strip_pac_insn_ptr(top.override_lr)) {
+    *settled_cur_stack = true;
+    return true;
+  } else if (top.entry_sp >= current_entry_sp) {
+#if defined(__aarch64__)
+    if ((top.entry_sp == current_entry_sp && current_caller_lr == 0U) ||
+        a64_shadow_frame_still_on_stack(tslot, top.entry_sp, top.override_lr, current_caller_lr,
+                                        current_entry_sp, current_caller_fp, current_exact_lr,
+                                        start_is_exact_pc, opt_ctx)) {
+      *settled_cur_stack = true;
+      return true;
+    }
+#elif defined(__arm__)
+    if (arm32_shadow_frame_still_live(tslot, top.entry_sp, top.override_lr, current_entry_sp,
+                                      current_caller_lr)) {
+      *settled_cur_stack = true;
+      return true;
+    }
+#endif
+  } else if (shadow_frame_is_separate_lower_coro_stack(
+                 tslot, top.entry_sp, top.caller_lr, top.caller_fp, top.caller_alt_fp,
+                 top.override_lr, top.seq, current_entry_sp)) {
+    return true;
+  }
+  return false;
+}
+
+void prune_unwound_proxy_frames(
+    EngineThreadSlot& tslot, uintptr_t current_entry_sp, uintptr_t current_caller_lr,
+    [[maybe_unused]] uintptr_t current_caller_fp, [[maybe_unused]] uintptr_t current_exact_lr,
+    [[maybe_unused]] bool start_is_exact_pc,
+    [[maybe_unused]] const yukiihook_c_register_context* opt_ctx) noexcept {
+  if (tslot.bypassed_thunk_target != 0U &&
+      (!same_stack_region(tslot, tslot.bypassed_thunk_sp, current_entry_sp) ||
+       current_entry_sp > tslot.bypassed_thunk_sp)) {
+    tslot.bypassed_thunk_target = 0U;
+    tslot.bypassed_thunk_sp = 0U;
+    tslot.bypassed_thunk_lr = 0U;
+  }
+  const pid_t self_tid = raw_sys::sys_gettid();
+  void* free_ext = nullptr;
+  {
+    ScopedShadowMut mut(&tslot, self_tid);
+    if (!mut.acquired) return;
+    bool settled_cur_stack = false;
+    for (uint32_t rem = tslot.proxy_stack.depth; rem != 0U; --rem) {
+      const uint32_t idx = rem - 1U;
+      const ProxyShadowFrame top = tslot.proxy_stack.frames[idx];
+      if (shadow_frame_keep_on_prune(tslot, top, current_entry_sp, current_caller_lr,
+                                     current_caller_fp, current_exact_lr, start_is_exact_pc,
+                                     opt_ctx, &settled_cur_stack)) {
+        continue;
+      }
+      const uint32_t cur_depth = tslot.proxy_stack.depth;
+      const ProxyShadowFrame popped = tslot.proxy_stack.frames[idx];
+      for (uint32_t k = idx; k + 1U < cur_depth; ++k) {
+        tslot.proxy_stack.frames[k] = tslot.proxy_stack.frames[k + 1U];
+      }
+      const uint32_t next_depth = cur_depth - 1U;
+      tslot.proxy_stack.depth = next_depth;
+      std::atomic_signal_fence(std::memory_order_acq_rel);
+      tslot.proxy_stack.frames[next_depth] = {};
+      tslot.proxy_stack.frames[next_depth].unwind_slot = -1;
+      if (idx == next_depth) {
+        tslot.hook_ctx = popped.prev_ctx;
+      }
+#if defined(__aarch64__)
+      free_a64_unwind_slot(&tslot, popped.unwind_slot, false);
+      if (popped.full_sve) dec_a64_full_sve_exits();
+#endif
+      if (popped.record != nullptr) {
+        if (popped.record->chain_pin != nullptr) {
+          popped.record->chain_pin->active_calls.fetch_sub(1U, std::memory_order_release);
+        }
+        popped.record->active_calls.fetch_sub(1U, std::memory_order_release);
+      }
+    }
+    if (tslot.proxy_stack.depth == 0U) {
+      free_ext = tslot.proxy_stack.detach_ext_raw();
+    }
+  }
+  if (free_ext != nullptr) arena::free_bytes(free_ext);
+}
+
+void prune_unwound_listener_frames(
+    EngineThreadSlot& tslot, uintptr_t current_entry_sp, uintptr_t current_caller_lr,
+    [[maybe_unused]] uintptr_t current_caller_fp, [[maybe_unused]] uintptr_t current_exact_lr,
+    [[maybe_unused]] bool start_is_exact_pc,
+    [[maybe_unused]] const yukiihook_c_register_context* opt_ctx) noexcept {
+  const pid_t self_tid = raw_sys::sys_gettid();
+  void* free_ext = nullptr;
+  void* deferred_overflows = nullptr;
+  {
+    ScopedShadowMut mut(&tslot, self_tid);
+    if (!mut.acquired) return;
+    bool settled_cur_stack = false;
+    for (uint32_t rem = tslot.listener_stack.depth; rem != 0U; --rem) {
+      const uint32_t idx = rem - 1U;
+      const ListenerShadowFrame& top = tslot.listener_stack.frames[idx];
+      if (shadow_frame_keep_on_prune(tslot, top, current_entry_sp, current_caller_lr,
+                                     current_caller_fp, current_exact_lr, start_is_exact_pc,
+                                     opt_ctx, &settled_cur_stack)) {
+        continue;
+      }
+      const uint32_t cur_depth = tslot.listener_stack.depth;
+      ListenerShadowFrame popped;
+      raw_sys::raw_copy_bytes(&popped, &tslot.listener_stack.frames[idx], sizeof(popped));
+      for (uint32_t k = idx; k + 1U < cur_depth; ++k) {
+        raw_sys::raw_copy_bytes(&tslot.listener_stack.frames[k],
+                                &tslot.listener_stack.frames[k + 1U], sizeof(ListenerShadowFrame));
+      }
+      const uint32_t next_depth = cur_depth - 1U;
+      ListenerShadowFrame& tail_ref = tslot.listener_stack.frames[next_depth];
+      tail_ref.hub = nullptr;
+      tail_ref.entry_sp = 0U;
+      tail_ref.unwind_slot = -1;
+      tail_ref.full_sve = false;
+      tail_ref.slot_count = 0U;
+      tail_ref.overflow_slots = nullptr;
+      std::atomic_signal_fence(std::memory_order_acq_rel);
+      tslot.listener_stack.depth = next_depth;
+      if (popped.overflow_slots != nullptr) {
+        *reinterpret_cast<void**>(popped.overflow_slots) = deferred_overflows;
+        deferred_overflows = popped.overflow_slots;
+      }
+#if defined(__aarch64__)
+      free_a64_unwind_slot(&tslot, popped.unwind_slot, false);
+      if (popped.full_sve) dec_a64_full_sve_exits();
+#endif
+      if (popped.hub != nullptr) {
+        if (popped.hub->chain_pin != nullptr) {
+          popped.hub->chain_pin->active_calls.fetch_sub(1U, std::memory_order_release);
+        }
+        popped.hub->active_calls.fetch_sub(1U, std::memory_order_release);
+      }
+    }
+    if (tslot.listener_stack.depth == 0U) {
+      free_ext = tslot.listener_stack.detach_ext_raw();
+    }
+  }
+  while (deferred_overflows != nullptr) {
+    void* next = *reinterpret_cast<void**>(deferred_overflows);
+    arena::free_bytes(deferred_overflows);
+    deferred_overflows = next;
+  }
+  if (free_ext != nullptr) arena::free_bytes(free_ext);
+}
+
+bool is_frame_sp_unwound(EngineThreadSlot& tslot, uintptr_t frame_sp,
+                         uintptr_t current_sp) noexcept {
+  if (frame_sp == 0U || current_sp == 0U) return false;
+  if (!same_stack_region(tslot, frame_sp, current_sp)) {
+    return frame_on_exited_altstack_or_unmapped(frame_sp, current_sp);
+  }
+  return current_sp > frame_sp;
+}
+
+void prune_unwound_dispatch_frames(
+    EngineThreadSlot& tslot, uintptr_t current_sp, [[maybe_unused]] uintptr_t current_caller_lr,
+    [[maybe_unused]] uintptr_t current_caller_fp, [[maybe_unused]] uintptr_t current_exact_lr,
+    [[maybe_unused]] bool start_is_exact_pc,
+    [[maybe_unused]] const yukiihook_c_register_context* opt_ctx) noexcept {
+  if (tslot.bypassed_thunk_target != 0U &&
+      (!same_stack_region(tslot, tslot.bypassed_thunk_sp, current_sp) ||
+       current_sp > tslot.bypassed_thunk_sp)) {
+    tslot.bypassed_thunk_target = 0U;
+    tslot.bypassed_thunk_sp = 0U;
+    tslot.bypassed_thunk_lr = 0U;
+  }
+  auto frame_unwound = [&](uintptr_t fsp) noexcept -> bool {
+    if (fsp == 0U || current_sp == 0U) return false;
+    if (!same_stack_region(tslot, fsp, current_sp)) {
+      return frame_on_exited_altstack_or_unmapped(fsp, current_sp);
+    }
+    if (current_sp > fsp) return true;
+#if defined(__aarch64__)
+    if (current_caller_lr != 0U) {
+      return !a64_shadow_frame_still_on_stack(tslot, 0U, 0U, current_caller_lr, current_sp,
+                                              current_caller_fp, current_exact_lr,
+                                              start_is_exact_pc, opt_ctx, 0U, fsp);
+    }
+#endif
+    return false;
+  };
+  listener_prune_tls_fallback_invocation(tslot, current_sp);
+  while (ActiveInvocationOverflowNode* ov = tslot.active_inv_stack.overflow_top) {
+    if (!frame_unwound(ov->frame.frame_sp)) break;
+    yukiihook_c_listener* lnode = ov->frame.listener_node;
+    tslot.active_inv_stack.overflow_top = ov->prev;
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+    arena::free_obj(ov);
+    if (lnode != nullptr) {
+      lnode->active_callbacks.fetch_sub(1U, std::memory_order_release);
+    }
+  }
+  if (tslot.active_inv_stack.overflow_top == nullptr) {
+    while (tslot.active_inv_stack.depth != 0U) {
+      const uint32_t idx = tslot.active_inv_stack.depth - 1U;
+      const ActiveInvocationFrame inv_top = tslot.active_inv_stack.frames[idx];
+      if (!frame_unwound(inv_top.frame_sp)) break;
+      tslot.active_inv_stack.frames[idx] = {};
+      std::atomic_signal_fence(std::memory_order_acq_rel);
+      tslot.active_inv_stack.depth = idx;
+      if (inv_top.listener_node != nullptr) {
+        inv_top.listener_node->active_callbacks.fetch_sub(1U, std::memory_order_release);
+      }
+    }
+  }
+  while (ActiveDispatchOverflowChunk* top = tslot.dispatch_stack.overflow_top) {
+    if (top->count == 0U) {
+      tslot.dispatch_stack.overflow_top = top->prev;
+      std::atomic_signal_fence(std::memory_order_acq_rel);
+      arena::free_obj(top);
+      continue;
+    }
+    const ActiveDispatchFrame d = top->frames[top->count - 1U];
+    if (!frame_unwound(d.frame_sp)) break;
+    if (top->count <= 1U) {
+      tslot.dispatch_stack.overflow_top = top->prev;
+      std::atomic_signal_fence(std::memory_order_acq_rel);
+      arena::free_obj(top);
+    } else {
+      const uint32_t next_cnt = top->count - 1U;
+      top->frames[next_cnt] = {};
+      std::atomic_signal_fence(std::memory_order_acq_rel);
+      top->count = next_cnt;
+    }
+    if (tslot.active_dispatch_depth != 0U) --tslot.active_dispatch_depth;
+    if (tslot.dispatch_stack.pushed_depth != 0U) --tslot.dispatch_stack.pushed_depth;
+    release_dispatch_frame_pins(d);
+    free_dispatch_frame_heaps(d);
+  }
+  if (tslot.dispatch_stack.overflow_top == nullptr) {
+    while (tslot.dispatch_stack.depth != 0U) {
+      const uint32_t idx = tslot.dispatch_stack.depth - 1U;
+      const ActiveDispatchFrame top = tslot.dispatch_stack.frames[idx];
+      if (!frame_unwound(top.frame_sp)) break;
+      tslot.dispatch_stack.frames[idx] = {};
+      std::atomic_signal_fence(std::memory_order_acq_rel);
+      tslot.dispatch_stack.depth = idx;
+      if (tslot.active_dispatch_depth != 0U) --tslot.active_dispatch_depth;
+      if (tslot.dispatch_stack.pushed_depth != 0U) --tslot.dispatch_stack.pushed_depth;
+      release_dispatch_frame_pins(top);
+      free_dispatch_frame_heaps(top);
+    }
+    if (tslot.dispatch_stack.depth == 0U) {
+      tslot.active_dispatch_depth = 0U;
+      tslot.dispatch_stack.pushed_depth = 0U;
+      tslot.dispatch_stack.failed_push_count = 0U;
+    } else {
+      while (tslot.dispatch_stack.failed_push_count != 0U &&
+             tslot.dispatch_stack.failed_pushes[tslot.dispatch_stack.failed_push_count - 1U] >
+                 tslot.active_dispatch_depth) {
+        --tslot.dispatch_stack.failed_push_count;
+      }
+    }
+  }
+}
+
+#if defined(__aarch64__)
+__attribute__((noinline)) static void prune_current_thread_unwound_frames_a64(
+    EngineThreadSlot& tslot, uintptr_t fp_val, uintptr_t sp_val, uintptr_t lr_val, uintptr_t pc_val,
+    const uint64_t (&saved_callee)[10]) noexcept {
+  yukiihook_c_register_context live_ctx;
+  raw_sys::raw_zero_bytes(&live_ctx, sizeof(live_ctx));
+  live_ctx.struct_size = sizeof(live_ctx);
+  live_ctx.arch = YUKIIHOOK_C_ARCH_ARM64;
+  raw_sys::raw_copy_bytes(&live_ctx.regs.arm64.x[19], saved_callee, sizeof(saved_callee));
+  prune_unwound_dispatch_frames(tslot, sp_val, pc_val, fp_val, lr_val, true, &live_ctx);
+  prune_unwound_proxy_frames(tslot, sp_val, pc_val, fp_val, lr_val, true, &live_ctx);
+  prune_unwound_listener_frames(tslot, sp_val, pc_val, fp_val, lr_val, true, &live_ctx);
+  if (tslot.proxy_stack.depth == 0U && tslot.listener_stack.depth == 0U) {
+    flush_deferred_a64_unwind_slot(&tslot);
+  }
+}
+#endif
+
+__attribute__((noinline)) void prune_current_thread_unwound_frames() noexcept {
+  EngineThreadSlot* tslot = find_current_thread_slot();
+  if (tslot == nullptr) return;
+  const bool inline_empty =
+      (tslot->proxy_stack.depth == 0U && tslot->listener_stack.depth == 0U &&
+       tslot->dispatch_stack.depth == 0U && tslot->dispatch_stack.overflow_top == nullptr &&
+       tslot->active_dispatch_depth == 0U && tslot->active_inv_stack.depth == 0U &&
+       tslot->active_inv_stack.overflow_top == nullptr);
+  if (inline_empty) {
+    const uintptr_t cur_sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    listener_prune_tls_fallback_invocation(*tslot, cur_sp);
+    return;
+  }
+#if defined(__aarch64__)
+  raw_sys::ScopedMteTagCheckOverride mte_tco;
+  uintptr_t fp_val = 0U;
+  uintptr_t sp_val = 0U;
+  uintptr_t lr_val = 0U;
+  uintptr_t pc_val = 0U;
+  uint64_t saved_callee[10]{};
+  __asm__ volatile(
+      "stp x19, x20, [%4, #0]\n\t"
+      "stp x21, x22, [%4, #16]\n\t"
+      "stp x23, x24, [%4, #32]\n\t"
+      "stp x25, x26, [%4, #48]\n\t"
+      "stp x27, x28, [%4, #64]\n\t"
+      "mov %0, x29\n\t"
+      "mov %1, sp\n\t"
+      "mov %2, x30\n\t"
+      "adr %3, .\n\t"
+      : "=&r"(fp_val), "=&r"(sp_val), "=&r"(lr_val), "=&r"(pc_val)
+      : "r"(saved_callee)
+      : "memory");
+  prune_current_thread_unwound_frames_a64(*tslot, fp_val, sp_val, lr_val, pc_val, saved_callee);
+#elif defined(__arm__)
+  const uintptr_t cur_sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+  prune_unwound_dispatch_frames(*tslot, cur_sp);
+  prune_unwound_proxy_frames(*tslot, cur_sp, 0U);
+  prune_unwound_listener_frames(*tslot, cur_sp, 0U);
+#endif
+}
+
+class ProxyReclaimQueue {
+ public:
+  static constexpr size_t kInlineMax = 256U;
+
+  void retire(const RetiredProxyItem& item) noexcept {
+    if (item.proxy == nullptr && item.instrument == nullptr && item.provider_lease_token == 0U &&
+        item.extra_pin == nullptr)
+      return;
+    RetiredProxyItem to_store = item;
+    if (!item.lease_only && alloc_detail::current_reclaim_mode() == YUKIIHOOK_C_RECLAIM_NEVER) {
+      to_store = RetiredProxyItem{};
+      if (item.proxy != nullptr) proxy_acquire(item.proxy);
+      to_store.proxy = item.proxy;
+      to_store.instrument = item.instrument;
+      to_store.extra_pin = item.extra_pin;
+      to_store.provider_lease_token = item.provider_lease_token;
+      to_store.target_address = item.target_address;
+      to_store.instance_token = item.instance_token;
+      to_store.lease_only = true;
+      to_store.ready_ns = item.provider_lease_token != 0U ? item.ready_ns : 0ULL;
+    }
+    arena::LockGuard<arena::InternalMutex> lock(mutex_);
+    drain_locked(false);
+    enqueue_locked(to_store);
+  }
+
+  void drain(bool force) noexcept {
+    arena::LockGuard<arena::InternalMutex> lock(mutex_);
+    drain_locked(force);
+  }
+
+  [[nodiscard]] bool idle() noexcept {
+    arena::LockGuard<arena::InternalMutex> lock(mutex_);
+    drain_locked(false);
+    return draining_in_progress_ == 0U && count_ == 0U && overflow_head_ == nullptr;
+  }
+
+  [[nodiscard]] bool has_active_calls_in_range(uint64_t instance_token, uintptr_t start,
+                                               uintptr_t end) noexcept {
+    arena::LockGuard<arena::InternalMutex> lock(mutex_);
+    auto check_item = [&](const RetiredProxyItem& item) noexcept -> bool {
+      if (item.proxy != nullptr && item.proxy->active_calls.load(std::memory_order_acquire) != 0U) {
+        const uintptr_t addr = item.proxy->target_address & ~uintptr_t{1};
+        if ((instance_token != 0U && item.proxy->instance_token == instance_token) ||
+            (start < end && addr >= start && addr < end)) {
+          return true;
+        }
+      }
+      if (item.instrument != nullptr &&
+          item.instrument->active_calls.load(std::memory_order_acquire) != 0U) {
+        const uintptr_t addr = item.instrument->address & ~uintptr_t{1};
+        if ((instance_token != 0U && item.instrument->instance_token == instance_token) ||
+            (start < end && addr >= start && addr < end)) {
+          return true;
+        }
+      }
+      if (item.extra_pin != nullptr &&
+          item.extra_pin->active_calls.load(std::memory_order_acquire) != 0U) {
+        const uint64_t tok = item.instance_token != 0U
+                                 ? item.instance_token
+                                 : (item.proxy != nullptr ? item.proxy->instance_token : 0U);
+        const uintptr_t addr = (item.target_address != 0U
+                                    ? item.target_address
+                                    : (item.proxy != nullptr ? item.proxy->target_address : 0U)) &
+                               ~uintptr_t{1};
+        if ((instance_token != 0U && tok == instance_token) ||
+            (start < end && addr >= start && addr < end)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    for (size_t i = 0U; i != count_; ++i) {
+      if (check_item(items_[i])) return true;
+    }
+    for (const OverflowChunk* c = overflow_head_; c != nullptr; c = c->next) {
+      for (size_t i = 0U; i != c->count; ++i) {
+        if (check_item(c->items[i])) return true;
+      }
+    }
+    return false;
+  }
+
+ private:
+  struct OverflowChunk {
+    static constexpr size_t kCap = 64U;
+    RetiredProxyItem items[kCap]{};
+    size_t count = 0U;
+    OverflowChunk* next = nullptr;
+  };
+
+  [[nodiscard]] static bool item_is_ready_and_clear(const RetiredProxyItem& item, uint64_t now,
+                                                    bool force, uintptr_t caller_fp) noexcept {
+    const bool time_ok = force || (item.ready_ns != UINT64_MAX && now >= item.ready_ns);
+    const bool proxy_done =
+        item.proxy == nullptr || item.proxy->active_calls.load(std::memory_order_acquire) == 0U;
+    const bool inst_done = item.instrument == nullptr ||
+                           item.instrument->active_calls.load(std::memory_order_acquire) == 0U;
+    const bool extra_done = item.extra_pin == nullptr ||
+                            item.extra_pin->active_calls.load(std::memory_order_acquire) == 0U;
+    if (!time_ok || !proxy_done || !inst_done || !extra_done) return false;
+    if (!item.lease_only && item.trampoline != nullptr &&
+        item.tramp_ret_hi_off > item.tramp_ret_lo_off) {
+      const uintptr_t inv_tbase = ~(reinterpret_cast<uintptr_t>(item.trampoline) & ~uintptr_t{1});
+      if ((~inv_tbase) > UINTPTR_MAX - 512U ||
+          alloc_detail::any_stack_references_inverted_range(
+              inv_tbase - item.tramp_ret_lo_off, inv_tbase - item.tramp_ret_hi_off, caller_fp)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static void release_verified_item(const RetiredProxyItem& item) noexcept {
+    if (item.lease_only) {
+      if (item.provider_lease_token != 0U) {
+        image_provider_detail::release_lease(item.provider_lease_token);
+      }
+      if (item.proxy != nullptr) proxy_release(item.proxy);
+      if (item.extra_pin != nullptr) chain_pin_release(item.extra_pin);
+      return;
+    }
+#if defined(__arm__)
+    if (item.deflector_key != 0U) {
+      arm32_deflector::release_route_immediate(item.deflector_key, item.deflector_gen, false,
+                                               false);
+    }
+#endif
+    if (item.trampoline != nullptr) {
+      trampoline_pool().release_slot_expected(item.trampoline, item.trampoline_pooled,
+                                              item.trampoline_gen);
+    }
+#if defined(__aarch64__)
+    for (uint8_t k = 0; k != item.island_count; ++k) {
+      if (item.islands[k] != nullptr) {
+        if (item.island_mini[k]) {
+          mini_island_pool().release_slot_expected(item.islands[k], item.island_pooled[k],
+                                                   item.island_gens[k]);
+        } else {
+          island_pool().release_slot_expected(item.islands[k], item.island_pooled[k],
+                                              item.island_gens[k]);
+        }
+      }
+    }
+#elif defined(__arm__)
+    if (item.island != nullptr) {
+      if (item.island_mini) {
+        mini_island_pool().release_slot_expected(item.island, item.island_pooled, item.island_gen);
+      } else {
+        island_pool().release_slot_expected(item.island, item.island_pooled, item.island_gen);
+      }
+    }
+#endif
+    if (item.proxy_stub != nullptr) {
+      island_pool().release_slot_expected(raw_stub_ptr(item.proxy_stub), item.proxy_stub_pooled,
+                                          item.proxy_stub_gen);
+    }
+    if (item.proxy != nullptr) proxy_release(item.proxy);
+    if (item.extra_pin != nullptr) chain_pin_release(item.extra_pin);
+    if (item.instrument != nullptr) arena::free_obj(item.instrument);
+    if (item.provider_lease_token != 0U) {
+      image_provider_detail::release_lease(item.provider_lease_token);
+    }
+  }
+
+  void enqueue_locked(const RetiredProxyItem& item) noexcept {
+    if (count_ < kInlineMax) {
+      items_[count_++] = item;
+      return;
+    }
+    OverflowChunk* chunk = overflow_tail_;
+    if (chunk == nullptr || chunk->count >= OverflowChunk::kCap) {
+      chunk = arena::alloc_obj<OverflowChunk>();
+      if (chunk == nullptr) return;
+      if (overflow_tail_ != nullptr)
+        overflow_tail_->next = chunk;
+      else
+        overflow_head_ = chunk;
+      overflow_tail_ = chunk;
+    }
+    chunk->items[chunk->count++] = item;
+  }
+
+  static bool collect_item_guards(const RetiredProxyItem& item, quiesce_detail::GuardRange* ranges,
+                                  size_t* range_count, size_t range_cap, bool* need_proxy,
+                                  bool* need_inst) noexcept {
+    if (item.lease_only) return true;
+    if (item.proxy != nullptr) *need_proxy = true;
+    if (item.instrument != nullptr) *need_inst = true;
+    if (item.trampoline != nullptr) {
+      const uintptr_t tbase = reinterpret_cast<uintptr_t>(item.trampoline) & ~uintptr_t{1};
+      uintptr_t ret_lo = 0U;
+      uintptr_t ret_hi = 0U;
+      if (tbase != 0U && tbase <= UINTPTR_MAX - 512U) {
+        if (item.tramp_ret_hi_off > item.tramp_ret_lo_off && item.tramp_ret_hi_off <= 512U) {
+          ret_lo = tbase + item.tramp_ret_lo_off;
+          ret_hi = tbase + item.tramp_ret_hi_off;
+        } else if (item.instrument != nullptr) {
+          ret_lo = tbase;
+          ret_hi = tbase + 512U;
+        }
+        if (!append_guard_range_checked(ranges, range_count, range_cap, tbase, tbase + 512U, ret_lo,
+                                        ret_hi)) {
+          return false;
+        }
+      }
+    }
+    if (!append_stub_guard_range(item.proxy_stub, 64U, ranges, range_count, range_cap)) {
+      return false;
+    }
+#if defined(__aarch64__)
+    for (uint8_t k = 0U; k != item.island_count; ++k) {
+      if (!append_stub_guard_range(item.islands[k], item.island_mini[k] ? 24U : 64U, ranges,
+                                   range_count, range_cap)) {
+        return false;
+      }
+    }
+#elif defined(__arm__)
+    if (!append_stub_guard_range(item.island, item.island_mini ? 8U : 64U, ranges, range_count,
+                                 range_cap)) {
+      return false;
+    }
+#endif
+    return true;
+  }
+
+  // Separate noinline frame with scrubbed stack buffer so plaintext ret_guard addresses
+  // never linger on drain_locked()'s stack frame and cause self-matches.
+  [[nodiscard]] __attribute__((noinline)) bool verify_peer_guards_locked(
+      const RetiredProxyItem* batch, size_t batch_count) noexcept {
+    constexpr size_t kRangeCap = 64U;
+    quiesce_detail::GuardRange ranges[kRangeCap]{};
+    size_t range_count = 0U;
+    bool need_proxy = false;
+    bool need_inst = false;
+    bool overflowed = false;
+    for (size_t i = 0U; i != batch_count; ++i) {
+      if (!collect_item_guards(batch[i], ranges, &range_count, kRangeCap, &need_proxy,
+                               &need_inst)) {
+        overflowed = true;
+        break;
+      }
+    }
+    if (!overflowed && range_count != 0U) {
+      if (!append_dispatch_guard_ranges(need_proxy, false, need_inst, ranges, &range_count,
+                                        kRangeCap)) {
+        overflowed = true;
+      }
+    }
+    bool peer_clear = !overflowed;
+    if (peer_clear && range_count != 0U) {
+      ++draining_in_progress_;
+      mutex_.unlock();
+      QuiesceGuard q;
+      peer_clear = q.acquire_batch(ranges, range_count);
+      q.release();
+      mutex_.lock();
+      if (draining_in_progress_ != 0U) --draining_in_progress_;
+    }
+    scrub_guard_ranges(ranges, kRangeCap);
+    return peer_clear;
+  }
+
+  void drain_locked(bool force) noexcept {
+    if (force) {
+      while (draining_in_progress_ != 0U) {
+        mutex_.unlock();
+        raw_sys::sys_sched_yield();
+        mutex_.lock();
+      }
+    }
+    if (count_ == 0U && overflow_head_ == nullptr) return;
+    const uintptr_t caller_fp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    const uint64_t now = force ? UINT64_MAX : alloc_detail::monotonic_ns();
+    const bool need_mt_quiesce = !single_threaded_process() &&
+                                 !detail::is_thread_batch_quiesced() &&
+                                 detail::active_backend_allows_userspace_quiesce();
+    for (;;) {
+      constexpr size_t kBatchCap = 8U;
+      RetiredProxyItem batch[kBatchCap]{};
+      size_t batch_count = 0U;
+
+      size_t write_idx = 0U;
+      for (size_t i = 0U; i != count_; ++i) {
+        if (batch_count < kBatchCap && item_is_ready_and_clear(items_[i], now, force, caller_fp)) {
+          batch[batch_count++] = items_[i];
+        } else {
+          items_[write_idx++] = items_[i];
+        }
+      }
+      count_ = write_idx;
+
+      OverflowChunk* prev = nullptr;
+      OverflowChunk* cur = overflow_head_;
+      overflow_tail_ = nullptr;
+      while (cur != nullptr) {
+        size_t c_write = 0U;
+        for (size_t i = 0U; i != cur->count; ++i) {
+          if (batch_count < kBatchCap &&
+              item_is_ready_and_clear(cur->items[i], now, force, caller_fp)) {
+            batch[batch_count++] = cur->items[i];
+          } else if (count_ < kInlineMax) {
+            items_[count_++] = cur->items[i];
+          } else {
+            cur->items[c_write++] = cur->items[i];
+          }
+        }
+        cur->count = c_write;
+        OverflowChunk* next = cur->next;
+        if (c_write == 0U) {
+          if (prev != nullptr)
+            prev->next = next;
+          else
+            overflow_head_ = next;
+          arena::free_obj(cur);
+        } else {
+          prev = cur;
+          overflow_tail_ = cur;
+        }
+        cur = next;
+      }
+
+      if (batch_count == 0U) break;
+      bool deferred_peer_busy = false;
+      if (need_mt_quiesce) {
+        if (!verify_peer_guards_locked(batch, batch_count)) {
+          deferred_peer_busy = true;
+          size_t safe_count = 0U;
+          if (batch_count == 1U) {
+            enqueue_locked(batch[0]);
+          } else {
+            for (size_t i = 0U; i != batch_count; ++i) {
+              if (verify_peer_guards_locked(&batch[i], 1U)) {
+                batch[safe_count++] = batch[i];
+              } else {
+                enqueue_locked(batch[i]);
+              }
+            }
+          }
+          batch_count = safe_count;
+          if (batch_count == 0U) break;
+        }
+      }
+      for (size_t i = 0U; i != batch_count; ++i) {
+        if (item_is_ready_and_clear(batch[i], now, force, caller_fp)) {
+          release_verified_item(batch[i]);
+        } else {
+          enqueue_locked(batch[i]);
+        }
+      }
+      if (deferred_peer_busy) break;
+    }
+  }
+
+ public:
+  void sanitize_after_fork_child() noexcept {
+    mutex_.reset_after_fork();
+    draining_in_progress_ = 0U;
+    auto clear_item = [](RetiredProxyItem& it) noexcept {
+      if (it.proxy != nullptr) it.proxy->active_calls.store(0U, std::memory_order_relaxed);
+      if (it.instrument != nullptr)
+        it.instrument->active_calls.store(0U, std::memory_order_relaxed);
+      if (it.extra_pin != nullptr) it.extra_pin->active_calls.store(0U, std::memory_order_relaxed);
+    };
+    for (size_t i = 0U; i != count_; ++i) clear_item(items_[i]);
+    for (OverflowChunk* oc = overflow_head_; oc != nullptr; oc = oc->next) {
+      for (size_t i = 0U; i != oc->count; ++i) clear_item(oc->items[i]);
+    }
+  }
+
+ private:
+  arena::InternalMutex mutex_{};
+  RetiredProxyItem items_[kInlineMax]{};
+  size_t count_ = 0U;
+  uint32_t draining_in_progress_ = 0U;
+  OverflowChunk* overflow_head_ = nullptr;
+  OverflowChunk* overflow_tail_ = nullptr;
+};
+
+static_assert(std::is_trivially_destructible_v<ProxyReclaimQueue>,
+              "ProxyReclaimQueue must remain trivially destructible");
+
+[[nodiscard]] ProxyReclaimQueue& proxy_reclaim_queue() noexcept {
+  static ProxyReclaimQueue queue;
+  return queue;
+}
+
+void proxy_reclaim_retire(const RetiredProxyItem& item) noexcept {
+  proxy_reclaim_queue().retire(item);
+}
+void proxy_reclaim_drain(bool force) noexcept { proxy_reclaim_queue().drain(force); }
+bool proxy_reclaim_idle() noexcept { return proxy_reclaim_queue().idle(); }
+bool proxy_reclaim_has_active_calls_in_range(uint64_t instance_token, uintptr_t start,
+                                             uintptr_t end) noexcept {
+  return proxy_reclaim_queue().has_active_calls_in_range(instance_token, start, end);
+}
+
+void prune_peer_unwound_frames_via_quiesce() noexcept {
+  if (is_thread_batch_quiesced() || arena::is_locked_by_current_thread() ||
+      current_thread_on_altstack()) {
+    return;
+  }
+  const pid_t self_tid = raw_sys::sys_gettid();
+  if (self_tid <= 0 || g_initializing_tids.contains(self_tid) ||
+      g_thread_table.mutex_owner_tid.load(std::memory_order_relaxed) == self_tid) {
+    return;
+  }
+
+  void* deferred_bytes = nullptr;
+  ActiveDispatchOverflowChunk* deferred_disp = nullptr;
+  ActiveInvocationOverflowNode* deferred_inv = nullptr;
+  auto defer_bytes = [&](void* raw) noexcept {
+    if (raw == nullptr) return;
+    *reinterpret_cast<void**>(raw) = deferred_bytes;
+    deferred_bytes = raw;
+  };
+
+  // Pre-warm current thread's sig_guard probe slot before pausing peer threads so stack reads
+  // inside QuiesceGuard never contend on zero_tls locks or arena allocation.
+  (void)sig_guard::guarded_run([]() noexcept {});
+
+  {
+    QuiesceGuard quiesce;
+    if (!quiesce.acquire(0U, 0U)) return;
+
+    auto find_peer_slot_paused = [&](pid_t peer_tid) noexcept -> EngineThreadSlot* {
+      for (size_t i = 0U; i != EngineThreadTable::kInlineCap; ++i) {
+        if (g_thread_table.inline_slots[i].load_owner_tid(std::memory_order_acquire) == peer_tid) {
+          return &g_thread_table.inline_slots[i];
+        }
+      }
+      for (EngineThreadSegment* seg = g_thread_table.overflow_head.load(std::memory_order_acquire);
+           seg != nullptr; seg = seg->next.load(std::memory_order_acquire)) {
+        for (size_t i = 0U; i != EngineThreadSegment::kCap; ++i) {
+          if (seg->slots[i].load_owner_tid(std::memory_order_acquire) == peer_tid) {
+            return &seg->slots[i];
+          }
+        }
+      }
+      return nullptr;
+    };
+
+    quiesce.for_each_paused_peer([&](pid_t peer_tid, uintptr_t peer_sp, uintptr_t peer_pc,
+                                     uintptr_t peer_lr, const void* peer_uctx,
+                                     bool peer_on_alt) noexcept {
+      if (peer_on_alt || peer_sp == 0U) return;
+      if (pc_in_shadow_dispatch_transition(peer_pc)) return;
+      EngineThreadSlot* pslot = find_peer_slot_paused(peer_tid);
+      if (pslot == nullptr) return;
+
+#if defined(__aarch64__)
+      yukiihook_c_register_context peer_ctx{};
+      uintptr_t peer_fp = 0U;
+      const yukiihook_c_register_context* peer_ctx_ptr = nullptr;
+      if (peer_uctx != nullptr) {
+        const auto* uc = static_cast<const ucontext_t*>(peer_uctx);
+        peer_ctx.struct_size = sizeof(peer_ctx);
+        peer_ctx.arch = YUKIIHOOK_C_ARCH_ARM64;
+        for (size_t r = 0U; r < 29U; ++r) {
+          peer_ctx.regs.arm64.x[r] = static_cast<uint64_t>(uc->uc_mcontext.regs[r]);
+        }
+        peer_fp = static_cast<uintptr_t>(uc->uc_mcontext.regs[29]);
+        peer_ctx_ptr = &peer_ctx;
+      }
+#else
+      (void)peer_pc;
+      (void)peer_lr;
+#endif
+
+      auto peer_cpp_frame_unwound = [&](uintptr_t frame_sp) noexcept -> bool {
+        if (frame_sp == 0U || !same_stack_region(*pslot, frame_sp, peer_sp)) return false;
+        if (peer_sp > frame_sp) return true;
+#if defined(__aarch64__)
+        if (peer_pc != 0U) {
+          return !a64_shadow_frame_still_on_stack(*pslot, 0U, 0U, peer_pc, peer_sp, peer_fp,
+                                                  peer_lr, true, peer_ctx_ptr, 0U, frame_sp, true,
+                                                  true);
+        }
+#elif defined(__arm__)
+        if (peer_uctx != nullptr) {
+          return !a32_shadow_frame_still_on_stack(*pslot, 0U, 0U, peer_uctx, frame_sp);
+        }
+#endif
+        return false;
+      };
+
+      auto peer_shadow_frame_unwound = [&](uintptr_t entry_sp, uintptr_t override_lr,
+                                           uintptr_t gcs_fp) noexcept -> bool {
+        const uintptr_t ref_sp = gcs_fp != 0U ? gcs_fp : entry_sp;
+        if (ref_sp == 0U || !same_stack_region(*pslot, ref_sp, peer_sp)) return false;
+        if (peer_sp > ref_sp) return true;
+#if defined(__aarch64__)
+        if (peer_pc != 0U) {
+          return !a64_shadow_frame_still_on_stack(*pslot, entry_sp, override_lr, peer_pc, peer_sp,
+                                                  peer_fp, peer_lr, true, peer_ctx_ptr, gcs_fp, 0U,
+                                                  true, true);
+        }
+#elif defined(__arm__)
+        (void)gcs_fp;
+        if (peer_uctx != nullptr) {
+          return !a32_shadow_frame_still_on_stack(*pslot, entry_sp, override_lr, peer_uctx, 0U);
+        }
+#else
+        (void)override_lr;
+#endif
+        return false;
+      };
+
+      raw_sys::ScopedMteTagCheckOverride mte_tco;
+      listener_prune_peer_tls_fallback_invocation(peer_tid, *pslot, peer_sp);
+      while (ActiveInvocationOverflowNode* ov = pslot->active_inv_stack.overflow_top) {
+        if (!peer_cpp_frame_unwound(ov->frame.frame_sp)) break;
+        yukiihook_c_listener* lnode = ov->frame.listener_node;
+        pslot->active_inv_stack.overflow_top = ov->prev;
+        ov->prev = deferred_inv;
+        deferred_inv = ov;
+        if (lnode != nullptr) {
+          lnode->active_callbacks.fetch_sub(1U, std::memory_order_release);
+        }
+      }
+      if (pslot->active_inv_stack.overflow_top == nullptr) {
+        while (pslot->active_inv_stack.depth != 0U) {
+          const uint32_t idx = pslot->active_inv_stack.depth - 1U;
+          const ActiveInvocationFrame inv_top = pslot->active_inv_stack.frames[idx];
+          if (!peer_cpp_frame_unwound(inv_top.frame_sp)) break;
+          pslot->active_inv_stack.frames[idx] = {};
+          pslot->active_inv_stack.depth = idx;
+          if (inv_top.listener_node != nullptr) {
+            inv_top.listener_node->active_callbacks.fetch_sub(1U, std::memory_order_release);
+          }
+        }
+      }
+      while (ActiveDispatchOverflowChunk* top = pslot->dispatch_stack.overflow_top) {
+        if (top->count == 0U) {
+          pslot->dispatch_stack.overflow_top = top->prev;
+          top->prev = deferred_disp;
+          deferred_disp = top;
+          continue;
+        }
+        const ActiveDispatchFrame d = top->frames[top->count - 1U];
+        if (!peer_cpp_frame_unwound(d.frame_sp)) break;
+        if (top->count <= 1U) {
+          pslot->dispatch_stack.overflow_top = top->prev;
+          top->prev = deferred_disp;
+          deferred_disp = top;
+        } else {
+          const uint32_t next_cnt = top->count - 1U;
+          top->frames[next_cnt] = {};
+          top->count = next_cnt;
+        }
+        if (pslot->active_dispatch_depth != 0U) --pslot->active_dispatch_depth;
+        if (pslot->dispatch_stack.pushed_depth != 0U) --pslot->dispatch_stack.pushed_depth;
+        release_dispatch_frame_pins(d);
+        defer_bytes(d.leave_overflow_slots);
+        defer_bytes(d.enter_snap_heap);
+        defer_bytes(d.enter_leave_heap);
+      }
+      if (pslot->dispatch_stack.overflow_top == nullptr) {
+        while (pslot->dispatch_stack.depth != 0U) {
+          const uint32_t idx = pslot->dispatch_stack.depth - 1U;
+          const ActiveDispatchFrame d = pslot->dispatch_stack.frames[idx];
+          if (!peer_cpp_frame_unwound(d.frame_sp)) break;
+          pslot->dispatch_stack.frames[idx] = {};
+          pslot->dispatch_stack.depth = idx;
+          if (pslot->active_dispatch_depth != 0U) --pslot->active_dispatch_depth;
+          if (pslot->dispatch_stack.pushed_depth != 0U) --pslot->dispatch_stack.pushed_depth;
+          release_dispatch_frame_pins(d);
+          defer_bytes(d.leave_overflow_slots);
+          defer_bytes(d.enter_snap_heap);
+          defer_bytes(d.enter_leave_heap);
+        }
+      }
+      while (pslot->proxy_stack.depth != 0U) {
+        const uint32_t idx = pslot->proxy_stack.depth - 1U;
+        const ProxyShadowFrame f = pslot->proxy_stack.frames[idx];
+        if (!peer_shadow_frame_unwound(f.entry_sp, f.override_lr, f.gcs_frame_fp)) break;
+        pslot->proxy_stack.frames[idx] = {};
+        pslot->proxy_stack.frames[idx].unwind_slot = -1;
+        pslot->proxy_stack.depth = idx;
+        pslot->hook_ctx = f.prev_ctx;
+#if defined(__aarch64__)
+        release_a64_unwind_slot_bit(f.unwind_slot);
+        if (f.full_sve) dec_a64_full_sve_exits();
+#endif
+        if (f.record != nullptr) {
+          if (f.record->chain_pin != nullptr) {
+            f.record->chain_pin->active_calls.fetch_sub(1U, std::memory_order_release);
+          }
+          f.record->active_calls.fetch_sub(1U, std::memory_order_release);
+        }
+      }
+      if (pslot->proxy_stack.depth == 0U) {
+        defer_bytes(pslot->proxy_stack.detach_ext_raw());
+      }
+      while (pslot->listener_stack.depth != 0U) {
+        const uint32_t idx = pslot->listener_stack.depth - 1U;
+        ListenerShadowFrame& lref = pslot->listener_stack.frames[idx];
+        if (!peer_shadow_frame_unwound(lref.entry_sp, lref.override_lr, lref.gcs_frame_fp)) break;
+        ListenerTargetHub* hub = lref.hub;
+        int32_t uslot = lref.unwind_slot;
+        bool full_sve = lref.full_sve;
+        defer_bytes(lref.overflow_slots);
+        lref.hub = nullptr;
+        lref.caller_lr = 0U;
+        lref.entry_sp = 0U;
+        lref.override_lr = 0U;
+        lref.unwind_slot = -1;
+        lref.full_sve = false;
+        lref.target_address = nullptr;
+        lref.slot_count = 0U;
+        lref.overflow_slots = nullptr;
+        lref.gcs_frame_fp = 0U;
+        pslot->listener_stack.depth = idx;
+#if defined(__aarch64__)
+        release_a64_unwind_slot_bit(uslot);
+        if (full_sve) dec_a64_full_sve_exits();
+#else
+        (void)uslot;
+        (void)full_sve;
+#endif
+        if (hub != nullptr) {
+          if (hub->chain_pin != nullptr) {
+            hub->chain_pin->active_calls.fetch_sub(1U, std::memory_order_release);
+          }
+          hub->active_calls.fetch_sub(1U, std::memory_order_release);
+        }
+      }
+      if (pslot->listener_stack.depth == 0U) {
+        defer_bytes(pslot->listener_stack.detach_ext_raw());
+      }
+    });
+  }
+
+  while (deferred_bytes != nullptr) {
+    void* next = *reinterpret_cast<void**>(deferred_bytes);
+    arena::free_bytes(deferred_bytes);
+    deferred_bytes = next;
+  }
+  while (deferred_disp != nullptr) {
+    ActiveDispatchOverflowChunk* next = deferred_disp->prev;
+    arena::free_obj(deferred_disp);
+    deferred_disp = next;
+  }
+  while (deferred_inv != nullptr) {
+    ActiveInvocationOverflowNode* next = deferred_inv->prev;
+    arena::free_obj(deferred_inv);
+    deferred_inv = next;
+  }
+}
+#endif
+
+}  // namespace yukiihook::detail::engine_internal
+
+namespace yukiihook::detail {
+
+bool engine_sanitize_after_fork_child(pid_t parent_tid, pid_t child_tid) noexcept {
+  using namespace engine_internal;
+  arena::sanitize_after_fork_child();
+  bool need_deferred_tx = patch_backend_sanitize_after_fork_child();
+  sanitize_all_pools_after_fork_child(parent_tid, child_tid);
+  image_provider_detail::sanitize_after_fork_child(parent_tid);
+  bounds_detail::sanitize_after_fork_child();
+  sym_cache::sanitize_after_fork_child();
+#if defined(__aarch64__) || defined(__arm__)
+  trap_dispatch::sanitize_after_fork_child();
+#endif
+#if defined(__arm__)
+  arm32_deflector::sanitize_after_fork_child();
+#endif
+  g_tx_mutex.reset_after_fork();
+  g_tx_mutex_owner_tid.store(0, std::memory_order_release);
+  g_thread_table.overflow_mutex.reset_after_fork();
+  g_thread_table.active_walkers.store(0U, std::memory_order_release);
+  g_thread_table.mutex_owner_tid.store(0, std::memory_order_release);
+  g_initializing_tids.reset_after_fork();
+#if YUKIIHOOK_ENABLE_PTHREAD_TSD
+  if (g_fast_slot_tls_key_state.load(std::memory_order_relaxed) == 1U) {
+    // Another parent thread may have held libc's internal pthread_key_create lock at fork time.
+    g_fast_slot_tls_key_state.store(3U, std::memory_order_release);
+  }
+#endif
+  for (size_t i = 0U; i != 64U; ++i) {
+    g_tls_probe_active_tps[i].store(0U, std::memory_order_relaxed);
+  }
+  clear_all_fast_slot_caches();
+
+  core_hook_sanitize_after_fork_child();
+  chain_manager_sanitize_after_fork_child();
+  slot_manager_sanitize_after_fork_child();
+  backtrace_sanitize_after_fork_child();
+#if defined(__aarch64__) || defined(__arm__)
+  listener_manager_sanitize_after_fork_child();
+  listener_sanitize_tls_fallback_after_fork_child(parent_tid);
+  proxy_reclaim_queue().sanitize_after_fork_child();
+  g_errno_probe_active_count.store(0U, std::memory_order_relaxed);
+  for (size_t i = 0U; i != kErrnoProbeCap; ++i) {
+    g_errno_probe_active_keys[i].store(0U, std::memory_order_relaxed);
+  }
+#endif
+#if defined(__aarch64__) || defined(__arm__)
+  dispatch_vec_and_unwind_sanitize_after_fork_child();
+#endif
+
+  const pid_t child_pid = raw_sys::sys_getpid();
+  const uint32_t child_pid_u32 = child_pid > 0 ? static_cast<uint32_t>(child_pid) : 1U;
+  const uintptr_t child_tp = zero_tls::hw_thread_tp();
+  const uint64_t child_start = query_tid_starttime(child_pid, child_tid);
+  bool kept_child_slot = false;
+  auto process_slot = [&](EngineThreadSlot& slot) noexcept {
+    const uint64_t st = slot.owner_state.load(std::memory_order_relaxed);
+    const pid_t tid = EngineThreadSlot::owner_state_tid(st);
+    const uint32_t gen = EngineThreadSlot::owner_state_gen(st);
+    if (tid == 0) return;
+    slot.committing_tx_head = nullptr;
+    slot.errno_access_depth.store(0U, std::memory_order_relaxed);
+    slot.shadow_mut_tid.store(0, std::memory_order_release);
+    if (!kept_child_slot && (parent_tid > 0 ? (tid == parent_tid) : (tid == child_tid))) {
+      kept_child_slot = true;
+      slot.owner_pid.store(child_pid_u32, std::memory_order_relaxed);
+      slot.owner_tp.store(child_tp, std::memory_order_relaxed);
+      slot.owner_state.store(EngineThreadSlot::pack_owner_state(gen + 1U, child_tid),
+                             std::memory_order_release);
+      slot.owner_starttime.store(child_start, std::memory_order_release);
+      uint64_t cookie = slot.owner_cookie.load(std::memory_order_relaxed);
+      if (cookie == 0ULL) {
+        cookie = g_next_slot_cookie.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+        slot.owner_cookie.store(cookie, std::memory_order_release);
+      }
+      publish_fast_slot_cache(child_tp, child_pid_u32, child_tid, cookie, child_start, &slot,
+                              /*allow_pthread_tls=*/false);
+      for (const ActiveInvocationOverflowNode* ov = slot.active_inv_stack.overflow_top;
+           ov != nullptr; ov = ov->prev) {
+        if (ov->frame.listener_node != nullptr) {
+          ov->frame.listener_node->active_callbacks.fetch_add(1U, std::memory_order_relaxed);
+        }
+      }
+      for (uint32_t k = 0U; k < slot.active_inv_stack.depth && k < ActiveInvocationStack::kCap;
+           ++k) {
+        if (slot.active_inv_stack.frames[k].listener_node != nullptr) {
+          slot.active_inv_stack.frames[k].listener_node->active_callbacks.fetch_add(
+              1U, std::memory_order_relaxed);
+        }
+      }
+      auto rebind_tx_tid = [&](TxBatchList::Chunk* head) noexcept {
+        for (TxBatchList::Chunk* c = head; c != nullptr; c = c->next) {
+          for (size_t i = 0U; i != c->count; ++i) {
+            if (c->items[i].hook != nullptr &&
+                c->items[i].hook->tx_owner_tid.load(std::memory_order_relaxed) == parent_tid) {
+              c->items[i].hook->tx_owner_tid.store(child_tid, std::memory_order_release);
+            }
+          }
+        }
+      };
+      rebind_tx_tid(slot.tx.head);
+      for (uint32_t s = 0U; s < slot.suspended_tx_count && s < EngineThreadSlot::kMaxSuspendedTx;
+           ++s) {
+        rebind_tx_tid(slot.suspended_tx[s].head);
+      }
+      for (SuspendedTxOverflowNode* ov = slot.suspended_tx_overflow; ov != nullptr; ov = ov->next) {
+        rebind_tx_tid(ov->tx.head);
+      }
+#if defined(__aarch64__)
+      if (slot.deferred_a64_unwind_slot_plus1 != 0U) {
+        mark_a64_unwind_slot_bit(static_cast<int32_t>(slot.deferred_a64_unwind_slot_plus1 - 1U));
+      }
+#endif
+#if defined(__aarch64__) || defined(__arm__)
+      for (uint32_t k = 0U; k < slot.proxy_stack.depth && k < 64U; ++k) {
+        const ProxyShadowFrame& frame = slot.proxy_stack.frames[k];
+        if (frame.record != nullptr) {
+          frame.record->active_calls.fetch_add(1U, std::memory_order_relaxed);
+          if (frame.record->chain_pin != nullptr) {
+            frame.record->chain_pin->active_calls.fetch_add(1U, std::memory_order_relaxed);
+          }
+        }
+#if defined(__aarch64__)
+        mark_a64_unwind_slot_bit(frame.unwind_slot);
+        if (frame.full_sve) inc_a64_full_sve_exits();
+#endif
+      }
+      for (uint32_t k = 0U; k < slot.listener_stack.depth && k < 32U; ++k) {
+        const ListenerShadowFrame& frame = slot.listener_stack.frames[k];
+        if (frame.hub != nullptr) {
+          frame.hub->active_calls.fetch_add(1U, std::memory_order_relaxed);
+          if (frame.hub->chain_pin != nullptr) {
+            frame.hub->chain_pin->active_calls.fetch_add(1U, std::memory_order_relaxed);
+          }
+        }
+#if defined(__aarch64__)
+        mark_a64_unwind_slot_bit(frame.unwind_slot);
+        if (frame.full_sve) inc_a64_full_sve_exits();
+#endif
+      }
+      for (uint32_t k = 0U; k < slot.dispatch_stack.depth && k < ActiveDispatchStack::kCap; ++k) {
+        const ActiveDispatchFrame& d = slot.dispatch_stack.frames[k];
+        if (d.inst_rec != nullptr) {
+          d.inst_rec->active_calls.fetch_add(1U, std::memory_order_relaxed);
+        }
+        if (d.enter_only_hub != nullptr) {
+          d.enter_only_hub->active_calls.fetch_add(1U, std::memory_order_relaxed);
+          if (d.enter_only_hub->chain_pin != nullptr) {
+            d.enter_only_hub->chain_pin->active_calls.fetch_add(1U, std::memory_order_relaxed);
+          }
+        }
+      }
+      for (ActiveDispatchOverflowChunk* oc = slot.dispatch_stack.overflow_top; oc != nullptr;
+           oc = oc->prev) {
+        for (uint32_t k = 0U; k < oc->count && k < ActiveDispatchOverflowChunk::kCap; ++k) {
+          const ActiveDispatchFrame& d = oc->frames[k];
+          if (d.inst_rec != nullptr) {
+            d.inst_rec->active_calls.fetch_add(1U, std::memory_order_relaxed);
+          }
+          if (d.enter_only_hub != nullptr) {
+            d.enter_only_hub->active_calls.fetch_add(1U, std::memory_order_relaxed);
+            if (d.enter_only_hub->chain_pin != nullptr) {
+              d.enter_only_hub->chain_pin->active_calls.fetch_add(1U, std::memory_order_relaxed);
+            }
+          }
+        }
+      }
+#endif
+      return;
+    }
+
+    while (SuspendedTxOverflowNode* ov = slot.suspended_tx_overflow) {
+      slot.suspended_tx_overflow = ov->next;
+      if (ov->tx.depth != 0U || ov->tx.head != nullptr) {
+        defer_abandoned_tx_chunks_unlocked(ov->tx.head, tid > 0 ? tid : 0);
+        ov->tx = {};
+      }
+      ov->next = g_post_fork_dead_suspended_tx_overflows;
+      g_post_fork_dead_suspended_tx_overflows = ov;
+      need_deferred_tx = true;
+    }
+    for (uint32_t s = 0U; s < slot.suspended_tx_count && s < EngineThreadSlot::kMaxSuspendedTx;
+         ++s) {
+      if (slot.suspended_tx[s].depth != 0U || slot.suspended_tx[s].head != nullptr) {
+        defer_abandoned_tx_chunks_unlocked(slot.suspended_tx[s].head, tid > 0 ? tid : 0);
+        slot.suspended_tx[s] = {};
+        need_deferred_tx = true;
+      }
+    }
+    slot.suspended_tx_count = 0U;
+    if (slot.tx.depth != 0U || slot.tx.head != nullptr) {
+      defer_abandoned_tx_chunks_unlocked(slot.tx.head, tid > 0 ? tid : 0);
+      slot.tx = {};
+      need_deferred_tx = true;
+    }
+#if defined(__aarch64__)
+    slot.deferred_a64_unwind_slot_plus1 = 0U;
+#endif
+#if defined(__aarch64__) || defined(__arm__)
+    // Never call arena::free_bytes() / arena::free_obj() inside atfork_child; detach dead-thread
+    // overflow allocations onto deferred lists freed by engine_run_deferred_post_fork_cleanup().
+    for (uint32_t k = 0U; k < slot.listener_stack.depth && k < 32U; ++k) {
+      if (slot.listener_stack.frames[k].overflow_slots != nullptr) {
+        // Reuse first pointer-sized word of the dead listener overflow buffer as intrusive link.
+        auto* raw_buf = slot.listener_stack.frames[k].overflow_slots;
+        slot.listener_stack.frames[k].overflow_slots = nullptr;
+        *reinterpret_cast<void**>(raw_buf) = g_post_fork_dead_listener_overflows;
+        g_post_fork_dead_listener_overflows = raw_buf;
+        need_deferred_tx = true;
+      }
+    }
+    auto defer_dead_buf = [&](void* raw_buf) noexcept {
+      if (raw_buf == nullptr) return;
+      *reinterpret_cast<void**>(raw_buf) = g_post_fork_dead_listener_overflows;
+      g_post_fork_dead_listener_overflows = raw_buf;
+      need_deferred_tx = true;
+    };
+    while (ActiveDispatchOverflowChunk* oc = slot.dispatch_stack.overflow_top) {
+      for (uint32_t k = 0U; k < oc->count && k < ActiveDispatchOverflowChunk::kCap; ++k) {
+        defer_dispatch_frame_heaps(oc->frames[k], defer_dead_buf);
+      }
+      slot.dispatch_stack.overflow_top = oc->prev;
+      oc->prev = g_post_fork_dead_dispatch_chunks;
+      g_post_fork_dead_dispatch_chunks = oc;
+      need_deferred_tx = true;
+    }
+    for (uint32_t k = 0U; k < slot.dispatch_stack.depth && k < ActiveDispatchStack::kCap; ++k) {
+      defer_dispatch_frame_heaps(slot.dispatch_stack.frames[k], defer_dead_buf);
+    }
+    slot.proxy_stack.depth = 0U;
+    slot.listener_stack.depth = 0U;
+    defer_dead_buf(slot.proxy_stack.detach_ext_raw());
+    defer_dead_buf(slot.listener_stack.detach_ext_raw());
+    slot.dispatch_stack.depth = 0U;
+    slot.dispatch_stack.pushed_depth = 0U;
+    slot.dispatch_stack.failed_push_count = 0U;
+#endif
+    while (ActiveInvocationOverflowNode* ov = slot.active_inv_stack.overflow_top) {
+      slot.active_inv_stack.overflow_top = ov->prev;
+      ov->prev = g_post_fork_dead_inv_overflows;
+      g_post_fork_dead_inv_overflows = ov;
+      need_deferred_tx = true;
+    }
+    reset_slot_runtime_fields(slot);
+    slot.owner_state.store(EngineThreadSlot::pack_owner_state(gen + 1U, 0),
+                           std::memory_order_release);
+  };
+
+  for (size_t i = 0U; i != EngineThreadTable::kInlineCap; ++i) {
+    process_slot(g_thread_table.inline_slots[i]);
+  }
+  for (EngineThreadSegment* seg = g_thread_table.overflow_head.load(std::memory_order_relaxed);
+       seg != nullptr; seg = seg->next.load(std::memory_order_relaxed)) {
+    for (size_t i = 0U; i != EngineThreadSegment::kCap; ++i) {
+      process_slot(seg->slots[i]);
+    }
+  }
+  return need_deferred_tx;
+}
+
+void engine_run_deferred_post_fork_cleanup() noexcept {
+#if defined(__aarch64__) || defined(__arm__)
+  {
+    void* l_list = engine_internal::g_post_fork_dead_listener_overflows;
+    engine_internal::g_post_fork_dead_listener_overflows = nullptr;
+    while (l_list != nullptr) {
+      void* next = *reinterpret_cast<void**>(l_list);
+      arena::free_bytes(l_list);
+      l_list = next;
+    }
+    engine_internal::ActiveDispatchOverflowChunk* d_list =
+        engine_internal::g_post_fork_dead_dispatch_chunks;
+    engine_internal::g_post_fork_dead_dispatch_chunks = nullptr;
+    while (d_list != nullptr) {
+      engine_internal::ActiveDispatchOverflowChunk* next = d_list->prev;
+      arena::free_obj(d_list);
+      d_list = next;
+    }
+  }
+#endif
+  {
+    engine_internal::ActiveInvocationOverflowNode* inv_list =
+        engine_internal::g_post_fork_dead_inv_overflows;
+    engine_internal::g_post_fork_dead_inv_overflows = nullptr;
+    while (inv_list != nullptr) {
+      engine_internal::ActiveInvocationOverflowNode* next = inv_list->prev;
+      arena::free_obj(inv_list);
+      inv_list = next;
+    }
+    engine_internal::SuspendedTxOverflowNode* stx_list =
+        engine_internal::g_post_fork_dead_suspended_tx_overflows;
+    engine_internal::g_post_fork_dead_suspended_tx_overflows = nullptr;
+    while (stx_list != nullptr) {
+      engine_internal::SuspendedTxOverflowNode* next = stx_list->next;
+      engine_internal::free_suspended_tx_overflow_node(stx_list);
+      stx_list = next;
+    }
+  }
+  patch_backend_drain_deferred_fork_cleanup();
+  engine_internal::drain_abandoned_tx_rollbacks();
+  (void)finalize_all_foreign_tx_pool_pages(raw_sys::sys_gettid());
+}
+
+void engine_notify_parent_forked() noexcept { notify_all_pools_parent_forked(); }
+
+void engine_lock_for_fork_prepare() noexcept { engine_internal::engine_lock_for_fork_prepare(); }
+
+bool engine_try_lock_for_fork_prepare_until(uint64_t deadline_ns) noexcept {
+  return engine_internal::engine_try_lock_for_fork_prepare_until(deadline_ns);
+}
+
+void engine_unlock_after_fork_parent() noexcept {
+  engine_internal::engine_unlock_after_fork_parent();
+}
+
+}  // namespace yukiihook::detail
+
+#if defined(__aarch64__) || defined(__arm__)
+namespace yukiihook::detail {
+using namespace engine_internal;
+extern "C" {
+
+__attribute__((visibility("hidden"), used, noinline)) uintptr_t yukiihook_resolve_thunk_caller_lr(
+    uintptr_t target_addr, uintptr_t live_lr, uintptr_t current_sp) noexcept {
+  EngineThreadSlot* tslot = find_current_thread_slot();
+  if (tslot == nullptr) return live_lr;
+  const uintptr_t clean_target = strip_pac_insn_ptr(target_addr) & ~uintptr_t{1};
+  const bool have_bypassed = tslot->bypassed_thunk_target == clean_target &&
+                             tslot->bypassed_thunk_sp >= current_sp &&
+                             same_stack_region(*tslot, tslot->bypassed_thunk_sp, current_sp);
+  for (uint32_t i = tslot->proxy_stack.depth; i != 0U; --i) {
+    const ProxyShadowFrame& pf = tslot->proxy_stack.frames[i - 1U];
+    if (pf.record == nullptr || !pf.record->is_entry_hook) continue;
+    if ((pf.record->target_address & ~uintptr_t{1}) != clean_target) continue;
+    if (pf.entry_sp < current_sp || !same_stack_region(*tslot, pf.entry_sp, current_sp)) continue;
+    if (have_bypassed && tslot->bypassed_thunk_sp <= pf.entry_sp) {
+      const uintptr_t lr = tslot->bypassed_thunk_lr;
+      tslot->bypassed_thunk_target = 0U;
+      return strip_pac_insn_ptr(lr);
+    }
+    return strip_pac_insn_ptr(unwrap_genuine_caller_lr(*tslot, pf.entry_sp, pf.caller_lr, pf.seq));
+  }
+  if (have_bypassed) {
+    const uintptr_t lr = tslot->bypassed_thunk_lr;
+    tslot->bypassed_thunk_target = 0U;
+    return strip_pac_insn_ptr(lr);
+  }
+  return live_lr;
+}
+
+}  // extern "C"
+}  // namespace yukiihook::detail
+#endif
+
+#pragma GCC visibility pop
