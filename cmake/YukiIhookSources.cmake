@@ -13,6 +13,10 @@ set(YUKIIHOOK_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/../src/runtime/sync.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/runtime/trap_dispatch.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/runtime/recorder.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/elf/bounds.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/elf/xz_minidec.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/elf/sym_cache.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/elf/elf_sym.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/arch/arm64_reloc.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/arch/arm32_reloc.cpp"
 )
