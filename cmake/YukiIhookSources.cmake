@@ -11,6 +11,7 @@ set(YUKIIHOOK_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/../src/runtime/arena.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/runtime/sig_guard.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/runtime/sync.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/runtime/trap_dispatch.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/runtime/recorder.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/arch/arm64_reloc.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/arch/arm32_reloc.cpp"
