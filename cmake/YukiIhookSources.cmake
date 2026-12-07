@@ -39,6 +39,13 @@ set(YUKIIHOOK_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/../src/engine/slot_interceptor.cpp"
 )
 
+if(NOT DEFINED YUKIIHOOK_ENABLE_SYMBOL_HOOK OR YUKIIHOOK_ENABLE_SYMBOL_HOOK)
+    list(APPEND YUKIIHOOK_SOURCES
+        "${CMAKE_CURRENT_LIST_DIR}/../src/symbol/linker_monitor.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/../src/symbol/symbol_hook.cpp"
+    )
+endif()
+
 set(YUKIIHOOK_COMPILE_DEFINITIONS)
 foreach(_yh_opt IN ITEMS
     YUKIIHOOK_ENABLE_SYMBOL_HOOK
