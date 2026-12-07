@@ -56,9 +56,11 @@ else()
     if(NOT DEFINED YUKIIHOOK_HAS_ICF_SAFE)
         check_linker_flag(CXX "-Wl,--icf=safe" YUKIIHOOK_HAS_ICF_SAFE)
     endif()
+    set_target_properties(yukiihook PROPERTIES LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/yukiihook.map")
     target_link_options(yukiihook PRIVATE
         -Wl,-z,max-page-size=16384
         -Wl,-z,nodelete
+        "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/yukiihook.map"
         -Wl,--exclude-libs,ALL
         -Wl,-Bsymbolic-functions
         "$<$<CONFIG:Release>:-Wl,--gc-sections>"

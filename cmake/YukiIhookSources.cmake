@@ -37,6 +37,7 @@ set(YUKIIHOOK_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/../src/engine/chain_hook.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/engine/listener.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/engine/slot_interceptor.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/api/c_api.cpp"
 )
 
 if(NOT DEFINED YUKIIHOOK_ENABLE_SYMBOL_HOOK OR YUKIIHOOK_ENABLE_SYMBOL_HOOK)
