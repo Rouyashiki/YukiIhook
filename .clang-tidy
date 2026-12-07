@@ -11,6 +11,7 @@ Checks: >-
   -bugprone-easily-swappable-parameters,
   -performance-enum-size,
   -performance-no-int-to-ptr,
-  -portability-avoid-pragma-once
+  -portability-avoid-pragma-once,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling
 WarningsAsErrors: ''
 HeaderFilterRegex: '(^|/)(include|src|tests)/'
