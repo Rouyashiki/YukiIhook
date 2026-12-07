@@ -66,3 +66,66 @@ else()
         "$<$<CONFIG:Release>:-Wl,--gc-sections>"
         "$<$<AND:$<CONFIG:Release>,$<BOOL:${YUKIIHOOK_HAS_ICF_SAFE}>>:-Wl,--icf=safe>")
 endif()
+
+if(ANDROID)
+    set(_yukiihook_install_abi "${CMAKE_ANDROID_ARCH_ABI}")
+    if(NOT _yukiihook_install_abi)
+        set(_yukiihook_install_abi "${ANDROID_ABI}")
+    endif()
+    if(NOT _yukiihook_install_abi)
+        message(FATAL_ERROR "YukiIhook Android install requires CMAKE_ANDROID_ARCH_ABI or ANDROID_ABI")
+    endif()
+    set(_yukiihook_install_libdir "${CMAKE_INSTALL_LIBDIR}/${_yukiihook_install_abi}")
+    set(_yukiihook_install_cmakedir "${CMAKE_INSTALL_LIBDIR}/cmake/YukiIhook")
+    set(_yukiihook_export_cmakedir "${_yukiihook_install_cmakedir}/${_yukiihook_install_abi}")
+    set(_yukiihook_build_api "${CMAKE_SYSTEM_VERSION}")
+    if(ANDROID_PLATFORM_LEVEL)
+        set(_yukiihook_build_api "${ANDROID_PLATFORM_LEVEL}")
+    elseif(CMAKE_ANDROID_API)
+        set(_yukiihook_build_api "${CMAKE_ANDROID_API}")
+    endif()
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/android-api.txt" "${_yukiihook_build_api}\n")
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/android-api.txt"
+        DESTINATION "${_yukiihook_export_cmakedir}" COMPONENT production)
+else()
+    set(_yukiihook_install_libdir "${CMAKE_INSTALL_LIBDIR}")
+    set(_yukiihook_install_cmakedir "${CMAKE_INSTALL_LIBDIR}/cmake/YukiIhook")
+    set(_yukiihook_export_cmakedir "${_yukiihook_install_cmakedir}")
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/host-arch.txt"
+        "${CMAKE_SIZEOF_VOID_P}\n${CMAKE_SYSTEM_PROCESSOR}\n")
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/host-arch.txt"
+        DESTINATION "${_yukiihook_install_cmakedir}" COMPONENT production)
+endif()
+
+install(TARGETS yukiihook EXPORT YukiIhookTargets
+    ARCHIVE DESTINATION "${_yukiihook_install_libdir}" COMPONENT production
+    LIBRARY DESTINATION "${_yukiihook_install_libdir}" COMPONENT production)
+install(EXPORT YukiIhookTargets NAMESPACE YukiIhook::
+    DESTINATION "${_yukiihook_export_cmakedir}" COMPONENT production)
+configure_package_config_file("${PROJECT_SOURCE_DIR}/cmake/YukiIhookConfig.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/YukiIhookConfig.cmake"
+    INSTALL_DESTINATION "${_yukiihook_install_cmakedir}")
+set(_yukiihook_version_compat SameMajorVersion)
+if(PROJECT_VERSION_MAJOR EQUAL 0)
+    set(_yukiihook_version_compat SameMinorVersion)
+endif()
+write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/YukiIhookBasicVersion.cmake"
+    VERSION ${PROJECT_VERSION} COMPATIBILITY ${_yukiihook_version_compat} ARCH_INDEPENDENT)
+file(READ "${CMAKE_CURRENT_BINARY_DIR}/YukiIhookBasicVersion.cmake" YUKIIHOOK_VERSION_FILE)
+string(FIND "${YUKIIHOOK_VERSION_FILE}" "# if the installed or the using project don't have"
+       _yukiihook_arch_check)
+if(_yukiihook_arch_check GREATER -1)
+    string(SUBSTRING "${YUKIIHOOK_VERSION_FILE}" 0 ${_yukiihook_arch_check} YUKIIHOOK_VERSION_FILE)
+endif()
+configure_file("${PROJECT_SOURCE_DIR}/cmake/YukiIhookConfigVersion.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/YukiIhookConfigVersion.cmake" @ONLY)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/YukiIhookConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/YukiIhookConfigVersion.cmake"
+    DESTINATION "${_yukiihook_install_cmakedir}" COMPONENT production)
+install(FILES "${PROJECT_SOURCE_DIR}/include/yukiihook.h"
+    "${PROJECT_SOURCE_DIR}/include/yukiihook.hpp"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}" COMPONENT production)
+install(FILES "${PROJECT_SOURCE_DIR}/LICENSE"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/YukiIhook" COMPONENT production)
+install(DIRECTORY "${PROJECT_SOURCE_DIR}/docs/"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/YukiIhook" COMPONENT production FILES_MATCHING PATTERN "*.md")

@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Rouyashiki <https://rouyashiki.org>
+
+@PACKAGE_INIT@
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
+if(ANDROID)
+  if(CMAKE_ANDROID_ARCH_ABI)
+    set(_yukiihook_abi "${CMAKE_ANDROID_ARCH_ABI}")
+  else()
+    set(_yukiihook_abi "${ANDROID_ABI}")
+  endif()
+  if(NOT _yukiihook_abi)
+    set(YukiIhook_FOUND FALSE)
+    set(YukiIhook_NOT_FOUND_MESSAGE
+      "YukiIhook needs an Android toolchain (CMAKE_ANDROID_ARCH_ABI and ANDROID_ABI are empty)")
+    unset(_yukiihook_abi)
+    return()
+  endif()
+  if(NOT EXISTS "${CMAKE_CURRENT_LIST_DIR}/${_yukiihook_abi}/YukiIhookTargets.cmake")
+    set(YukiIhook_FOUND FALSE)
+    set(YukiIhook_NOT_FOUND_MESSAGE "YukiIhook is not installed for ${_yukiihook_abi}")
+    unset(_yukiihook_abi)
+    return()
+  endif()
+  include("${CMAKE_CURRENT_LIST_DIR}/${_yukiihook_abi}/YukiIhookTargets.cmake")
+  unset(_yukiihook_abi)
+else()
+  if(NOT EXISTS "${CMAKE_CURRENT_LIST_DIR}/YukiIhookTargets.cmake")
+    set(YukiIhook_FOUND FALSE)
+    set(YukiIhook_NOT_FOUND_MESSAGE
+      "YukiIhook is installed for Android ABIs only; no non-Android YukiIhookTargets.cmake found")
+    return()
+  endif()
+  include("${CMAKE_CURRENT_LIST_DIR}/YukiIhookTargets.cmake")
+endif()
+
+get_property(_yukiihook_enabled_langs GLOBAL PROPERTY ENABLED_LANGUAGES)
+if("CXX" IN_LIST _yukiihook_enabled_langs AND TARGET YukiIhook::yukiihook)
+  set_property(TARGET YukiIhook::yukiihook APPEND PROPERTY INTERFACE_COMPILE_FEATURES cxx_std_17)
+endif()
+unset(_yukiihook_enabled_langs)
+
+check_required_components(YukiIhook)
