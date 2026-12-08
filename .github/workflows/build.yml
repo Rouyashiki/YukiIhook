@@ -1,0 +1,429 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Rouyashiki <https://rouyashiki.org>
+
+name: Build and check
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NDK_VERSION: '30.0.16248370'
+  CMAKE_VERSION: '4.1.2'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  format:
+    name: clang-format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install NDK tools
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION"
+          echo "$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+
+      - name: Check formatting
+        run: |
+          clang-format --version
+          git ls-files -z -- '*.c' '*.cpp' '*.h' '*.hpp' |
+            xargs -0 -r clang-format --dry-run --Werror
+
+  host:
+    name: Linux / ${{ matrix.variant.name }}
+    needs: format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+          - {name: full-shared, type: SHARED, profile: FULL, stealth: 'OFF'}
+          - {name: full-static, type: STATIC, profile: FULL, stealth: 'OFF'}
+          - {name: core-static, type: STATIC, profile: CORE, stealth: 'OFF'}
+          - {name: lite-static, type: STATIC, profile: LITE, stealth: 'OFF'}
+          - {name: stealth-lite, type: STATIC, profile: LITE, stealth: 'ON'}
+    env:
+      LIBRARY_TYPE: ${{ matrix.variant.type }}
+      PROFILE: ${{ matrix.variant.profile }}
+      STEALTH_OPTS: ${{ matrix.variant.stealth }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install CMake
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "cmake;$CMAKE_VERSION"
+          echo "$ANDROID_HOME/cmake/$CMAKE_VERSION/bin" >> "$GITHUB_PATH"
+
+      - name: Build and run Linux Host suites
+        run: |
+          stealth_flags=()
+          if [ "$STEALTH_OPTS" = ON ]; then
+            stealth_flags=(
+              -DYUKIIHOOK_ENABLE_SIG_GUARD=OFF
+              -DYUKIIHOOK_ENABLE_PTHREAD_TSD=OFF
+              -DYUKIIHOOK_ENABLE_RAW_ATFORK=OFF
+            )
+          fi
+          cmake -S tests -B out/tests -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DYUKIIHOOK_LIBRARY_TYPE="$LIBRARY_TYPE" \
+            -DYUKIIHOOK_PROFILE="$PROFILE" \
+            "${stealth_flags[@]}"
+          cmake --build out/tests --parallel 4
+          ctest --test-dir out/tests --output-on-failure
+
+      - name: Verify Linux Host SDK package and source consumers
+        run: |
+          stealth_flags=()
+          if [ "$STEALTH_OPTS" = ON ]; then
+            stealth_flags=(
+              -DYUKIIHOOK_ENABLE_SIG_GUARD=OFF
+              -DYUKIIHOOK_ENABLE_PTHREAD_TSD=OFF
+              -DYUKIIHOOK_ENABLE_RAW_ATFORK=OFF
+            )
+          fi
+          cmake -S . -B out/sdk -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DYUKIIHOOK_LIBRARY_TYPE="$LIBRARY_TYPE" \
+            -DYUKIIHOOK_PROFILE="$PROFILE" \
+            "${stealth_flags[@]}"
+          cmake --build out/sdk --parallel 4
+          cmake --install out/sdk --prefix "$PWD/out/install" --component production
+
+          consumer_dir="$RUNNER_TEMP/yukiihook-host-consumer"
+          mkdir -p "$consumer_dir"
+          cat > "$consumer_dir/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.22)
+          set(YH_LANG CXX CACHE STRING "C or CXX")
+          set(YH_FORM package CACHE STRING "package or sources")
+          set(YH_LIB_TYPE SHARED CACHE STRING "SHARED or STATIC")
+          set(YH_ROOT "" CACHE PATH "YukiIhook source root")
+          if(YH_LANG STREQUAL "C" AND YH_FORM STREQUAL "package" AND YH_LIB_TYPE STREQUAL "SHARED")
+            project(YukiIhookHostConsumer LANGUAGES C)
+          else()
+            project(YukiIhookHostConsumer LANGUAGES C CXX)
+          endif()
+          find_package(Threads REQUIRED)
+          if(YH_LANG STREQUAL "C")
+            add_library(core SHARED probe.c)
+            set_target_properties(core PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+          else()
+            add_library(core SHARED probe.cpp)
+            set_target_properties(core PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+          endif()
+          target_compile_options(core PRIVATE -Wall -Wextra -Wpedantic -Werror)
+          if(YH_FORM STREQUAL "package")
+            find_package(YukiIhook CONFIG REQUIRED)
+            target_link_libraries(core PRIVATE YukiIhook::yukiihook Threads::Threads ${CMAKE_DL_LIBS})
+          else()
+            include("${YH_ROOT}/cmake/YukiIhookSources.cmake")
+            target_sources(core PRIVATE ${YUKIIHOOK_SOURCES})
+            target_include_directories(core PRIVATE ${YUKIIHOOK_INCLUDE_DIRS})
+            target_compile_definitions(core PRIVATE ${YUKIIHOOK_EMBED_DEFINITIONS})
+            target_link_libraries(core PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+          endif()
+          EOF
+          cat > "$consumer_dir/probe.c" <<'EOF'
+          #include <yukiihook.h>
+          uint32_t probe_abi(void) { return yukiihook_c_get_abi_version(); }
+          EOF
+          cat > "$consumer_dir/probe.cpp" <<'EOF'
+          #include <yukiihook.hpp>
+          uint32_t probe_abi() { return yukiihook::abi_version(); }
+          EOF
+
+          for lang in C CXX; do
+            cmake -S "$consumer_dir" -B "out/consumer-pkg-$lang" -G Ninja \
+              -DCMAKE_C_COMPILER=clang \
+              -DCMAKE_CXX_COMPILER=clang++ \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DYH_FORM=package -DYH_LANG="$lang" -DYH_LIB_TYPE="$LIBRARY_TYPE" \
+              -DCMAKE_PREFIX_PATH="$PWD/out/install"
+            cmake --build "out/consumer-pkg-$lang" --target core --parallel 4
+          done
+
+          if [ "$LIBRARY_TYPE" = STATIC ]; then
+            cmake -S "$consumer_dir" -B out/consumer-src -G Ninja \
+              -DCMAKE_C_COMPILER=clang \
+              -DCMAKE_CXX_COMPILER=clang++ \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DYH_FORM=sources -DYH_LANG=CXX -DYH_LIB_TYPE=STATIC -DYH_ROOT="$PWD" \
+              -DYUKIIHOOK_PROFILE="$PROFILE" \
+              "${stealth_flags[@]}"
+            cmake --build out/consumer-src --target core --parallel 4
+          fi
+
+  android:
+    name: Android / ${{ matrix.abi }} / ${{ matrix.variant.name }}
+    needs: format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a]
+        variant:
+          - {name: shared-libcxx-static, type: SHARED, stl: c++_static, profile: FULL}
+          - {name: shared-libcxx-shared, type: SHARED, stl: c++_shared, profile: FULL}
+          - {name: static, type: STATIC, stl: c++_static, profile: FULL}
+          - {name: static-core, type: STATIC, stl: c++_static, profile: CORE}
+          - {name: static-lite, type: STATIC, stl: c++_static, profile: LITE}
+    env:
+      ABI: ${{ matrix.abi }}
+      STL: ${{ matrix.variant.stl }}
+      LIBRARY_TYPE: ${{ matrix.variant.type }}
+      PROFILE: ${{ matrix.variant.profile }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION"
+          echo "NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/cmake/$CMAKE_VERSION/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+
+      - name: Build and install selected SDK
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_ROOT/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="$ABI" \
+            -DANDROID_PLATFORM=android-23 \
+            -DANDROID_STL="$STL" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS_RELEASE="-Oz -DNDEBUG -g0" \
+            -DCMAKE_CXX_FLAGS_RELEASE="-Oz -DNDEBUG -g0" \
+            -DYUKIIHOOK_LIBRARY_TYPE="$LIBRARY_TYPE" \
+            -DYUKIIHOOK_PROFILE="$PROFILE" \
+            -DYUKIIHOOK_LTO=ON \
+            -DYUKIIHOOK_RELEASE_OPTIMIZATION=Oz
+          cmake --build build --parallel 4
+          cmake --install build --prefix "$PWD/package" --component production
+
+      - name: Run clang-tidy
+        if: matrix.variant.name == 'shared-libcxx-static'
+        run: |
+          clang-tidy --version
+          git ls-files -z -- ':(glob)src/**/*.cpp' |
+            xargs -0 -r -n 1 -P 4 clang-tidy -p build
+
+      - name: Verify and strip packaged library
+        run: |
+          if [ "$LIBRARY_TYPE" = SHARED ]; then
+            library="package/lib/$ABI/libyukiihook.so"
+            test -s "$library"
+            llvm-nm --dynamic --defined-only "$library" > "$RUNNER_TEMP/exports-before.txt"
+            llvm-strip --strip-unneeded "$library"
+            llvm-nm --dynamic --defined-only "$library" > "$RUNNER_TEMP/exports-after.txt"
+            test -s "$RUNNER_TEMP/exports-after.txt"
+            cmp "$RUNNER_TEMP/exports-before.txt" "$RUNNER_TEMP/exports-after.txt"
+            if awk '{ print $NF }' "$RUNNER_TEMP/exports-after.txt" | grep -Evq '^(yukiihook_c_|__cfi_check$)'; then
+              echo 'Packaged shared library exports unexpected non-C-ABI symbols' >&2
+              exit 1
+            fi
+            llvm-readelf --sections "$library" > "$RUNNER_TEMP/sections.txt"
+            if grep -Eq '\.(debug_|zdebug_|symtab[[:space:]])' "$RUNNER_TEMP/sections.txt"; then
+              echo 'Packaged shared library still contains debug information or a static symbol table' >&2
+              exit 1
+            fi
+            llvm-readelf -d "$library" > "$RUNNER_TEMP/dynamic.txt"
+            if grep -Eq '\((RPATH|RUNPATH)\)' "$RUNNER_TEMP/dynamic.txt"; then
+              echo 'Packaged shared library contains a build-host RPATH or RUNPATH' >&2
+              exit 1
+            fi
+            if ! grep -Eq '\(FLAGS_1\).*NODELETE' "$RUNNER_TEMP/dynamic.txt"; then
+              echo 'Packaged shared library is missing DF_1_NODELETE' >&2
+              exit 1
+            fi
+            if [ "$STL" = c++_static ] && grep -Fq 'libc++_shared.so' "$RUNNER_TEMP/dynamic.txt"; then
+              echo 'c++_static shared library unexpectedly depends on libc++_shared.so' >&2
+              exit 1
+            fi
+            load_count=0
+            while read -r align; do
+              load_count=$((load_count + 1))
+              if (( align < 0x4000 )); then
+                echo "Packaged shared library has PT_LOAD alignment $align (< 0x4000)" >&2
+                exit 1
+              fi
+            done < <(llvm-readelf -W -l "$library" | awk '$1 == "LOAD" { print $NF }')
+            test "$load_count" -gt 0
+          else
+            library="package/lib/$ABI/libyukiihook.a"
+            test -s "$library"
+          fi
+
+      - name: Build Native test hosts
+        run: |
+          cmake -S tests -B out/hosts -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_ROOT/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="$ABI" \
+            -DANDROID_PLATFORM=android-23 \
+            -DANDROID_STL="$STL" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DYUKIIHOOK_LIBRARY_TYPE="$LIBRARY_TYPE" \
+            -DYUKIIHOOK_PROFILE="$PROFILE"
+          cmake --build out/hosts --parallel 4
+
+          if [ "$PROFILE" = LITE ]; then
+            cmake -S tests -B out/hosts-stealth -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="$NDK_ROOT/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI="$ABI" \
+              -DANDROID_PLATFORM=android-23 \
+              -DANDROID_STL="$STL" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DYUKIIHOOK_LIBRARY_TYPE=STATIC \
+              -DYUKIIHOOK_PROFILE=LITE \
+              -DYUKIIHOOK_ENABLE_SIG_GUARD=OFF \
+              -DYUKIIHOOK_ENABLE_PTHREAD_TSD=OFF \
+              -DYUKIIHOOK_ENABLE_RAW_ATFORK=OFF
+            cmake --build out/hosts-stealth --parallel 4
+          fi
+
+      - name: Verify CMake package and source consumers
+        run: |
+          consumer_dir="$RUNNER_TEMP/yukiihook-consumer"
+          mkdir -p "$consumer_dir"
+          cat > "$consumer_dir/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.22)
+          set(YH_LANG CXX CACHE STRING "C or CXX")
+          set(YH_FORM package CACHE STRING "package or sources")
+          set(YH_LIB_TYPE SHARED CACHE STRING "SHARED or STATIC")
+          set(YH_ROOT "" CACHE PATH "YukiIhook source root")
+          if(YH_LANG STREQUAL "C" AND YH_FORM STREQUAL "package" AND YH_LIB_TYPE STREQUAL "SHARED")
+            project(YukiIhookConsumer LANGUAGES C)
+          else()
+            project(YukiIhookConsumer LANGUAGES C CXX)
+          endif()
+          find_package(Threads REQUIRED)
+          if(YH_LANG STREQUAL "C")
+            add_library(core SHARED probe.c)
+            set_target_properties(core PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+          else()
+            add_library(core SHARED probe.cpp)
+            set_target_properties(core PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+          endif()
+          target_compile_options(core PRIVATE -Wall -Wextra -Wpedantic -Werror)
+          if(YH_FORM STREQUAL "package")
+            find_package(YukiIhook CONFIG REQUIRED)
+            target_link_libraries(core PRIVATE YukiIhook::yukiihook Threads::Threads ${CMAKE_DL_LIBS})
+          else()
+            include("${YH_ROOT}/cmake/YukiIhookSources.cmake")
+            target_sources(core PRIVATE ${YUKIIHOOK_SOURCES})
+            target_include_directories(core PRIVATE ${YUKIIHOOK_INCLUDE_DIRS})
+            target_compile_definitions(core PRIVATE ${YUKIIHOOK_EMBED_DEFINITIONS})
+            target_link_libraries(core PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+          endif()
+          EOF
+          cat > "$consumer_dir/probe.c" <<'EOF'
+          #include <yukiihook.h>
+          uint32_t probe_abi(void) { return yukiihook_c_get_abi_version(); }
+          EOF
+          cat > "$consumer_dir/probe.cpp" <<'EOF'
+          #include <yukiihook.hpp>
+          uint32_t probe_abi() { return yukiihook::abi_version(); }
+          EOF
+
+          common=(-G Ninja
+            "-DCMAKE_TOOLCHAIN_FILE=$NDK_ROOT/build/cmake/android.toolchain.cmake"
+            "-DANDROID_ABI=$ABI"
+            "-DANDROID_STL=$STL"
+            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH)
+
+          for lang in C CXX; do
+            cmake -S "$consumer_dir" -B "out/consumer-pkg-$lang" "${common[@]}" \
+              -DANDROID_PLATFORM=android-23 \
+              -DYH_FORM=package -DYH_LANG="$lang" -DYH_LIB_TYPE="$LIBRARY_TYPE" \
+              -DCMAKE_PREFIX_PATH="$PWD/package"
+            cmake --build "out/consumer-pkg-$lang" --target core --parallel 4
+          done
+
+          # Consume the API 23 installed package from an API 31 consumer.
+          cmake -S "$consumer_dir" -B out/consumer-api31 "${common[@]}" \
+            -DANDROID_PLATFORM=android-31 \
+            -DYH_FORM=package -DYH_LANG=CXX -DYH_LIB_TYPE="$LIBRARY_TYPE" \
+            -DCMAKE_PREFIX_PATH="$PWD/package"
+          cmake --build out/consumer-api31 --target core --parallel 4
+
+          # Verify standalone source-embedding manifest across every ABI and profile.
+          if [ "$LIBRARY_TYPE" = STATIC ]; then
+            cmake -S "$consumer_dir" -B out/consumer-src "${common[@]}" \
+              -DANDROID_PLATFORM=android-23 \
+              -DYH_FORM=sources -DYH_LANG=CXX -DYH_LIB_TYPE=STATIC -DYH_ROOT="$PWD" \
+              -DYUKIIHOOK_PROFILE="$PROFILE"
+            cmake --build out/consumer-src --target core --parallel 4
+          fi
+
+          # Verify multi-prefix API selection and 64-bit + 32-bit shared installation prefix.
+          if [ "$ABI" = arm64-v8a ] && [ "$LIBRARY_TYPE" = STATIC ] && [ "$PROFILE" = FULL ]; then
+            cmake -S . -B out/sdk-31 "${common[@]}" \
+              -DANDROID_PLATFORM=android-31 \
+              -DYUKIIHOOK_LIBRARY_TYPE=STATIC
+            cmake --build out/sdk-31 --parallel 4
+            cmake --install out/sdk-31 --prefix "$PWD/out/install-31" --component production
+
+            cmake -S "$consumer_dir" -B out/consumer-search "${common[@]}" \
+              -DANDROID_PLATFORM=android-23 \
+              -DYH_FORM=package -DYH_LANG=CXX -DYH_LIB_TYPE=STATIC \
+              "-DCMAKE_PREFIX_PATH=$PWD/out/install-31;$PWD/package"
+            grep -Fxq "YukiIhook_DIR:PATH=$PWD/package/lib/cmake/YukiIhook" out/consumer-search/CMakeCache.txt
+            cmake --build out/consumer-search --target core --parallel 4
+
+            cmake --install build --prefix "$PWD/out/install-multi" --component production
+            cmake -S . -B out/sdk-arm32 -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="$NDK_ROOT/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI=armeabi-v7a \
+              -DANDROID_PLATFORM=android-23 \
+              -DANDROID_STL=c++_static \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DYUKIIHOOK_LIBRARY_TYPE=STATIC
+            cmake --build out/sdk-arm32 --parallel 4
+            cmake --install out/sdk-arm32 --prefix "$PWD/out/install-multi" --component production
+
+            for multi_abi in arm64-v8a armeabi-v7a; do
+              cmake -S "$consumer_dir" -B "out/consumer-multi-$multi_abi" -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE="$NDK_ROOT/build/cmake/android.toolchain.cmake" \
+                -DANDROID_ABI="$multi_abi" \
+                -DANDROID_PLATFORM=android-23 \
+                -DANDROID_STL=c++_static \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH \
+                -DYH_FORM=package -DYH_LANG=CXX -DYH_LIB_TYPE=STATIC \
+                -DCMAKE_PREFIX_PATH="$PWD/out/install-multi"
+              cmake --build "out/consumer-multi-$multi_abi" --target core --parallel 4
+            done
+          fi
+
+      - name: Upload SDK package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: yukiihook-${{ matrix.abi }}-${{ matrix.variant.name }}
+          path: package/
+          if-no-files-found: error
+          retention-days: 14
