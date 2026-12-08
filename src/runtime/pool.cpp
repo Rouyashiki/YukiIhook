@@ -21,7 +21,9 @@
 #include "internal/raw_sys.hpp"
 #include "internal/recorder.hpp"
 #include "internal/sig_guard.hpp"
+#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
 #include "internal/sym_cache.hpp"
+#endif
 #include "internal/sync.hpp"
 #include "internal/system_phdr.hpp"
 
@@ -506,15 +508,18 @@ struct ScopedUserspacePatchLock {
          strncmp(base, "ld-linux", 8U) == 0;
 }
 
-[[nodiscard]] __attribute__((noinline)) bool current_stack_references_range(uintptr_t lo,
-                                                                            uintptr_t hi) noexcept {
+#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
+[[nodiscard]]
+__attribute__((noinline)) bool current_stack_references_range(uintptr_t lo, uintptr_t hi) noexcept {
   if (lo >= hi) return false;
   return current_stack_references_inverted_range(
       ~lo, ~hi, reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
 }
+#endif
 
-[[nodiscard]] __attribute__((noinline)) bool peer_stacks_reference_inverted_range(
-    uintptr_t inv_lo, uintptr_t inv_hi) noexcept {
+[[nodiscard]]
+__attribute__((noinline)) bool peer_stacks_reference_inverted_range(uintptr_t inv_lo,
+                                                                    uintptr_t inv_hi) noexcept {
   if ((~inv_lo) >= (~inv_hi)) return false;
   const pid_t self_tid = raw_sys::sys_gettid();
   const int dir_fd = raw_sys::sys_openat_ro("/proc/self/task", O_DIRECTORY);
@@ -639,6 +644,7 @@ struct ScopedUserspacePatchLock {
   return busy;
 }
 
+#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
 [[nodiscard]] bool any_thread_pc_in_range(uintptr_t start, uintptr_t end) noexcept {
   if (start >= end) return false;
   if (current_stack_references_range(start, end)) return true;
@@ -815,6 +821,7 @@ struct ScopedUserspacePatchLock {
   return false;
 #endif
 }
+#endif  // YUKIIHOOK_ENABLE_SYMBOL_HOOK
 
 struct ElfGapCandidate {
   uintptr_t gap_begin = 0;
@@ -1047,6 +1054,17 @@ struct DeadInitCaveCandidate {
 [[nodiscard]] __attribute__((noinline)) DeadInitCaveCandidate find_best_dead_init_cave_candidate(
     uintptr_t min_addr, uintptr_t max_addr, uintptr_t preferred, size_t page_size, size_t slot_size,
     size_t max_slots_per_page, SlotAcceptCallback accept_fn, void* accept_ctx) noexcept {
+#if !YUKIIHOOK_ENABLE_SYMBOL_HOOK
+  (void)min_addr;
+  (void)max_addr;
+  (void)preferred;
+  (void)page_size;
+  (void)slot_size;
+  (void)max_slots_per_page;
+  (void)accept_fn;
+  (void)accept_ctx;
+  return {};
+#else
   DeadInitCaveCandidate best{};
 
   struct ScanCtx {
@@ -1170,6 +1188,7 @@ struct DeadInitCaveCandidate {
     return {};
   }
   return best;
+#endif
 }
 
 }  // namespace
@@ -1657,25 +1676,30 @@ BorrowedRegionRegistry& borrowed_region_registry() noexcept {
 
 }  // namespace alloc_detail
 
-template <size_t SlotSize, size_t MaxPages>
-ExecSlot<SlotSize, MaxPages>::ExecSlot(SlotPool<SlotSize, MaxPages>* pool, void* addr,
-                                       void* page_base, void* write_base, size_t page_size,
-                                       int exec_prot, bool pooled, bool fresh_page, bool elf_gap,
-                                       uint64_t generation) noexcept
-    : pool_(pool),
-      addr_(addr),
-      page_base_(page_base),
-      write_base_(write_base),
-      page_size_(page_size),
-      generation_(generation),
-      exec_prot_(exec_prot),
-      pooled_(pooled),
-      fresh_page_(fresh_page),
-      elf_gap_(elf_gap) {}
+namespace pool_detail {
 
-template <size_t SlotSize, size_t MaxPages>
-ExecSlot<SlotSize, MaxPages>::ExecSlot(ExecSlot&& other) noexcept
+struct alignas(PoolPage) DynPageSegment {
+  DynPageSegment* next = nullptr;
+  size_t page_cap = 0U;
+
+  [[nodiscard]] PoolPage* pages() noexcept { return reinterpret_cast<PoolPage*>(this + 1); }
+  [[nodiscard]] const PoolPage* pages() const noexcept {
+    return reinterpret_cast<const PoolPage*>(this + 1);
+  }
+};
+
+struct RetiredChunk {
+  static constexpr size_t kCap = 128U;
+  RetiredSlot items[kCap]{};
+  size_t count = 0U;
+  RetiredChunk* next = nullptr;
+};
+
+}  // namespace pool_detail
+
+RawExecSlot::RawExecSlot(RawExecSlot&& other) noexcept
     : pool_(other.pool_),
+      cfg_(other.cfg_),
       addr_(other.addr_),
       page_base_(other.page_base_),
       write_base_(other.write_base_),
@@ -1688,11 +1712,11 @@ ExecSlot<SlotSize, MaxPages>::ExecSlot(ExecSlot&& other) noexcept
   other.clear_fields();
 }
 
-template <size_t SlotSize, size_t MaxPages>
-ExecSlot<SlotSize, MaxPages>& ExecSlot<SlotSize, MaxPages>::operator=(ExecSlot&& other) noexcept {
+RawExecSlot& RawExecSlot::operator=(RawExecSlot&& other) noexcept {
   if (this != &other) {
     reset();
     pool_ = other.pool_;
+    cfg_ = other.cfg_;
     addr_ = other.addr_;
     page_base_ = other.page_base_;
     write_base_ = other.write_base_;
@@ -1707,8 +1731,7 @@ ExecSlot<SlotSize, MaxPages>& ExecSlot<SlotSize, MaxPages>::operator=(ExecSlot&&
   return *this;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-void* ExecSlot<SlotSize, MaxPages>::release(bool* pooled_out, uint64_t* gen_out) noexcept {
+void* RawExecSlot::release(bool* pooled_out, uint64_t* gen_out) noexcept {
   if (pooled_out != nullptr) *pooled_out = pooled_;
   if (gen_out != nullptr) *gen_out = generation_;
   void* result = addr_;
@@ -1716,9 +1739,9 @@ void* ExecSlot<SlotSize, MaxPages>::release(bool* pooled_out, uint64_t* gen_out)
   return result;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-void ExecSlot<SlotSize, MaxPages>::clear_fields() noexcept {
+void RawExecSlot::clear_fields() noexcept {
   pool_ = nullptr;
+  cfg_ = nullptr;
   addr_ = nullptr;
   page_base_ = nullptr;
   write_base_ = nullptr;
@@ -1730,11 +1753,11 @@ void ExecSlot<SlotSize, MaxPages>::clear_fields() noexcept {
   elf_gap_ = false;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-void ExecSlot<SlotSize, MaxPages>::reset() {
+void RawExecSlot::reset() {
   if (addr_ != nullptr) {
-    if (pool_ != nullptr) {
-      pool_->release_slot_expected(addr_, pooled_, generation_);
+    if (pool_ != nullptr && cfg_ != nullptr) {
+      pool_->release_slot_expected(*static_cast<const SlotPoolCore::Config*>(cfg_), addr_, pooled_,
+                                   generation_);
     } else if (!elf_gap_ && page_base_ != nullptr && page_size_ != 0) {
       (void)raw_sys::sys_munmap(page_base_, page_size_);
       if (write_base_ != nullptr) (void)raw_sys::sys_munmap(write_base_, page_size_);
@@ -1743,11 +1766,10 @@ void ExecSlot<SlotSize, MaxPages>::reset() {
   clear_fields();
 }
 
-template <size_t SlotSize, size_t MaxPages>
-struct SlotPool<SlotSize, MaxPages>::ScopedPoolLocks {
-  SlotPool* pool = nullptr;
+struct SlotPoolCore::ScopedPoolLocks {
+  SlotPoolCore* pool = nullptr;
   bool holds_patch_lock = false;
-  explicit ScopedPoolLocks(SlotPool* p) noexcept : pool(p) {
+  explicit ScopedPoolLocks(SlotPoolCore* p) noexcept : pool(p) {
     holds_patch_lock = pool->needs_patch_lock_.load(std::memory_order_acquire);
     if (holds_patch_lock) detail::acquire_userspace_patch_lock();
     pool->mutex_.lock();
@@ -1766,23 +1788,66 @@ struct SlotPool<SlotSize, MaxPages>::ScopedPoolLocks {
   }
 };
 
-template <size_t SlotSize, size_t MaxPages>
-struct SlotPool<SlotSize, MaxPages>::RetiredChunk {
-  static constexpr size_t kCap = 128U;
-  RetiredSlot items[kCap]{};
+struct SlotPoolCore::SegmentCursor {
+  pool_detail::PoolPage* pages = nullptr;
   size_t count = 0U;
-  RetiredChunk* next = nullptr;
+  pool_detail::DynPageSegment* dyn_seg = nullptr;
+  pool_detail::DynPageSegment* next_dyn = nullptr;
+  bool done = false;
+
+  void advance() noexcept {
+    if (next_dyn == nullptr) {
+      done = true;
+      return;
+    }
+    dyn_seg = next_dyn;
+    pages = dyn_seg->pages();
+    count = dyn_seg->page_cap;
+    next_dyn = dyn_seg->next;
+  }
 };
 
-template <size_t SlotSize, size_t MaxPages>
-bool SlotPool<SlotSize, MaxPages>::query_slot_origin(const void* slot_addr, uint64_t expected_gen,
-                                                     SlotOriginInfo* out) noexcept {
+struct SlotPoolCore::ConstSegmentCursor {
+  const pool_detail::PoolPage* pages = nullptr;
+  size_t count = 0U;
+  const pool_detail::DynPageSegment* dyn_seg = nullptr;
+  const pool_detail::DynPageSegment* next_dyn = nullptr;
+  bool done = false;
+
+  void advance() noexcept {
+    if (next_dyn == nullptr) {
+      done = true;
+      return;
+    }
+    dyn_seg = next_dyn;
+    pages = dyn_seg->pages();
+    count = dyn_seg->page_cap;
+    next_dyn = dyn_seg->next;
+  }
+};
+
+SlotPoolCore::SegmentCursor SlotPoolCore::first_segment(const Config& cfg) noexcept {
+  return {head_pages(cfg), cfg.head_page_cap, nullptr, next_segment_, false};
+}
+
+SlotPoolCore::ConstSegmentCursor SlotPoolCore::first_segment_const(
+    const Config& cfg) const noexcept {
+  return {head_pages(cfg), cfg.head_page_cap, nullptr, next_segment_, false};
+}
+
+using pool_detail::DynPageSegment;
+using pool_detail::PoolPage;
+using pool_detail::RetiredChunk;
+using pool_detail::RetiredSlot;
+
+bool SlotPoolCore::query_slot_origin(const Config& cfg, const void* slot_addr,
+                                     uint64_t expected_gen, SlotOriginInfo* out) noexcept {
   if (out != nullptr) *out = {};
   if (slot_addr == nullptr) return false;
   PoolPage snap{};
   {
     arena::LockGuard<arena::InternalMutex> lock(mutex_);
-    const PoolPage* page = find_page_by_slot_locked(slot_addr);
+    const PoolPage* page = find_page_by_slot_locked(cfg, slot_addr);
     if (page == nullptr || page->unusable) return false;
     if (expected_gen != 0U && page->generation != expected_gen) return false;
     snap = *page;
@@ -1802,11 +1867,12 @@ bool SlotPool<SlotSize, MaxPages>::query_slot_origin(const void* slot_addr, uint
   return true;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::alloc_near_erased(
-    uintptr_t min_addr, uintptr_t max_addr, uintptr_t preferred, int exec_prot,
-    alloc_detail::SlotAcceptCallback accept_fn, void* accept_ctx, bool allow_mprotect_reuse,
-    bool allow_elf_gaps, bool allow_dead_init_caves, bool allow_dl_iterate, pid_t tx_tid) {
+RawExecSlot SlotPoolCore::alloc_near_erased(const Config& cfg, uintptr_t min_addr,
+                                            uintptr_t max_addr, uintptr_t preferred, int exec_prot,
+                                            alloc_detail::SlotAcceptCallback accept_fn,
+                                            void* accept_ctx, bool allow_mprotect_reuse,
+                                            bool allow_elf_gaps, bool allow_dead_init_caves,
+                                            bool allow_dl_iterate, pid_t tx_tid) {
   const size_t page_size = raw_sys::page_size();
   uint64_t pref_token = 0U;
   bounds_detail::ParsedVma pref_vma{};
@@ -1820,15 +1886,16 @@ ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::alloc_near_erased(
   }
   {
     ScopedPoolLocks lock(this);
-    drain_retired_locked(false);
+    drain_retired_locked(cfg, false);
     PoolPage* best_page = nullptr;
     size_t best_slot = kMaxSlotsPerPage;
     uintptr_t best_dist = UINTPTR_MAX;
     bool best_is_tx_rw = false;
-    for (PageSegment* seg = &head_segment_; seg != nullptr; seg = seg->next) {
+    bool cleared_dyn_page = false;
+    for (SegmentCursor seg = first_segment(cfg); !seg.done; seg.advance()) {
       const uint64_t cur_memfd_epoch = alloc_detail::current_memfd_fork_epoch();
-      for (size_t p = 0; p != MaxPages; ++p) {
-        PoolPage& page = seg->pages[p];
+      for (size_t p = 0U; p != seg.count; ++p) {
+        PoolPage& page = seg.pages[p];
         if (page.base == nullptr || page.unusable || page.invalidated) continue;
         if (page.write_base != nullptr && page.memfd_epoch != cur_memfd_epoch) {
           page.fork_shared = true;
@@ -1837,7 +1904,7 @@ ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::alloc_near_erased(
         if (page.pending_commit_tid != 0) continue;
         if (page.tx_owner_tid != 0 && page.tx_owner_tid != tx_tid) continue;
         const uintptr_t p_begin = reinterpret_cast<uintptr_t>(page.base);
-        const uintptr_t p_end = p_begin + (page.slot_count * SlotSize);
+        const uintptr_t p_end = p_begin + (page.slot_count * static_cast<size_t>(cfg.slot_size));
         const bool page_tx_rw =
             !page.elf_gap && !page.is_rx && page.tx_owner_tid != 0 && page.tx_owner_tid == tx_tid;
         if (page.elf_gap) {
@@ -1848,7 +1915,24 @@ ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::alloc_near_erased(
           }
           if (!verify_borrowed_page_vma(page, false, pref_token, have_tok)) {
             alloc_detail::borrowed_region_registry().release_in_range(p_begin, p_end);
+            const bool had_bypassed = (page.bypassed_words[0] | page.bypassed_words[1] |
+                                       page.bypassed_words[2] | page.bypassed_words[3]) != 0ULL;
             page = PoolPage{};
+            if (seg.dyn_seg != nullptr) {
+              cleared_dyn_page = true;
+              if (had_bypassed) {
+                bool seg_has_byp = false;
+                for (size_t pi = 0U; pi != seg.count; ++pi) {
+                  if (seg.pages[pi].base != nullptr &&
+                      (seg.pages[pi].bypassed_words[0] | seg.pages[pi].bypassed_words[1] |
+                       seg.pages[pi].bypassed_words[2] | seg.pages[pi].bypassed_words[3]) != 0ULL) {
+                    seg_has_byp = true;
+                    break;
+                  }
+                }
+                if (!seg_has_byp) arena::unmark_bypassed_pinned(seg.dyn_seg);
+              }
+            }
             continue;
           }
           if (page.dead_init_cave ? !allow_dead_init_caves : !allow_elf_gaps) continue;
@@ -1869,14 +1953,15 @@ ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::alloc_near_erased(
         if (p_end <= min_addr || p_begin > max_addr) continue;
         for (size_t s = 0; s != page.slot_count; ++s) {
           if (slot_used(page, s) || slot_poisoned(page, s)) continue;
-          const uintptr_t candidate = p_begin + (s * SlotSize);
+          const uintptr_t candidate = p_begin + (s * static_cast<size_t>(cfg.slot_size));
           if (candidate < min_addr || candidate > max_addr) continue;
           if (page.elf_gap) {
-            if (alloc_detail::borrowed_region_registry().overlaps(candidate,
-                                                                  candidate + SlotSize)) {
+            if (alloc_detail::borrowed_region_registry().overlaps(
+                    candidate, candidate + static_cast<size_t>(cfg.slot_size))) {
               continue;
             }
-            if (!page.dead_init_cave && !sig_guard::safe_verify_zero_range(candidate, SlotSize)) {
+            if (!page.dead_init_cave &&
+                !sig_guard::safe_verify_zero_range(candidate, static_cast<size_t>(cfg.slot_size))) {
               mark_slot_poisoned(page, s);
               continue;
             }
@@ -1895,17 +1980,19 @@ ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::alloc_near_erased(
       }
     }
     if (best_page != nullptr) {
-      const uintptr_t chosen =
-          reinterpret_cast<uintptr_t>(best_page->base) + (best_slot * SlotSize);
-      if (!best_page->elf_gap ||
-          alloc_detail::borrowed_region_registry().try_claim(chosen, chosen + SlotSize)) {
+      const uintptr_t chosen = reinterpret_cast<uintptr_t>(best_page->base) +
+                               (best_slot * static_cast<size_t>(cfg.slot_size));
+      if (!best_page->elf_gap || alloc_detail::borrowed_region_registry().try_claim(
+                                     chosen, chosen + static_cast<size_t>(cfg.slot_size))) {
         mark_slot(*best_page, best_slot, true);
-        void* addr = reinterpret_cast<void*>(chosen);
-        return ExecSlot<SlotSize, MaxPages>(this, addr, best_page->page_base, best_page->write_base,
-                                            best_page->page_size, best_page->exec_prot, true, false,
-                                            best_page->elf_gap, best_page->generation);
+        RawExecSlot res(this, &cfg, reinterpret_cast<void*>(chosen), best_page->page_base,
+                        best_page->write_base, best_page->page_size, best_page->exec_prot, true,
+                        false, best_page->elf_gap, best_page->generation);
+        if (cleared_dyn_page) prune_empty_segments_locked();
+        return res;
       }
     }
+    if (cleared_dyn_page) prune_empty_segments_locked();
   }
 
   uint32_t map_mode = YUKIIHOOK_C_POOL_MAP_AUTO;
@@ -1948,39 +2035,39 @@ ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::alloc_near_erased(
     fresh_write = nullptr;
   }
   if (fresh_exec != nullptr) {
-    return register_fresh_page(fresh_exec, fresh_write, page_size, exec_prot, tx_tid,
+    return register_fresh_page(cfg, fresh_exec, fresh_write, page_size, exec_prot, tx_tid,
                                created_memfd_epoch);
   }
 
   if (allow_elf_gaps) {
-    if (auto gap = try_borrow_elf_gap(min_addr, max_addr, preferred, page_size, exec_prot,
+    if (auto gap = try_borrow_elf_gap(cfg, min_addr, max_addr, preferred, page_size, exec_prot,
                                       accept_fn, accept_ctx, allow_dl_iterate)) {
       return gap;
     }
   }
   if (allow_dead_init_caves && allow_dl_iterate) {
-    if (auto cave = try_borrow_dead_init_cave(min_addr, max_addr, preferred, page_size, accept_fn,
-                                              accept_ctx))
+    if (auto cave = try_borrow_dead_init_cave(cfg, min_addr, max_addr, preferred, page_size,
+                                              accept_fn, accept_ctx))
       return cave;
   }
   return {};
 }
 
-template <size_t SlotSize, size_t MaxPages>
-ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::alloc_any_erased(
-    int exec_prot, alloc_detail::SlotAcceptCallback accept_fn, void* accept_ctx,
-    bool allow_mprotect_reuse, pid_t tx_tid) {
+RawExecSlot SlotPoolCore::alloc_any_erased(const Config& cfg, int exec_prot,
+                                           alloc_detail::SlotAcceptCallback accept_fn,
+                                           void* accept_ctx, bool allow_mprotect_reuse,
+                                           pid_t tx_tid) {
   const size_t page_size = raw_sys::page_size();
   {
     ScopedPoolLocks lock(this);
-    drain_retired_locked(false);
+    drain_retired_locked(cfg, false);
     for (int pass = 0; pass != 2; ++pass) {
       const bool want_tx_rw = (pass == 0 && tx_tid != 0);
       if (pass == 0 && !want_tx_rw) continue;
-      for (PageSegment* seg = &head_segment_; seg != nullptr; seg = seg->next) {
+      for (SegmentCursor seg = first_segment(cfg); !seg.done; seg.advance()) {
         const uint64_t cur_memfd_epoch = alloc_detail::current_memfd_fork_epoch();
-        for (size_t p = 0; p != MaxPages; ++p) {
-          PoolPage& page = seg->pages[p];
+        for (size_t p = 0U; p != seg.count; ++p) {
+          PoolPage& page = seg.pages[p];
           if (page.base != nullptr && page.write_base != nullptr &&
               page.memfd_epoch != cur_memfd_epoch) {
             page.fork_shared = true;
@@ -1998,13 +2085,13 @@ ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::alloc_any_erased(
           const uintptr_t p_begin = reinterpret_cast<uintptr_t>(page.base);
           for (size_t s = 0; s != page.slot_count; ++s) {
             if (slot_used(page, s)) continue;
-            const uintptr_t candidate = p_begin + (s * SlotSize);
+            const uintptr_t candidate = p_begin + (s * static_cast<size_t>(cfg.slot_size));
             if (accept_fn(candidate, accept_ctx)) {
               mark_slot(page, s, true);
-              void* addr = static_cast<uint8_t*>(page.base) + (s * SlotSize);
-              return ExecSlot<SlotSize, MaxPages>(this, addr, page.page_base, page.write_base,
-                                                  page.page_size, exec_prot, true, false, false,
-                                                  page.generation);
+              void* addr =
+                  static_cast<uint8_t*>(page.base) + (s * static_cast<size_t>(cfg.slot_size));
+              return RawExecSlot(this, &cfg, addr, page.page_base, page.write_base, page.page_size,
+                                 exec_prot, true, false, false, page.generation);
             }
           }
         }
@@ -2055,16 +2142,16 @@ ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::alloc_any_erased(
     fresh_exec = cand;
     fresh_write = nullptr;
   }
-  return register_fresh_page(fresh_exec, fresh_write, page_size, exec_prot, tx_tid,
+  return register_fresh_page(cfg, fresh_exec, fresh_write, page_size, exec_prot, tx_tid,
                              created_memfd_epoch);
 }
 
-template <size_t SlotSize, size_t MaxPages>
-bool SlotPool<SlotSize, MaxPages>::commit_slot(const ExecSlot<SlotSize, MaxPages>& slot,
-                                               const uint8_t* staging, size_t size,
-                                               bool* indeterminate_out, PoolCommitMode mode) {
+bool SlotPoolCore::commit_slot_raw(const Config& cfg, const RawExecSlot& slot,
+                                   const uint8_t* staging, size_t size, bool* indeterminate_out,
+                                   PoolCommitMode mode) {
   if (indeterminate_out != nullptr) *indeterminate_out = false;
-  if (!slot || staging == nullptr || size == 0 || size > SlotSize) return false;
+  if (!slot || staging == nullptr || size == 0 || size > static_cast<size_t>(cfg.slot_size))
+    return false;
   const uintptr_t caller_ret_pc =
       strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
   uint64_t preverified_token = 0U;
@@ -2081,7 +2168,7 @@ bool SlotPool<SlotSize, MaxPages>::commit_slot(const ExecSlot<SlotSize, MaxPages
                                      needs_patch_lock_.load(std::memory_order_acquire);
   alloc_detail::ScopedUserspacePatchLock patch_lock(need_outer_patch_lock);
   arena::LockGuard<arena::InternalMutex> lock(mutex_);
-  PoolPage* pooled_page = slot.is_pooled() ? find_page_by_slot_locked(slot.get()) : nullptr;
+  PoolPage* pooled_page = slot.is_pooled() ? find_page_by_slot_locked(cfg, slot.get()) : nullptr;
   if (pooled_page != nullptr) {
     if (pooled_page->unusable || pooled_page->invalidated) return false;
     if (pooled_page->write_base != nullptr &&
@@ -2233,7 +2320,7 @@ bool SlotPool<SlotSize, MaxPages>::commit_slot(const ExecSlot<SlotSize, MaxPages
     const bool backend_ok =
         alloc_detail::try_backend_slot_write(saddr, pbase, psize, staging, size, &backend_indet);
     mutex_.lock();
-    pooled_page = slot.is_pooled() ? find_page_by_slot_locked(slot.get()) : nullptr;
+    pooled_page = slot.is_pooled() ? find_page_by_slot_locked(cfg, slot.get()) : nullptr;
     if (pooled_page != nullptr && pooled_page->generation == pinned_gen &&
         pooled_page->active_backend_writes != 0U) {
       --pooled_page->active_backend_writes;
@@ -2242,7 +2329,7 @@ bool SlotPool<SlotSize, MaxPages>::commit_slot(const ExecSlot<SlotSize, MaxPages
       if (pooled_page->active_backend_writes == 0U && pooled_page->elf_gap) {
         const uintptr_t pb = reinterpret_cast<uintptr_t>(pooled_page->base);
         alloc_detail::borrowed_region_registry().release_in_range(
-            pb, pb + (pooled_page->slot_count * SlotSize));
+            pb, pb + (pooled_page->slot_count * static_cast<size_t>(cfg.slot_size)));
         *pooled_page = PoolPage{};
         prune_empty_segments_locked();
       }
@@ -2318,14 +2405,13 @@ bool SlotPool<SlotSize, MaxPages>::commit_slot(const ExecSlot<SlotSize, MaxPages
   return true;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-bool SlotPool<SlotSize, MaxPages>::finalize_tx_pages_for_tid(pid_t tid) noexcept {
+bool SlotPoolCore::finalize_tx_pages_for_tid(const Config& cfg, pid_t tid) noexcept {
   if (tid == 0) return true;
   ScopedPoolLocks lock(this);
   bool all_ok = true;
-  for (PageSegment* seg = &head_segment_; seg != nullptr; seg = seg->next) {
-    for (size_t p = 0; p != MaxPages; ++p) {
-      PoolPage& page = seg->pages[p];
+  for (SegmentCursor seg = first_segment(cfg); !seg.done; seg.advance()) {
+    for (size_t p = 0U; p != seg.count; ++p) {
+      PoolPage& page = seg.pages[p];
       if (page.base == nullptr || page.elf_gap || page.tx_owner_tid != tid) continue;
       page.tx_owner_tid = 0;
       if (page_empty(page)) {
@@ -2361,13 +2447,12 @@ bool SlotPool<SlotSize, MaxPages>::finalize_tx_pages_for_tid(pid_t tid) noexcept
   return all_ok;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-bool SlotPool<SlotSize, MaxPages>::finalize_foreign_tx_pages(pid_t keep_tid) noexcept {
+bool SlotPoolCore::finalize_foreign_tx_pages(const Config& cfg, pid_t keep_tid) noexcept {
   ScopedPoolLocks lock(this);
   bool all_ok = true;
-  for (PageSegment* seg = &head_segment_; seg != nullptr; seg = seg->next) {
-    for (size_t p = 0U; p != MaxPages; ++p) {
-      PoolPage& page = seg->pages[p];
+  for (SegmentCursor seg = first_segment(cfg); !seg.done; seg.advance()) {
+    for (size_t p = 0U; p != seg.count; ++p) {
+      PoolPage& page = seg.pages[p];
       if (page.base == nullptr || page.elf_gap || page.tx_owner_tid == 0 ||
           page.tx_owner_tid == keep_tid)
         continue;
@@ -2405,89 +2490,64 @@ bool SlotPool<SlotSize, MaxPages>::finalize_foreign_tx_pages(pid_t keep_tid) noe
   return all_ok;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-void SlotPool<SlotSize, MaxPages>::retire_slot_expected(void* addr, bool pooled,
-                                                        uint64_t expected_gen, bool defer,
-                                                        uint64_t grace_ns,
-                                                        uint16_t ret_guard_lo_off,
-                                                        uint16_t ret_guard_hi_off) {
+void SlotPoolCore::retire_slot_expected(const Config& cfg, void* addr, bool pooled,
+                                        uint64_t expected_gen, bool defer, uint64_t grace_ns,
+                                        uint16_t ret_guard_lo_off, uint16_t ret_guard_hi_off) {
   if (addr == nullptr) return;
   ScopedPoolLocks lock(this);
-  drain_retired_locked(false);
+  drain_retired_locked(cfg, false);
   if (!defer) {
-    release_slot_locked(addr, pooled, expected_gen);
+    release_slot_locked(cfg, addr, pooled, expected_gen);
     return;
   }
   uint64_t gen = expected_gen;
   if (pooled) {
-    PoolPage* page = find_page_by_slot_locked(addr);
+    PoolPage* page = find_page_by_slot_locked(cfg, addr);
     if (page == nullptr || (expected_gen != 0U && page->generation != expected_gen)) return;
     gen = page->generation;
   }
   const uint64_t ready_ns = alloc_detail::ready_ns_after(grace_ns);
   const RetiredSlot slot_entry{addr, pooled, ret_guard_lo_off, ret_guard_hi_off, ready_ns, gen};
-  enqueue_retired_locked(slot_entry);
+  enqueue_retired_locked(cfg, slot_entry);
 }
 
-template <size_t SlotSize, size_t MaxPages>
-void SlotPool<SlotSize, MaxPages>::retire_slot(void* addr, bool pooled, bool defer,
-                                               uint64_t grace_ns) {
-  retire_slot_expected(addr, pooled, 0U, defer, grace_ns);
-}
-
-template <size_t SlotSize, size_t MaxPages>
-void SlotPool<SlotSize, MaxPages>::retire_published_slot_expected(void* addr, bool pooled,
-                                                                  uint64_t expected_gen,
-                                                                  bool single_thread,
-                                                                  uint16_t ret_guard_lo_off,
-                                                                  uint16_t ret_guard_hi_off) {
+void SlotPoolCore::retire_published_slot_expected(const Config& cfg, void* addr, bool pooled,
+                                                  uint64_t expected_gen, bool single_thread,
+                                                  uint16_t ret_guard_lo_off,
+                                                  uint16_t ret_guard_hi_off) {
   if (addr == nullptr) return;
   const uint32_t mode = alloc_detail::current_reclaim_mode();
   if (mode == YUKIIHOOK_C_RECLAIM_NEVER) return;
   if (mode == YUKIIHOOK_C_RECLAIM_MANUAL_ONLY) {
-    retire_slot_expected(addr, pooled, expected_gen, true, UINT64_MAX, ret_guard_lo_off,
+    retire_slot_expected(cfg, addr, pooled, expected_gen, true, UINT64_MAX, ret_guard_lo_off,
                          ret_guard_hi_off);
     return;
   }
-  retire_slot_expected(addr, pooled, expected_gen, !single_thread,
+  retire_slot_expected(cfg, addr, pooled, expected_gen, !single_thread,
                        alloc_detail::current_reclaim_grace_ns(), ret_guard_lo_off,
                        ret_guard_hi_off);
 }
 
-template <size_t SlotSize, size_t MaxPages>
-void SlotPool<SlotSize, MaxPages>::retire_published_slot(void* addr, bool pooled,
-                                                         bool single_thread) {
-  retire_published_slot_expected(addr, pooled, 0U, single_thread);
-}
-
-template <size_t SlotSize, size_t MaxPages>
-void SlotPool<SlotSize, MaxPages>::release_slot(void* addr, bool pooled) {
-  retire_slot(addr, pooled, false);
-}
-
-template <size_t SlotSize, size_t MaxPages>
-void SlotPool<SlotSize, MaxPages>::release_slot_expected(void* addr, bool pooled,
-                                                         uint64_t expected_gen) {
+void SlotPoolCore::release_slot_expected(const Config& cfg, void* addr, bool pooled,
+                                         uint64_t expected_gen) {
   if (addr == nullptr) return;
   ScopedPoolLocks lock(this);
-  drain_retired_locked(false);
-  release_slot_locked(addr, pooled, expected_gen);
+  drain_retired_locked(cfg, false);
+  release_slot_locked(cfg, addr, pooled, expected_gen);
 }
 
-template <size_t SlotSize, size_t MaxPages>
-uint64_t SlotPool<SlotSize, MaxPages>::query_slot_generation(const void* addr) noexcept {
+uint64_t SlotPoolCore::query_slot_generation(const Config& cfg, const void* addr) noexcept {
   if (addr == nullptr) return 0U;
   arena::LockGuard<arena::InternalMutex> lock(mutex_);
-  const PoolPage* page = find_page_by_slot_locked(addr);
+  const PoolPage* page = find_page_by_slot_locked(cfg, addr);
   return page != nullptr ? page->generation : 0U;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-void SlotPool<SlotSize, MaxPages>::notify_parent_forked() noexcept {
+void SlotPoolCore::notify_parent_forked(const Config& cfg) noexcept {
   arena::LockGuard<arena::InternalMutex> lock(mutex_);
-  for (PageSegment* seg = &head_segment_; seg != nullptr; seg = seg->next) {
-    for (size_t p = 0U; p != MaxPages; ++p) {
-      PoolPage& page = seg->pages[p];
+  for (SegmentCursor seg = first_segment(cfg); !seg.done; seg.advance()) {
+    for (size_t p = 0U; p != seg.count; ++p) {
+      PoolPage& page = seg.pages[p];
       if (page.base != nullptr && page.write_base != nullptr) {
         page.fork_shared = true;
       }
@@ -2495,9 +2555,8 @@ void SlotPool<SlotSize, MaxPages>::notify_parent_forked() noexcept {
   }
 }
 
-template <size_t SlotSize, size_t MaxPages>
-void SlotPool<SlotSize, MaxPages>::sanitize_after_fork_child(pid_t parent_tid,
-                                                             pid_t child_tid) noexcept {
+void SlotPoolCore::sanitize_after_fork_child(const Config& cfg, pid_t parent_tid,
+                                             pid_t child_tid) noexcept {
   mutex_.reset_after_fork();
   draining_in_progress_ = 0U;
   uint32_t map_mode = YUKIIHOOK_C_POOL_MAP_AUTO;
@@ -2505,9 +2564,9 @@ void SlotPool<SlotSize, MaxPages>::sanitize_after_fork_child(pid_t parent_tid,
   if (raw_mode <= YUKIIHOOK_C_POOL_MAP_MEMFD_STEALTH) map_mode = raw_mode;
   const char* vma_name = alloc_detail::pool_policy_state().vma_name;
 
-  for (PageSegment* seg = &head_segment_; seg != nullptr; seg = seg->next) {
-    for (size_t p = 0U; p != MaxPages; ++p) {
-      PoolPage& page = seg->pages[p];
+  for (SegmentCursor seg = first_segment(cfg); !seg.done; seg.advance()) {
+    for (size_t p = 0U; p != seg.count; ++p) {
+      PoolPage& page = seg.pages[p];
       if (page.base == nullptr) continue;
       page.active_backend_writes = 0U;
       if (parent_tid > 0 && parent_tid != child_tid) {
@@ -2522,7 +2581,8 @@ void SlotPool<SlotSize, MaxPages>::sanitize_after_fork_child(pid_t parent_tid,
             map_mode == static_cast<uint32_t>(YUKIIHOOK_C_POOL_MAP_MEMFD_STEALTH)
                 ? map_mode
                 : static_cast<uint32_t>(YUKIIHOOK_C_POOL_MAP_AUTO);
-        const int new_fd = alloc_detail::create_memfd(page.page_size, priv_mode, vma_name, false);
+        const int new_fd =
+            alloc_detail::create_memfd(page.page_size, priv_mode, vma_name, page.exec_prot, false);
         if (new_fd >= 0) {
           const void* src_bytes = page.write_base != nullptr ? page.write_base : page.page_base;
           if (raw_sys::sys_write_all(new_fd, src_bytes, page.page_size)) {
@@ -2554,10 +2614,11 @@ void SlotPool<SlotSize, MaxPages>::sanitize_after_fork_child(pid_t parent_tid,
   }
 }
 
-template <size_t SlotSize, size_t MaxPages>
-bool SlotPool<SlotSize, MaxPages>::atomic_patch_live_literal(void* slot_addr, size_t byte_offset,
-                                                             uintptr_t new_value) noexcept {
-  if (slot_addr == nullptr || byte_offset > SlotSize - sizeof(uintptr_t)) return false;
+bool SlotPoolCore::atomic_patch_live_literal(const Config& cfg, void* slot_addr, size_t byte_offset,
+                                             uintptr_t new_value) noexcept {
+  if (slot_addr == nullptr || cfg.slot_size < sizeof(uintptr_t) ||
+      byte_offset > static_cast<size_t>(cfg.slot_size) - sizeof(uintptr_t))
+    return false;
   const uintptr_t dst_addr = reinterpret_cast<uintptr_t>(slot_addr) + byte_offset;
   if ((dst_addr & (sizeof(uintptr_t) - 1U)) != 0U) return false;
   const uintptr_t caller_ret_pc =
@@ -2576,7 +2637,7 @@ bool SlotPool<SlotSize, MaxPages>::atomic_patch_live_literal(void* slot_addr, si
     ~PatchLockGuard() { detail::release_userspace_patch_lock(); }
   } patch_lock_guard{};
   arena::LockGuard<arena::InternalMutex> lock(mutex_);
-  PoolPage* page = find_page_by_slot_locked(slot_addr);
+  PoolPage* page = find_page_by_slot_locked(cfg, slot_addr);
   if (page != nullptr && page->write_base != nullptr &&
       page->memfd_epoch != alloc_detail::current_memfd_fork_epoch()) {
     page->fork_shared = true;
@@ -2684,26 +2745,24 @@ bool SlotPool<SlotSize, MaxPages>::atomic_patch_live_literal(void* slot_addr, si
   return wrote_ok && restored && flushed;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-void SlotPool<SlotSize, MaxPages>::drain_retired(bool force) {
+void SlotPoolCore::drain_retired(const Config& cfg, bool force) {
   ScopedPoolLocks lock(this);
-  drain_retired_locked(force);
+  drain_retired_locked(cfg, force);
 }
 
-template <size_t SlotSize, size_t MaxPages>
-void SlotPool<SlotSize, MaxPages>::invalidate_range(uintptr_t start, size_t size,
-                                                    uint64_t instance_token) noexcept {
+void SlotPoolCore::invalidate_range(const Config& cfg, uintptr_t start, size_t size,
+                                    uint64_t instance_token) noexcept {
   const uintptr_t end = size <= UINTPTR_MAX - start ? start + size : UINTPTR_MAX;
   for (unsigned wait = 0U;; ++wait) {
     bool any_active_write = false;
     {
       arena::LockGuard<arena::InternalMutex> lock(mutex_);
-      for (PageSegment* seg = &head_segment_; seg != nullptr; seg = seg->next) {
-        for (size_t p = 0; p != MaxPages; ++p) {
-          PoolPage& page = seg->pages[p];
+      for (SegmentCursor seg = first_segment(cfg); !seg.done; seg.advance()) {
+        for (size_t p = 0U; p != seg.count; ++p) {
+          PoolPage& page = seg.pages[p];
           if (page.base == nullptr || !page.elf_gap) continue;
           const uintptr_t p_addr = reinterpret_cast<uintptr_t>(page.base);
-          const uintptr_t p_end = p_addr + (page.slot_count * SlotSize);
+          const uintptr_t p_end = p_addr + (page.slot_count * static_cast<size_t>(cfg.slot_size));
           const bool token_match = instance_token != 0U && page.instance_token == instance_token;
           const bool range_match = size != 0U && p_addr < end && start < p_end;
           if (token_match || range_match) {
@@ -2721,39 +2780,38 @@ void SlotPool<SlotSize, MaxPages>::invalidate_range(uintptr_t start, size_t size
         prune_empty_segments_locked();
         return;
       }
+      prune_empty_segments_locked();
     }
     if (wait >= 1024U) return;
     raw_sys::sys_sched_yield();
   }
 }
 
-template <size_t SlotSize, size_t MaxPages>
-void SlotPool<SlotSize, MaxPages>::set_slot_bypassed_expected(void* addr, bool pooled,
-                                                              uint64_t expected_gen,
-                                                              bool bypassed) noexcept {
+void SlotPoolCore::set_slot_bypassed_expected(const Config& cfg, void* addr, bool pooled,
+                                              uint64_t expected_gen, bool bypassed) noexcept {
   if (!pooled || addr == nullptr) return;
   arena::LockGuard<arena::InternalMutex> lock(mutex_);
   const uintptr_t raw = reinterpret_cast<uintptr_t>(addr);
-  for (PageSegment* seg = &head_segment_; seg != nullptr; seg = seg->next) {
-    for (size_t p = 0U; p != MaxPages; ++p) {
-      PoolPage& page = seg->pages[p];
+  for (SegmentCursor seg = first_segment(cfg); !seg.done; seg.advance()) {
+    for (size_t p = 0U; p != seg.count; ++p) {
+      PoolPage& page = seg.pages[p];
       if (page.base == nullptr) continue;
       const uintptr_t base = reinterpret_cast<uintptr_t>(page.base);
-      const size_t span = page.slot_count * SlotSize;
+      const size_t span = page.slot_count * static_cast<size_t>(cfg.slot_size);
       if (raw < base || raw >= base + span) continue;
       if (expected_gen != 0U && page.generation != expected_gen) return;
-      const size_t slot = static_cast<size_t>(raw - base) / SlotSize;
+      const size_t slot = static_cast<size_t>(raw - base) / static_cast<size_t>(cfg.slot_size);
       if (slot >= page.slot_count || !slot_used(page, slot)) return;
       const uint64_t bit = uint64_t{1} << (slot & 63U);
       if (bypassed) {
         page.bypassed_words[slot >> 6U] |= bit;
-        if (seg != &head_segment_) arena::mark_bypassed_pinned(seg);
+        if (seg.dyn_seg != nullptr) arena::mark_bypassed_pinned(seg.dyn_seg);
       } else {
         page.bypassed_words[slot >> 6U] &= ~bit;
-        if (seg != &head_segment_) {
+        if (seg.dyn_seg != nullptr) {
           bool any_bypassed = false;
-          for (size_t pi = 0U; pi != MaxPages; ++pi) {
-            const PoolPage& sp = seg->pages[pi];
+          for (size_t pi = 0U; pi != seg.count; ++pi) {
+            const PoolPage& sp = seg.pages[pi];
             if (sp.base == nullptr) continue;
             if ((sp.bypassed_words[0] | sp.bypassed_words[1] | sp.bypassed_words[2] |
                  sp.bypassed_words[3]) != 0ULL) {
@@ -2761,25 +2819,27 @@ void SlotPool<SlotSize, MaxPages>::set_slot_bypassed_expected(void* addr, bool p
               break;
             }
           }
-          if (!any_bypassed) arena::unmark_bypassed_pinned(seg);
+          if (!any_bypassed) arena::unmark_bypassed_pinned(seg.dyn_seg);
         }
       }
       if (page.elf_gap) {
-        alloc_detail::borrowed_region_registry().set_claim_bypassed(raw, raw + SlotSize, bypassed);
+        alloc_detail::borrowed_region_registry().set_claim_bypassed(
+            raw, raw + static_cast<size_t>(cfg.slot_size), bypassed);
       }
       return;
     }
   }
 }
 
-template <size_t SlotSize, size_t MaxPages>
-bool SlotPool<SlotSize, MaxPages>::idle() {
+bool SlotPoolCore::idle(const Config& cfg) {
   ScopedPoolLocks lock(this);
-  drain_retired_locked(false);
+  drain_retired_locked(cfg, false);
+  if (draining_in_progress_ != 0U) return false;
+  prune_empty_segments_locked();
   if (retired_count_ != 0U || overflow_head_ != nullptr) return false;
-  for (PageSegment* seg = &head_segment_; seg != nullptr; seg = seg->next) {
-    for (size_t p = 0; p != MaxPages; ++p) {
-      const PoolPage& page = seg->pages[p];
+  for (SegmentCursor seg = first_segment(cfg); !seg.done; seg.advance()) {
+    for (size_t p = 0U; p != seg.count; ++p) {
+      const PoolPage& page = seg.pages[p];
       if (page.base == nullptr) continue;
       const uint64_t live = (page.used_words[0] & ~page.bypassed_words[0]) |
                             (page.used_words[1] & ~page.bypassed_words[1]) |
@@ -2791,51 +2851,48 @@ bool SlotPool<SlotSize, MaxPages>::idle() {
   return true;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-bool SlotPool<SlotSize, MaxPages>::strictly_empty() noexcept {
+bool SlotPoolCore::strictly_empty(const Config& cfg) noexcept {
   ScopedPoolLocks lock(this);
   if (draining_in_progress_ != 0U || retired_count_ != 0U || overflow_head_ != nullptr) {
     return false;
   }
   prune_empty_segments_locked();
-  if (head_segment_.next != nullptr) return false;
-  for (size_t p = 0; p != MaxPages; ++p) {
-    if (head_segment_.pages[p].base != nullptr) return false;
+  if (next_segment_ != nullptr) return false;
+  const PoolPage* hpages = head_pages(cfg);
+  for (size_t p = 0U; p != cfg.head_page_cap; ++p) {
+    if (hpages[p].base != nullptr) return false;
   }
   return true;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-size_t SlotPool<SlotSize, MaxPages>::active_page_count() {
+size_t SlotPoolCore::active_page_count(const Config& cfg) {
   arena::LockGuard<arena::InternalMutex> lock(mutex_);
   size_t count = 0;
-  for (PageSegment* seg = &head_segment_; seg != nullptr; seg = seg->next) {
-    for (size_t p = 0; p != MaxPages; ++p) {
-      if (seg->pages[p].base != nullptr) ++count;
+  for (SegmentCursor seg = first_segment(cfg); !seg.done; seg.advance()) {
+    for (size_t p = 0U; p != seg.count; ++p) {
+      if (seg.pages[p].base != nullptr) ++count;
     }
   }
   return count;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-bool SlotPool<SlotSize, MaxPages>::has_dual_mapped_pages() {
+bool SlotPoolCore::has_dual_mapped_pages(const Config& cfg) {
   arena::LockGuard<arena::InternalMutex> lock(mutex_);
-  for (PageSegment* seg = &head_segment_; seg != nullptr; seg = seg->next) {
-    for (size_t p = 0; p != MaxPages; ++p) {
-      if (seg->pages[p].base != nullptr && seg->pages[p].write_base != nullptr) return true;
+  for (SegmentCursor seg = first_segment(cfg); !seg.done; seg.advance()) {
+    for (size_t p = 0U; p != seg.count; ++p) {
+      if (seg.pages[p].base != nullptr && seg.pages[p].write_base != nullptr) return true;
     }
   }
   return false;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-bool SlotPool<SlotSize, MaxPages>::contains_address(uintptr_t addr, size_t len) noexcept {
+bool SlotPoolCore::contains_address(const Config& cfg, uintptr_t addr, size_t len) noexcept {
   if (addr == 0U || len == 0U || addr > UINTPTR_MAX - len) return false;
   const uintptr_t end = addr + len;
   arena::LockGuard<arena::InternalMutex> lock(mutex_);
-  for (const PageSegment* seg = &head_segment_; seg != nullptr; seg = seg->next) {
-    for (size_t p = 0U; p != MaxPages; ++p) {
-      const PoolPage& page = seg->pages[p];
+  for (ConstSegmentCursor seg = first_segment_const(cfg); !seg.done; seg.advance()) {
+    for (size_t p = 0U; p != seg.count; ++p) {
+      const PoolPage& page = seg.pages[p];
       if (page.base == nullptr || page.elf_gap) continue;
       const uintptr_t pbase = reinterpret_cast<uintptr_t>(page.page_base);
       if (pbase != 0U && pbase <= UINTPTR_MAX - page.page_size && addr < pbase + page.page_size &&
@@ -2853,32 +2910,31 @@ bool SlotPool<SlotSize, MaxPages>::contains_address(uintptr_t addr, size_t len) 
   return false;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-void SlotPool<SlotSize, MaxPages>::enumerate_mappings_erased(
-    uint32_t rx_kind, uint32_t rw_kind,
-    void (*emit)(const yukiihook_c_owned_mapping&, void*) noexcept, void* ctx) {
+void SlotPoolCore::enumerate_mappings_erased(const Config& cfg, uint32_t rx_kind, uint32_t rw_kind,
+                                             void (*emit)(const yukiihook_c_owned_mapping&,
+                                                          void*) noexcept,
+                                             void* ctx) {
   arena::LockGuard<arena::InternalMutex> lock(mutex_);
-  enumerate_mappings_locked(rx_kind, rw_kind, emit, ctx);
+  enumerate_mappings_locked(cfg, rx_kind, rw_kind, emit, ctx);
 }
 
-template <size_t SlotSize, size_t MaxPages>
-bool SlotPool<SlotSize, MaxPages>::try_enumerate_mappings_erased(
-    uint32_t rx_kind, uint32_t rw_kind,
+bool SlotPoolCore::try_enumerate_mappings_erased(
+    const Config& cfg, uint32_t rx_kind, uint32_t rw_kind,
     void (*emit)(const yukiihook_c_owned_mapping&, void*) noexcept, void* ctx) noexcept {
   if (!mutex_.try_lock()) return false;
-  enumerate_mappings_locked(rx_kind, rw_kind, emit, ctx);
+  enumerate_mappings_locked(cfg, rx_kind, rw_kind, emit, ctx);
   mutex_.unlock();
   return true;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-void SlotPool<SlotSize, MaxPages>::enumerate_mappings_locked(
-    uint32_t rx_kind, uint32_t rw_kind,
-    void (*emit)(const yukiihook_c_owned_mapping&, void*) noexcept, void* ctx) const noexcept {
+void SlotPoolCore::enumerate_mappings_locked(const Config& cfg, uint32_t rx_kind, uint32_t rw_kind,
+                                             void (*emit)(const yukiihook_c_owned_mapping&,
+                                                          void*) noexcept,
+                                             void* ctx) const noexcept {
   if (emit == nullptr) return;
-  for (const PageSegment* seg = &head_segment_; seg != nullptr; seg = seg->next) {
-    for (size_t p = 0; p != MaxPages; ++p) {
-      const PoolPage& page = seg->pages[p];
+  for (ConstSegmentCursor seg = first_segment_const(cfg); !seg.done; seg.advance()) {
+    for (size_t p = 0U; p != seg.count; ++p) {
+      const PoolPage& page = seg.pages[p];
       if (page.base == nullptr || page.elf_gap) continue;
       yukiihook_c_owned_mapping rx{};
       rx.struct_size = sizeof(rx);
@@ -2902,8 +2958,7 @@ void SlotPool<SlotSize, MaxPages>::enumerate_mappings_locked(
   }
 }
 
-template <size_t SlotSize, size_t MaxPages>
-bool SlotPool<SlotSize, MaxPages>::privatize_fork_shared_page_locked(PoolPage& page) noexcept {
+bool SlotPoolCore::privatize_fork_shared_page_locked(PoolPage& page) noexcept {
   if (!page.fork_shared) return true;
   if (page.write_base == nullptr || page.page_base == nullptr || page.page_size == 0U) {
     return false;
@@ -2916,6 +2971,7 @@ bool SlotPool<SlotSize, MaxPages>::privatize_fork_shared_page_locked(PoolPage& p
                                  ? raw_mode
                                  : static_cast<uint32_t>(YUKIIHOOK_C_POOL_MAP_AUTO);
   const uintptr_t pbase = reinterpret_cast<uintptr_t>(page.page_base);
+  alloc_detail::ensure_memfd_fork_tracker_registered();
   const bool single_q = single_threaded_process() || detail::is_thread_batch_quiesced();
   QuiesceGuard priv_quiesce;
   if (!single_q && !priv_quiesce.acquire(pbase, pbase + page.page_size)) {
@@ -2924,7 +2980,8 @@ bool SlotPool<SlotSize, MaxPages>::privatize_fork_shared_page_locked(PoolPage& p
   bool privatized = false;
   bool partial_rx_replaced = false;
   const uint64_t created_epoch = alloc_detail::current_memfd_fork_epoch();
-  const int new_fd = alloc_detail::create_memfd(page.page_size, priv_mode, vma_name);
+  const int new_fd =
+      alloc_detail::create_memfd(page.page_size, priv_mode, vma_name, page.exec_prot, false);
   if (new_fd >= 0) {
     if (raw_sys::sys_write_all(new_fd, page.write_base, page.page_size)) {
       void* new_rx = raw_sys::sys_mmap(page.page_base, page.page_size, page.exec_prot,
@@ -2952,11 +3009,9 @@ bool SlotPool<SlotSize, MaxPages>::privatize_fork_shared_page_locked(PoolPage& p
   return privatized;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-bool SlotPool<SlotSize, MaxPages>::verify_borrowed_page_vma(const PoolPage& page,
-                                                            bool allow_provider,
-                                                            uint64_t preverified_token,
-                                                            bool have_preverified_token) noexcept {
+bool SlotPoolCore::verify_borrowed_page_vma(const PoolPage& page, bool allow_provider,
+                                            uint64_t preverified_token,
+                                            bool have_preverified_token) noexcept {
   if (!page.elf_gap || page.page_base == nullptr) return false;
   const uintptr_t pbase = reinterpret_cast<uintptr_t>(page.page_base);
   bounds_detail::ParsedVma vma{};
@@ -2986,8 +3041,7 @@ bool SlotPool<SlotSize, MaxPages>::verify_borrowed_page_vma(const PoolPage& page
   return page_file_off == page.vma_offset;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-void SlotPool<SlotSize, MaxPages>::refresh_borrowed_gap_prot_locked(PoolPage& page) noexcept {
+void SlotPoolCore::refresh_borrowed_gap_prot_locked(PoolPage& page) noexcept {
   if (!page.elf_gap || page.page_base == nullptr) return;
   const uintptr_t pbase = reinterpret_cast<uintptr_t>(page.page_base);
   bounds_detail::ParsedVma gvma{};
@@ -3001,23 +3055,19 @@ void SlotPool<SlotSize, MaxPages>::refresh_borrowed_gap_prot_locked(PoolPage& pa
   page.exec_prot = next_prot;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-bool SlotPool<SlotSize, MaxPages>::slot_used(const PoolPage& page, size_t index) {
+bool SlotPoolCore::slot_used(const PoolPage& page, size_t index) noexcept {
   return (page.used_words[index >> 6U] & (uint64_t{1} << (index & 63U))) != 0;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-bool SlotPool<SlotSize, MaxPages>::slot_poisoned(const PoolPage& page, size_t index) {
+bool SlotPoolCore::slot_poisoned(const PoolPage& page, size_t index) noexcept {
   return (page.poisoned_words[index >> 6U] & (uint64_t{1} << (index & 63U))) != 0;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-void SlotPool<SlotSize, MaxPages>::mark_slot_poisoned(PoolPage& page, size_t index) {
+void SlotPoolCore::mark_slot_poisoned(PoolPage& page, size_t index) noexcept {
   page.poisoned_words[index >> 6U] |= (uint64_t{1} << (index & 63U));
 }
 
-template <size_t SlotSize, size_t MaxPages>
-void SlotPool<SlotSize, MaxPages>::mark_slot(PoolPage& page, size_t index, bool used) {
+void SlotPoolCore::mark_slot(PoolPage& page, size_t index, bool used) noexcept {
   const uint64_t bit = uint64_t{1} << (index & 63U);
   page.bypassed_words[index >> 6U] &= ~bit;
   if (used)
@@ -3026,70 +3076,87 @@ void SlotPool<SlotSize, MaxPages>::mark_slot(PoolPage& page, size_t index, bool 
     page.used_words[index >> 6U] &= ~bit;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-bool SlotPool<SlotSize, MaxPages>::page_empty(const PoolPage& page) {
+bool SlotPoolCore::page_empty(const PoolPage& page) noexcept {
   return (page.used_words[0] | page.used_words[1] | page.used_words[2] | page.used_words[3]) == 0;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-typename SlotPool<SlotSize, MaxPages>::PoolPage*
-SlotPool<SlotSize, MaxPages>::find_page_by_slot_locked(const void* slot_addr) noexcept {
+PoolPage* SlotPoolCore::find_page_by_slot_locked(const Config& cfg,
+                                                 const void* slot_addr) noexcept {
   const uintptr_t raw = reinterpret_cast<uintptr_t>(slot_addr);
-  for (PageSegment* seg = &head_segment_; seg != nullptr; seg = seg->next) {
-    for (size_t p = 0; p != MaxPages; ++p) {
-      PoolPage& page = seg->pages[p];
+  for (SegmentCursor seg = first_segment(cfg); !seg.done; seg.advance()) {
+    for (size_t p = 0U; p != seg.count; ++p) {
+      PoolPage& page = seg.pages[p];
       if (page.base == nullptr) continue;
       const uintptr_t base = reinterpret_cast<uintptr_t>(page.base);
-      const size_t span = page.slot_count * SlotSize;
+      const size_t span = page.slot_count * static_cast<size_t>(cfg.slot_size);
       if (raw >= base && raw < base + span) return &page;
     }
   }
   return nullptr;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-void SlotPool<SlotSize, MaxPages>::prune_empty_segments_locked() noexcept {
-  PageSegment* prev = &head_segment_;
-  PageSegment* cur = head_segment_.next;
+void SlotPoolCore::prune_empty_segments_locked() noexcept {
+  DynPageSegment* prev = nullptr;
+  DynPageSegment* cur = next_segment_;
   while (cur != nullptr) {
     bool any_used = false;
-    for (size_t p = 0; p != MaxPages; ++p) {
-      if (cur->pages[p].base != nullptr) {
+    bool any_bypassed = false;
+    const PoolPage* pages = cur->pages();
+    for (size_t p = 0U; p != cur->page_cap; ++p) {
+      if (pages[p].base != nullptr) {
         any_used = true;
-        break;
+        if ((pages[p].bypassed_words[0] | pages[p].bypassed_words[1] | pages[p].bypassed_words[2] |
+             pages[p].bypassed_words[3]) != 0ULL) {
+          any_bypassed = true;
+        }
       }
     }
-    PageSegment* next = cur->next;
+    DynPageSegment* next = cur->next;
     if (!any_used) {
-      prev->next = next;
-      arena::free_obj(cur);
+      if (prev != nullptr) {
+        prev->next = next;
+      } else {
+        next_segment_ = next;
+      }
+      arena::free_bytes(cur);
     } else {
+      if (!any_bypassed) arena::unmark_bypassed_pinned(cur);
       prev = cur;
     }
     cur = next;
   }
 }
 
-template <size_t SlotSize, size_t MaxPages>
-typename SlotPool<SlotSize, MaxPages>::PoolPage*
-SlotPool<SlotSize, MaxPages>::allocate_page_entry_locked() noexcept {
-  for (PageSegment* seg = &head_segment_; seg != nullptr; seg = seg->next) {
-    for (size_t p = 0; p != MaxPages; ++p) {
-      if (seg->pages[p].base == nullptr) return &seg->pages[p];
-    }
-    if (seg->next == nullptr) {
-      auto* extra = arena::alloc_obj<PageSegment>();
-      if (extra == nullptr) return nullptr;
-      seg->next = extra;
-      return &extra->pages[0];
-    }
+PoolPage* SlotPoolCore::allocate_page_entry_locked(const Config& cfg) noexcept {
+  PoolPage* hpages = head_pages(cfg);
+  for (size_t p = 0U; p != cfg.head_page_cap; ++p) {
+    if (hpages[p].base == nullptr) return &hpages[p];
   }
-  return nullptr;
+  DynPageSegment* tail = nullptr;
+  for (DynPageSegment* seg = next_segment_; seg != nullptr; seg = seg->next) {
+    PoolPage* pages = seg->pages();
+    for (size_t p = 0U; p != seg->page_cap; ++p) {
+      if (pages[p].base == nullptr) return &pages[p];
+    }
+    tail = seg;
+  }
+  const size_t bytes =
+      sizeof(DynPageSegment) + (static_cast<size_t>(cfg.dyn_page_cap) * sizeof(PoolPage));
+  void* mem = arena::alloc_bytes(bytes);
+  if (mem == nullptr) return nullptr;
+  memset(mem, 0, bytes);
+  auto* extra = new (mem) DynPageSegment{};
+  extra->page_cap = cfg.dyn_page_cap;
+  if (tail != nullptr) {
+    tail->next = extra;
+  } else {
+    next_segment_ = extra;
+  }
+  return &extra->pages()[0];
 }
 
-template <size_t SlotSize, size_t MaxPages>
-void SlotPool<SlotSize, MaxPages>::release_slot_locked(void* addr, bool pooled,
-                                                       uint64_t expected_gen) {
+void SlotPoolCore::release_slot_locked(const Config& cfg, void* addr, bool pooled,
+                                       uint64_t expected_gen) {
   if (addr == nullptr) return;
   const size_t page_size = raw_sys::page_size();
   if (!pooled) {
@@ -3099,17 +3166,17 @@ void SlotPool<SlotSize, MaxPages>::release_slot_locked(void* addr, bool pooled,
     (void)raw_sys::sys_munmap(addr, page_size);
     return;
   }
-  PoolPage* page = find_page_by_slot_locked(addr);
+  PoolPage* page = find_page_by_slot_locked(cfg, addr);
   if (page == nullptr || (expected_gen != 0U && page->generation != expected_gen)) return;
   const uint64_t pinned_gen = page->generation;
   const uintptr_t raw = reinterpret_cast<uintptr_t>(addr);
   const uintptr_t base = reinterpret_cast<uintptr_t>(page->base);
-  size_t slot = static_cast<size_t>(raw - base) / SlotSize;
+  size_t slot = static_cast<size_t>(raw - base) / static_cast<size_t>(cfg.slot_size);
   if (page->elf_gap) {
     if (page->invalidated) {
       if (page->active_backend_writes == 0U) {
         alloc_detail::borrowed_region_registry().release_in_range(
-            base, base + (page->slot_count * SlotSize));
+            base, base + (page->slot_count * static_cast<size_t>(cfg.slot_size)));
         *page = PoolPage{};
         prune_empty_segments_locked();
       }
@@ -3126,23 +3193,24 @@ void SlotPool<SlotSize, MaxPages>::release_slot_locked(void* addr, bool pooled,
         have_pre_tok = true;
       }
       mutex_.lock();
-      page = find_page_by_slot_locked(addr);
+      page = find_page_by_slot_locked(cfg, addr);
       if (page == nullptr || page->generation != pinned_gen || !page->elf_gap) return;
-      slot = static_cast<size_t>(raw - reinterpret_cast<uintptr_t>(page->base)) / SlotSize;
+      slot = static_cast<size_t>(raw - reinterpret_cast<uintptr_t>(page->base)) /
+             static_cast<size_t>(cfg.slot_size);
     }
     if (!verify_borrowed_page_vma(*page, false, pre_tok, have_pre_tok)) {
       alloc_detail::borrowed_region_registry().release_in_range(
-          base, base + (page->slot_count * SlotSize));
+          base, base + (page->slot_count * static_cast<size_t>(cfg.slot_size)));
       *page = PoolPage{};
       prune_empty_segments_locked();
       return;
     }
     refresh_borrowed_gap_prot_locked(*page);
-    uint8_t fill_buf[SlotSize]{};
+    uint8_t fill_buf[kMaxSlotSize]{};
     if (page->dead_init_cave) {
 #if defined(__arm__)
       constexpr uint32_t kTrapWord = 0xe7ffdeffU;
-      for (size_t off = 0U; off + 4U <= SlotSize; off += 4U) {
+      for (size_t off = 0U; off + 4U <= static_cast<size_t>(cfg.slot_size); off += 4U) {
         memcpy(fill_buf + off, &kTrapWord, 4U);
       }
 #endif
@@ -3151,10 +3219,11 @@ void SlotPool<SlotSize, MaxPages>::release_slot_locked(void* addr, bool pooled,
     if (alloc_detail::raw_mprotect(page->page_base, page->page_size,
                                    page->exec_prot | PROT_WRITE)) {
       (void)sig_guard::guarded_run([&]() noexcept {
-        alloc_detail::copy_executable_bytes(addr, fill_buf, SlotSize);
+        alloc_detail::copy_executable_bytes(addr, fill_buf, static_cast<size_t>(cfg.slot_size));
         scrubbed = true;
       });
-      (void)synchronize_instruction_view(raw, SlotSize, SyncOperation::Prepare);
+      (void)synchronize_instruction_view(raw, static_cast<size_t>(cfg.slot_size),
+                                         SyncOperation::Prepare);
       if (!alloc_detail::raw_mprotect(page->page_base, page->page_size, page->exec_prot)) {
         page->is_rx = false;
         page->unusable = true;
@@ -3166,23 +3235,25 @@ void SlotPool<SlotSize, MaxPages>::release_slot_locked(void* addr, bool pooled,
       bool scrub_indet = false;
       ++page->active_backend_writes;
       mutex_.unlock();
-      const bool backend_scrubbed =
-          alloc_detail::try_backend_slot_write(raw, pbase, psize, fill_buf, SlotSize, &scrub_indet);
+      const bool backend_scrubbed = alloc_detail::try_backend_slot_write(
+          raw, pbase, psize, fill_buf, static_cast<size_t>(cfg.slot_size), &scrub_indet);
       mutex_.lock();
-      page = find_page_by_slot_locked(addr);
+      page = find_page_by_slot_locked(cfg, addr);
       if (page == nullptr || page->generation != pinned_gen || !page->elf_gap) return;
       if (page->active_backend_writes != 0U) --page->active_backend_writes;
       if (page->invalidated) {
         if (page->active_backend_writes == 0U) {
           alloc_detail::borrowed_region_registry().release_in_range(
               reinterpret_cast<uintptr_t>(page->base),
-              reinterpret_cast<uintptr_t>(page->base) + (page->slot_count * SlotSize));
+              reinterpret_cast<uintptr_t>(page->base) +
+                  (page->slot_count * static_cast<size_t>(cfg.slot_size)));
           *page = PoolPage{};
           prune_empty_segments_locked();
         }
         return;
       }
-      slot = static_cast<size_t>(raw - reinterpret_cast<uintptr_t>(page->base)) / SlotSize;
+      slot = static_cast<size_t>(raw - reinterpret_cast<uintptr_t>(page->base)) /
+             static_cast<size_t>(cfg.slot_size);
       if (backend_scrubbed) {
         scrubbed = true;
       } else if (scrub_indet) {
@@ -3203,12 +3274,14 @@ void SlotPool<SlotSize, MaxPages>::release_slot_locked(void* addr, bool pooled,
               alloc_detail::ScopedAsyncSignalMask sig_mask(true);
               if (alloc_detail::raw_mprotect(page->page_base, psize, PROT_READ | PROT_WRITE)) {
                 const bool wrote_ok = sig_guard::guarded_run_no_plt([&]() noexcept {
-                  alloc_detail::copy_executable_bytes(addr, fill_buf, SlotSize);
+                  alloc_detail::copy_executable_bytes(addr, fill_buf,
+                                                      static_cast<size_t>(cfg.slot_size));
                 });
                 scrubbed = wrote_ok;
                 const bool prot_ok = alloc_detail::raw_mprotect(page->page_base, psize, orig_prot);
                 if (prot_ok && wrote_ok) {
-                  (void)raw_sys::raw_flush_icache_range(raw, raw + SlotSize);
+                  (void)raw_sys::raw_flush_icache_range(raw,
+                                                        raw + static_cast<size_t>(cfg.slot_size));
                 } else {
                   page->is_rx = prot_ok;
                   page->unusable = true;
@@ -3216,7 +3289,8 @@ void SlotPool<SlotSize, MaxPages>::release_slot_locked(void* addr, bool pooled,
                 sig_mask.restore();
                 qguard.release();
                 if (prot_ok && wrote_ok) {
-                  (void)synchronize_instruction_view(raw, SlotSize, SyncOperation::Prepare);
+                  (void)synchronize_instruction_view(raw, static_cast<size_t>(cfg.slot_size),
+                                                     SyncOperation::Prepare);
                 }
               } else {
                 sig_mask.restore();
@@ -3233,8 +3307,11 @@ void SlotPool<SlotSize, MaxPages>::release_slot_locked(void* addr, bool pooled,
     if (!scrubbed) {
       return;
     }
-    alloc_detail::borrowed_region_registry().release_claim(raw, raw + SlotSize);
+    alloc_detail::borrowed_region_registry().release_claim(
+        raw, raw + static_cast<size_t>(cfg.slot_size));
   }
+  const bool was_bypassed = slot < page->slot_count && (page->bypassed_words[slot >> 6U] &
+                                                        (uint64_t{1} << (slot & 63U))) != 0ULL;
   if (slot < page->slot_count) mark_slot(*page, slot, false);
   if (page_empty(*page) && !(page->elf_gap && page->unusable)) {
     if (!page->elf_gap) {
@@ -3246,13 +3323,15 @@ void SlotPool<SlotSize, MaxPages>::release_slot_locked(void* addr, bool pooled,
     }
     *page = PoolPage{};
     prune_empty_segments_locked();
+  } else if (was_bypassed && next_segment_ != nullptr) {
+    prune_empty_segments_locked();
   }
 }
 
-template <size_t SlotSize, size_t MaxPages>
-void SlotPool<SlotSize, MaxPages>::enqueue_retired_locked(const RetiredSlot& slot_entry) noexcept {
-  if (retired_count_ < kInlineRetired) {
-    retired_[retired_count_++] = slot_entry;
+void SlotPoolCore::enqueue_retired_locked(const Config& cfg,
+                                          const RetiredSlot& slot_entry) noexcept {
+  if (retired_count_ < cfg.inline_retired_cap) {
+    inline_retired(cfg)[retired_count_++] = slot_entry;
     return;
   }
   RetiredChunk* chunk = overflow_tail_;
@@ -3270,9 +3349,8 @@ void SlotPool<SlotSize, MaxPages>::enqueue_retired_locked(const RetiredSlot& slo
   chunk->items[chunk->count++] = slot_entry;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-__attribute__((noinline)) bool SlotPool<SlotSize, MaxPages>::verify_peer_ret_guards_locked(
-    const RetiredSlot* batch, size_t batch_count) noexcept {
+__attribute__((noinline)) bool SlotPoolCore::verify_peer_ret_guards_locked(
+    const Config& cfg, const RetiredSlot* batch, size_t batch_count) noexcept {
   constexpr size_t kBatchCap = 64U;
   quiesce_detail::GuardRange ret_ranges[kBatchCap]{};
   size_t ret_range_count = 0U;
@@ -3280,15 +3358,17 @@ __attribute__((noinline)) bool SlotPool<SlotSize, MaxPages>::verify_peer_ret_gua
     const RetiredSlot& item = batch[i];
     if (item.addr == nullptr) continue;
     const uintptr_t base_addr = reinterpret_cast<uintptr_t>(item.addr) & ~uintptr_t{1};
-    if (base_addr == 0U || base_addr > UINTPTR_MAX - SlotSize) continue;
+    if (base_addr == 0U || base_addr > UINTPTR_MAX - static_cast<size_t>(cfg.slot_size)) continue;
     uintptr_t ret_lo = 0U;
     uintptr_t ret_hi = 0U;
-    if (item.ret_guard_hi_off > item.ret_guard_lo_off && item.ret_guard_hi_off <= SlotSize) {
+    if (item.ret_guard_hi_off > item.ret_guard_lo_off &&
+        item.ret_guard_hi_off <= static_cast<size_t>(cfg.slot_size)) {
       ret_lo = base_addr + item.ret_guard_lo_off;
       ret_hi = base_addr + item.ret_guard_hi_off;
     }
-    ret_ranges[ret_range_count++] = {base_addr, base_addr + SlotSize, ret_lo, ret_hi, nullptr, 0U,
-                                     false};
+    ret_ranges[ret_range_count++] = {
+        base_addr, base_addr + static_cast<size_t>(cfg.slot_size), ret_lo, ret_hi, nullptr, 0U,
+        false};
   }
   bool peer_clear = true;
   if (ret_range_count != 0U) {
@@ -3305,8 +3385,7 @@ __attribute__((noinline)) bool SlotPool<SlotSize, MaxPages>::verify_peer_ret_gua
   return peer_clear;
 }
 
-template <size_t SlotSize, size_t MaxPages>
-void SlotPool<SlotSize, MaxPages>::drain_retired_locked(bool force) {
+void SlotPoolCore::drain_retired_locked(const Config& cfg, bool force) {
   if (force) {
     while (draining_in_progress_ != 0U) {
       mutex_.unlock();
@@ -3322,32 +3401,30 @@ void SlotPool<SlotSize, MaxPages>::drain_retired_locked(bool force) {
     RetiredSlot batch[kBatchCap]{};
     size_t batch_count = 0U;
 
-    auto slot_on_current_stack = [caller_fp](const RetiredSlot& item) noexcept -> bool {
-      if constexpr (SlotSize < 256U) {
-        (void)caller_fp;
-        (void)item;
+    const size_t slot_sz = cfg.slot_size;
+    auto slot_on_current_stack = [caller_fp, slot_sz](const RetiredSlot& item) noexcept -> bool {
+      if (slot_sz < 256U) {
         return false;
-      } else {
-        if (item.addr == nullptr || item.ret_guard_hi_off <= item.ret_guard_lo_off ||
-            item.ret_guard_hi_off > SlotSize) {
-          return false;
-        }
-        const uintptr_t inv_base = ~(reinterpret_cast<uintptr_t>(item.addr) & ~uintptr_t{1});
-        if ((~inv_base) > UINTPTR_MAX - SlotSize) return true;
-        return alloc_detail::any_stack_references_inverted_range(
-            inv_base - item.ret_guard_lo_off, inv_base - item.ret_guard_hi_off, caller_fp);
       }
+      if (item.addr == nullptr || item.ret_guard_hi_off <= item.ret_guard_lo_off ||
+          item.ret_guard_hi_off > slot_sz) {
+        return false;
+      }
+      const uintptr_t inv_base = ~(reinterpret_cast<uintptr_t>(item.addr) & ~uintptr_t{1});
+      if ((~inv_base) > UINTPTR_MAX - slot_sz) return true;
+      return alloc_detail::any_stack_references_inverted_range(
+          inv_base - item.ret_guard_lo_off, inv_base - item.ret_guard_hi_off, caller_fp);
     };
 
     size_t write_idx = 0U;
     for (size_t i = 0U; i != retired_count_; ++i) {
-      const RetiredSlot item = retired_[i];
+      const RetiredSlot item = inline_retired(cfg)[i];
       if (batch_count < kBatchCap &&
           (force || (item.ready_ns != UINT64_MAX && now >= item.ready_ns)) &&
           !slot_on_current_stack(item)) {
         batch[batch_count++] = item;
       } else {
-        retired_[write_idx++] = item;
+        inline_retired(cfg)[write_idx++] = item;
       }
     }
     retired_count_ = write_idx;
@@ -3363,8 +3440,8 @@ void SlotPool<SlotSize, MaxPages>::drain_retired_locked(bool force) {
             (force || (item.ready_ns != UINT64_MAX && now >= item.ready_ns)) &&
             !slot_on_current_stack(item)) {
           batch[batch_count++] = item;
-        } else if (retired_count_ < kInlineRetired) {
-          retired_[retired_count_++] = item;
+        } else if (retired_count_ < cfg.inline_retired_cap) {
+          inline_retired(cfg)[retired_count_++] = item;
         } else {
           cur->items[c_write++] = item;
         }
@@ -3388,17 +3465,17 @@ void SlotPool<SlotSize, MaxPages>::drain_retired_locked(bool force) {
     bool deferred_peer_busy = false;
     if (!single_threaded_process() && !detail::is_thread_batch_quiesced() &&
         detail::active_backend_allows_userspace_quiesce()) {
-      if (!verify_peer_ret_guards_locked(batch, batch_count)) {
+      if (!verify_peer_ret_guards_locked(cfg, batch, batch_count)) {
         deferred_peer_busy = true;
         size_t safe_count = 0U;
         if (batch_count == 1U) {
-          enqueue_retired_locked(batch[0]);
+          enqueue_retired_locked(cfg, batch[0]);
         } else {
           for (size_t i = 0U; i != batch_count; ++i) {
-            if (verify_peer_ret_guards_locked(&batch[i], 1U)) {
+            if (verify_peer_ret_guards_locked(cfg, &batch[i], 1U)) {
               batch[safe_count++] = batch[i];
             } else {
-              enqueue_retired_locked(batch[i]);
+              enqueue_retired_locked(cfg, batch[i]);
             }
           }
         }
@@ -3407,17 +3484,16 @@ void SlotPool<SlotSize, MaxPages>::drain_retired_locked(bool force) {
       }
     }
     for (size_t i = 0U; i != batch_count; ++i) {
-      release_slot_locked(batch[i].addr, batch[i].pooled, batch[i].generation);
+      release_slot_locked(cfg, batch[i].addr, batch[i].pooled, batch[i].generation);
     }
     if (deferred_peer_busy) break;
   }
 }
 
-template <size_t SlotSize, size_t MaxPages>
-ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::register_fresh_page(
-    void* fresh_exec, void* fresh_write, size_t page_size, int exec_prot, pid_t tx_tid,
-    uint64_t created_memfd_epoch) {
-  const size_t slots = std::min(page_size / SlotSize, kMaxSlotsPerPage);
+RawExecSlot SlotPoolCore::register_fresh_page(const Config& cfg, void* fresh_exec,
+                                              void* fresh_write, size_t page_size, int exec_prot,
+                                              pid_t tx_tid, uint64_t created_memfd_epoch) {
+  const size_t slots = std::min(page_size / static_cast<size_t>(cfg.slot_size), kMaxSlotsPerPage);
   if (slots == 0) {
     (void)raw_sys::sys_munmap(fresh_exec, page_size);
     if (fresh_write != nullptr) (void)raw_sys::sys_munmap(fresh_write, page_size);
@@ -3428,7 +3504,7 @@ ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::register_fresh_page(
   }
   {
     ScopedPoolLocks lock(this);
-    PoolPage* page = allocate_page_entry_locked();
+    PoolPage* page = allocate_page_entry_locked(cfg);
     if (page != nullptr) {
       page->base = fresh_exec;
       page->page_base = fresh_exec;
@@ -3453,8 +3529,8 @@ ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::register_fresh_page(
       }
 #endif
       mark_slot(*page, 0, true);
-      return ExecSlot<SlotSize, MaxPages>(this, fresh_exec, fresh_exec, fresh_write, page_size,
-                                          exec_prot, true, true, false, page->generation);
+      return RawExecSlot(this, &cfg, fresh_exec, fresh_exec, fresh_write, page_size, exec_prot,
+                         true, true, false, page->generation);
     }
   }
   if (fresh_write != nullptr) {
@@ -3472,18 +3548,19 @@ ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::register_fresh_page(
     anon_bti_registry::record(reinterpret_cast<uintptr_t>(fresh_exec), page_size);
   }
 #endif
-  return ExecSlot<SlotSize, MaxPages>(this, fresh_exec, fresh_exec, nullptr, page_size, exec_prot,
-                                      false, true, false);
+  return RawExecSlot(this, &cfg, fresh_exec, fresh_exec, nullptr, page_size, exec_prot, false, true,
+                     false);
 }
 
-template <size_t SlotSize, size_t MaxPages>
-ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::try_borrow_elf_gap(
-    uintptr_t min_addr, uintptr_t max_addr, uintptr_t preferred, size_t page_size, int exec_prot,
-    alloc_detail::SlotAcceptCallback accept_fn, void* accept_ctx, bool allow_dl_iterate) noexcept {
+RawExecSlot SlotPoolCore::try_borrow_elf_gap(const Config& cfg, uintptr_t min_addr,
+                                             uintptr_t max_addr, uintptr_t preferred,
+                                             size_t page_size, int exec_prot,
+                                             alloc_detail::SlotAcceptCallback accept_fn,
+                                             void* accept_ctx, bool allow_dl_iterate) noexcept {
   (void)exec_prot;
   const alloc_detail::ElfGapCandidate best = alloc_detail::find_best_elf_gap_candidate(
-      min_addr, max_addr, preferred, page_size, SlotSize, kMaxSlotsPerPage, accept_fn, accept_ctx,
-      allow_dl_iterate);
+      min_addr, max_addr, preferred, page_size, static_cast<size_t>(cfg.slot_size),
+      kMaxSlotsPerPage, accept_fn, accept_ctx, allow_dl_iterate);
   if (best.gap_begin == 0U || best.slot_count == 0U) return {};
 
   int gap_exec_prot = PROT_READ | PROT_EXEC;
@@ -3500,10 +3577,10 @@ ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::try_borrow_elf_gap(
   alloc_detail::ScopedUserspacePatchLock patch_lock(true);
   arena::LockGuard<arena::InternalMutex> lock(mutex_);
   needs_patch_lock_.store(true, std::memory_order_release);
-  PoolPage* page = find_page_by_slot_locked(reinterpret_cast<const void*>(best.gap_begin));
+  PoolPage* page = find_page_by_slot_locked(cfg, reinterpret_cast<const void*>(best.gap_begin));
   bool newly_created = false;
   if (page == nullptr) {
-    page = allocate_page_entry_locked();
+    page = allocate_page_entry_locked(cfg);
     if (page == nullptr) return {};
     newly_created = true;
     page->base = reinterpret_cast<void*>(best.gap_begin);
@@ -3535,9 +3612,10 @@ ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::try_borrow_elf_gap(
                                 page->used_words[3]) == 0ULL;
     if (newly_created || page_is_empty) {
       const uintptr_t pb = reinterpret_cast<uintptr_t>(page->base);
-      alloc_detail::borrowed_region_registry().release_in_range(pb,
-                                                                pb + (page->slot_count * SlotSize));
+      alloc_detail::borrowed_region_registry().release_in_range(
+          pb, pb + (page->slot_count * static_cast<size_t>(cfg.slot_size)));
       *page = PoolPage{};
+      prune_empty_segments_locked();
     } else {
       page->unusable = true;
     }
@@ -3545,29 +3623,38 @@ ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::try_borrow_elf_gap(
   }
   for (size_t s = 0; s != page->slot_count; ++s) {
     if (slot_used(*page, s) || slot_poisoned(*page, s)) continue;
-    const uintptr_t cand = reinterpret_cast<uintptr_t>(page->base) + (s * SlotSize);
+    const uintptr_t cand =
+        reinterpret_cast<uintptr_t>(page->base) + (s * static_cast<size_t>(cfg.slot_size));
     if (cand < min_addr || cand > max_addr || !accept_fn(cand, accept_ctx)) continue;
-    if (alloc_detail::borrowed_region_registry().overlaps(cand, cand + SlotSize)) continue;
-    if (!sig_guard::safe_verify_zero_range(cand, SlotSize)) {
+    if (alloc_detail::borrowed_region_registry().overlaps(
+            cand, cand + static_cast<size_t>(cfg.slot_size)))
+      continue;
+    if (!sig_guard::safe_verify_zero_range(cand, static_cast<size_t>(cfg.slot_size))) {
       mark_slot_poisoned(*page, s);
       continue;
     }
-    if (!alloc_detail::borrowed_region_registry().try_claim(cand, cand + SlotSize)) continue;
+    if (!alloc_detail::borrowed_region_registry().try_claim(
+            cand, cand + static_cast<size_t>(cfg.slot_size)))
+      continue;
     mark_slot(*page, s, true);
-    return ExecSlot<SlotSize, MaxPages>(this, reinterpret_cast<void*>(cand), page->page_base,
-                                        nullptr, page->page_size, page->exec_prot, true, false,
-                                        true, page->generation);
+    return RawExecSlot(this, &cfg, reinterpret_cast<void*>(cand), page->page_base, nullptr,
+                       page->page_size, page->exec_prot, true, false, true, page->generation);
   }
-  if (page_empty(*page)) *page = PoolPage{};
+  if (page_empty(*page)) {
+    *page = PoolPage{};
+    prune_empty_segments_locked();
+  }
   return {};
 }
 
-template <size_t SlotSize, size_t MaxPages>
-ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::try_borrow_dead_init_cave(
-    uintptr_t min_addr, uintptr_t max_addr, uintptr_t preferred, size_t page_size,
-    alloc_detail::SlotAcceptCallback accept_fn, void* accept_ctx) noexcept {
+RawExecSlot SlotPoolCore::try_borrow_dead_init_cave(const Config& cfg, uintptr_t min_addr,
+                                                    uintptr_t max_addr, uintptr_t preferred,
+                                                    size_t page_size,
+                                                    alloc_detail::SlotAcceptCallback accept_fn,
+                                                    void* accept_ctx) noexcept {
   const alloc_detail::DeadInitCaveCandidate best = alloc_detail::find_best_dead_init_cave_candidate(
-      min_addr, max_addr, preferred, page_size, SlotSize, kMaxSlotsPerPage, accept_fn, accept_ctx);
+      min_addr, max_addr, preferred, page_size, static_cast<size_t>(cfg.slot_size),
+      kMaxSlotsPerPage, accept_fn, accept_ctx);
   if (best.cave_begin == 0U || best.slot_count == 0U) return {};
 
   int cave_exec_prot = PROT_READ | PROT_EXEC;
@@ -3584,9 +3671,9 @@ ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::try_borrow_dead_init_
   alloc_detail::ScopedUserspacePatchLock patch_lock(true);
   arena::LockGuard<arena::InternalMutex> lock(mutex_);
   needs_patch_lock_.store(true, std::memory_order_release);
-  PoolPage* page = find_page_by_slot_locked(reinterpret_cast<const void*>(best.cave_begin));
+  PoolPage* page = find_page_by_slot_locked(cfg, reinterpret_cast<const void*>(best.cave_begin));
   if (page == nullptr) {
-    page = allocate_page_entry_locked();
+    page = allocate_page_entry_locked(cfg);
     if (page == nullptr) return {};
     page->base = reinterpret_cast<void*>(best.cave_begin);
     page->page_base = reinterpret_cast<void*>(best.page_base);
@@ -3613,9 +3700,10 @@ ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::try_borrow_dead_init_
   if (!verify_borrowed_page_vma(*page, false)) {
     if (page_empty(*page)) {
       const uintptr_t pb = reinterpret_cast<uintptr_t>(page->base);
-      alloc_detail::borrowed_region_registry().release_in_range(pb,
-                                                                pb + (page->slot_count * SlotSize));
+      alloc_detail::borrowed_region_registry().release_in_range(
+          pb, pb + (page->slot_count * static_cast<size_t>(cfg.slot_size)));
       *page = PoolPage{};
+      prune_empty_segments_locked();
     } else {
       page->unusable = true;
     }
@@ -3623,36 +3711,28 @@ ExecSlot<SlotSize, MaxPages> SlotPool<SlotSize, MaxPages>::try_borrow_dead_init_
   }
   for (size_t s = 0U; s != page->slot_count; ++s) {
     if (slot_used(*page, s)) continue;
-    const uintptr_t cand = reinterpret_cast<uintptr_t>(page->base) + (s * SlotSize);
+    const uintptr_t cand =
+        reinterpret_cast<uintptr_t>(page->base) + (s * static_cast<size_t>(cfg.slot_size));
     if (cand < min_addr || cand > max_addr || !accept_fn(cand, accept_ctx)) continue;
-    if (!alloc_detail::borrowed_region_registry().try_claim(cand, cand + SlotSize)) continue;
+    if (!alloc_detail::borrowed_region_registry().try_claim(
+            cand, cand + static_cast<size_t>(cfg.slot_size)))
+      continue;
     mark_slot(*page, s, true);
-    return ExecSlot<SlotSize, MaxPages>(this, reinterpret_cast<void*>(cand), page->page_base,
-                                        nullptr, page->page_size, page->exec_prot, true, false,
-                                        true, page->generation);
+    return RawExecSlot(this, &cfg, reinterpret_cast<void*>(cand), page->page_base, nullptr,
+                       page->page_size, page->exec_prot, true, false, true, page->generation);
   }
-  if (page_empty(*page)) *page = PoolPage{};
+  if (page_empty(*page)) {
+    *page = PoolPage{};
+    prune_empty_segments_locked();
+  }
   return {};
 }
 
-template <size_t SlotSize, size_t MaxPages>
-uint64_t SlotPool<SlotSize, MaxPages>::alloc_generation_locked() noexcept {
+uint64_t SlotPoolCore::alloc_generation_locked() noexcept {
   uint64_t g = ++last_generation_;
   if (g == 0U) g = ++last_generation_;
   return g;
 }
-
-template class ExecSlot<512, 32>;
-template class ExecSlot<64, 16>;
-template class SlotPool<512, 32>;
-template class SlotPool<64, 16>;
-#if defined(__aarch64__)
-template class ExecSlot<24, 16>;
-template class SlotPool<24, 16>;
-#else
-template class ExecSlot<8, 16>;
-template class SlotPool<8, 16>;
-#endif
 
 TrampolinePool& trampoline_pool() {
   static TrampolinePool pool;
@@ -3726,12 +3806,14 @@ void sanitize_all_pools_after_fork_child(pid_t parent_tid, pid_t child_tid) noex
 }
 
 void invalidate_elf_gaps_in_range(uintptr_t start, size_t size, uint64_t instance_token) noexcept {
+#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
   if (instance_token == 0U && size != 0U) {
     bounds_detail::ParsedVma vma{};
     if (bounds_detail::query_covering_vma(start, &vma) && vma.inode != 0ULL) {
       sym_cache::invalidate_cached_inode(vma.dev_major, vma.dev_minor, vma.inode);
     }
   }
+#endif
   trampoline_pool().invalidate_range(start, size, instance_token);
   island_pool().invalidate_range(start, size, instance_token);
   mini_island_pool().invalidate_range(start, size, instance_token);
@@ -3806,6 +3888,7 @@ int32_t enumerate_owned_mappings_internal(yukiihook_c_owned_mapping* out_records
     rec.size = snap.size;
     emit_one(rec);
   });
+#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
   sym_cache::enumerate_cached_mappings([&](const arena::OwnedMappingSnapshot& snap) noexcept {
     yukiihook_c_owned_mapping rec{};
     rec.struct_size = sizeof(rec);
@@ -3816,6 +3899,7 @@ int32_t enumerate_owned_mappings_internal(yukiihook_c_owned_mapping* out_records
     rec.size = snap.size;
     emit_one(rec);
   });
+#endif
   {
     uintptr_t rec_base = 0U;
     size_t rec_size = 0U;

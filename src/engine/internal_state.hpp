@@ -32,7 +32,9 @@
 #include "internal/raw_sys.hpp"
 #include "internal/recorder.hpp"
 #include "internal/sig_guard.hpp"
+#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
 #include "internal/sym_cache.hpp"
+#endif
 #include "internal/symbol_hook.hpp"
 #include "internal/trap_dispatch.hpp"
 
@@ -147,6 +149,21 @@ inline void listener_node_release(yukiihook_c_listener* n) noexcept {
   }
 }
 
+#if defined(__aarch64__)
+#if YUKIIHOOK_PROFILE_LITE
+inline constexpr uint32_t kA64ProxyUnwindSlots = 64U;
+#else
+inline constexpr uint32_t kA64ProxyUnwindSlots = 512U;
+#endif
+#if YUKIIHOOK_ENABLE_LISTENER
+inline constexpr uint32_t kA64TotalUnwindSlots = kA64ProxyUnwindSlots * 2U;
+#else
+inline constexpr uint32_t kA64TotalUnwindSlots = kA64ProxyUnwindSlots;
+#endif
+inline constexpr uint32_t kA64ProxyUnwindBitWords = kA64ProxyUnwindSlots / 64U;
+inline constexpr uint32_t kA64UnwindBitWords = kA64TotalUnwindSlots / 64U;
+#endif
+
 #if defined(__aarch64__) || defined(__arm__)
 extern "C" {
 
@@ -193,7 +210,8 @@ __attribute__((visibility("hidden"))) void yukiihook_listener_dispatch_gcs_a64_e
 __attribute__((visibility("hidden"))) void yukiihook_listener_exit_a64() noexcept;
 #endif
 __attribute__((visibility("hidden"))) void yukiihook_a64_unwind_slots_base() noexcept;
-__attribute__((visibility("hidden"))) extern uintptr_t yukiihook_a64_unwind_lr[1024];
+__attribute__((
+    visibility("hidden"))) extern uintptr_t yukiihook_a64_unwind_lr[kA64TotalUnwindSlots];
 __attribute__((visibility("hidden"))) extern uint32_t yukiihook_a64_vec_caps;
 __attribute__((visibility("hidden"))) extern uint32_t yukiihook_a64_active_full_sve_exits;
 #elif defined(__arm__)
@@ -512,13 +530,22 @@ struct ProxyShadowFrame {
 };
 
 struct ProxyShadowExt {
+#if YUKIIHOOK_PROFILE_LITE
+  static constexpr uint32_t kExtCap = 60U;
+#else
   static constexpr uint32_t kExtCap = 56U;
+#endif
   ProxyShadowFrame frames[kExtCap]{};
 };
 
 struct ProxyShadowStack {
+#if YUKIIHOOK_PROFILE_LITE
+  static constexpr uint32_t kInlineCap = 4U;
+#else
   static constexpr uint32_t kInlineCap = 8U;
+#endif
   static constexpr uint32_t kMaxCap = kInlineCap + ProxyShadowExt::kExtCap;
+  static_assert(kMaxCap == 64U, "ProxyShadowStack::kMaxCap must remain 64");
 
   struct FrameArray {
     ProxyShadowFrame inline_buf[kInlineCap]{};
@@ -815,7 +842,11 @@ struct SuspendedTxOverflowNode {
 };
 
 struct EmergencySuspendedTxPool {
+#if YUKIIHOOK_PROFILE_LITE
+  static constexpr size_t kCap = 4U;
+#else
   static constexpr size_t kCap = 16U;
+#endif
   std::atomic<uint8_t> in_use[kCap]{};
   SuspendedTxOverflowNode nodes[kCap]{};
 };
@@ -887,7 +918,9 @@ struct EngineThreadSlot {
   std::atomic<uint32_t> errno_access_depth{0U};
   std::atomic<pid_t> shadow_mut_tid{0};
   CurrentHookContext hook_ctx{};
+#if YUKIIHOOK_ENABLE_LISTENER
   ActiveInvocationStack active_inv_stack{};
+#endif
   uint32_t ignore_depth = 0U;
   uint32_t active_dispatch_depth = 0U;
   uintptr_t stack_vma_lo = 0U;
@@ -913,8 +946,12 @@ struct EngineThreadSlot {
 #endif
 #if defined(__aarch64__) || defined(__arm__)
   ProxyShadowStack proxy_stack{};
+#if YUKIIHOOK_ENABLE_LISTENER
   ListenerShadowStack listener_stack{};
+#endif
+#if YUKIIHOOK_ENABLE_LISTENER || YUKIIHOOK_ENABLE_INSTRUMENT
   ActiveDispatchStack dispatch_stack{};
+#endif
 #endif
 };
 
@@ -960,7 +997,11 @@ struct EngineThreadSegment {
 };
 
 struct EngineThreadTable {
+#if YUKIIHOOK_PROFILE_LITE
+  static constexpr size_t kInlineCap = 16U;
+#else
   static constexpr size_t kInlineCap = 64U;
+#endif
   EngineThreadSlot inline_slots[kInlineCap]{};
   std::atomic<EngineThreadSegment*> overflow_head{nullptr};
   std::atomic<uint32_t> active_walkers{0U};
@@ -1030,10 +1071,17 @@ void prune_unwound_proxy_frames(EngineThreadSlot& tslot, uintptr_t current_entry
                                 uintptr_t current_caller_lr, uintptr_t current_caller_fp = 0U,
                                 uintptr_t current_exact_lr = 0U, bool start_is_exact_pc = false,
                                 const yukiihook_c_register_context* opt_ctx = nullptr) noexcept;
+#if YUKIIHOOK_ENABLE_LISTENER
 void prune_unwound_listener_frames(EngineThreadSlot& tslot, uintptr_t current_entry_sp,
                                    uintptr_t current_caller_lr, uintptr_t current_caller_fp = 0U,
                                    uintptr_t current_exact_lr = 0U, bool start_is_exact_pc = false,
                                    const yukiihook_c_register_context* opt_ctx = nullptr) noexcept;
+#else
+inline void prune_unwound_listener_frames(EngineThreadSlot&, uintptr_t, uintptr_t, uintptr_t = 0U,
+                                          uintptr_t = 0U, bool = false,
+                                          const yukiihook_c_register_context* = nullptr) noexcept {}
+#endif
+#if YUKIIHOOK_ENABLE_LISTENER || YUKIIHOOK_ENABLE_INSTRUMENT
 void push_active_dispatch(EngineThreadSlot* tslot, uintptr_t frame_sp, InstrumentRecord* inst_rec,
                           ListenerTargetHub* enter_only_hub, uintptr_t leave_entry_sp = 0U,
                           uintptr_t leave_caller_lr = 0U,
@@ -1043,6 +1091,7 @@ void push_active_dispatch(EngineThreadSlot* tslot, uintptr_t frame_sp, Instrumen
 void clear_active_dispatch_enter_heaps(EngineThreadSlot* tslot, void* snap_heap,
                                        void* leave_heap) noexcept;
 void pop_active_dispatch(EngineThreadSlot* tslot) noexcept;
+#endif
 [[nodiscard]] bool is_frame_sp_unwound(EngineThreadSlot& tslot, uintptr_t frame_sp,
                                        uintptr_t current_sp) noexcept;
 void prune_unwound_dispatch_frames(EngineThreadSlot& tslot, uintptr_t current_sp,

@@ -102,7 +102,11 @@ class BorrowedRegionRegistry {
     bool bypassed = false;
   };
   struct Chunk;
+#if YUKIIHOOK_PROFILE_LITE
+  static constexpr size_t kInlineCap = 32U;
+#else
   static constexpr size_t kInlineCap = 256U;
+#endif
 
   [[nodiscard]] bool overlaps_locked(uintptr_t begin, uintptr_t end) const noexcept;
   void unmark_chunk_if_no_bypassed_locked(Chunk* c) noexcept;
@@ -120,51 +124,6 @@ static_assert(std::is_trivially_destructible_v<BorrowedRegionRegistry>,
 
 }  // namespace alloc_detail
 
-template <size_t SlotSize, size_t MaxPages>
-class SlotPool;
-
-template <size_t SlotSize, size_t MaxPages>
-class ExecSlot {
- public:
-  ExecSlot() = default;
-  ExecSlot(SlotPool<SlotSize, MaxPages>* pool, void* addr, void* page_base, void* write_base,
-           size_t page_size, int exec_prot, bool pooled, bool fresh_page, bool elf_gap = false,
-           uint64_t generation = 0U) noexcept;
-  ExecSlot(const ExecSlot&) = delete;
-  ExecSlot& operator=(const ExecSlot&) = delete;
-  ExecSlot(ExecSlot&& other) noexcept;
-  ExecSlot& operator=(ExecSlot&& other) noexcept;
-  ~ExecSlot() { reset(); }
-
-  [[nodiscard]] explicit operator bool() const { return addr_ != nullptr; }
-  [[nodiscard]] void* get() const { return addr_; }
-  [[nodiscard]] void* page_base() const { return page_base_; }
-  [[nodiscard]] void* write_base() const { return write_base_; }
-  [[nodiscard]] size_t page_size() const { return page_size_; }
-  [[nodiscard]] uint64_t generation() const { return generation_; }
-  [[nodiscard]] int exec_prot() const { return exec_prot_; }
-  [[nodiscard]] bool is_pooled() const { return pooled_; }
-  [[nodiscard]] bool is_fresh_page() const { return fresh_page_; }
-  [[nodiscard]] bool is_elf_gap() const { return elf_gap_; }
-
-  [[nodiscard]] void* release(bool* pooled_out = nullptr, uint64_t* gen_out = nullptr) noexcept;
-  void reset();
-
- private:
-  void clear_fields() noexcept;
-
-  SlotPool<SlotSize, MaxPages>* pool_ = nullptr;
-  void* addr_ = nullptr;
-  void* page_base_ = nullptr;
-  void* write_base_ = nullptr;
-  size_t page_size_ = 0;
-  uint64_t generation_ = 0;
-  int exec_prot_ = 0;
-  bool pooled_ = false;
-  bool fresh_page_ = false;
-  bool elf_gap_ = false;
-};
-
 struct SlotOriginInfo {
   bool elf_gap = false;
   bool immortal_system = false;
@@ -177,76 +136,383 @@ struct SlotOriginInfo {
   uintptr_t img_hi = 0;
 };
 
-template <size_t SlotSize, size_t MaxPages>
-class SlotPool {
+namespace pool_detail {
+
+struct PoolPage {
+  void* base = nullptr;
+  void* page_base = nullptr;
+  void* write_base = nullptr;
+  size_t page_size = 0;
+  uint64_t generation = 0;
+  uint64_t memfd_epoch = 0;
+  uint64_t instance_token = 0;
+  uint64_t inode = 0;
+  uint64_t vma_offset = 0;
+  uint32_t dev_major = 0;
+  uint32_t dev_minor = 0;
+  uintptr_t img_lo = 0;
+  uintptr_t img_hi = 0;
+  uint64_t used_words[4] = {};
+  uint64_t bypassed_words[4] = {};
+  uint64_t poisoned_words[4] = {};
+  int exec_prot = 0;
+  size_t slot_count = 0;
+  pid_t tx_owner_tid = 0;
+  pid_t pending_commit_tid = 0;
+  uint32_t active_backend_writes = 0U;
+  bool tx_dirty = false;
+  bool is_rx = false;
+  bool unusable = false;
+  bool invalidated = false;
+  bool fork_shared = false;
+  bool elf_gap = false;
+  bool immortal_system = false;
+  bool dead_init_cave = false;
+};
+
+struct RetiredSlot {
+  void* addr = nullptr;
+  bool pooled = false;
+  uint16_t ret_guard_lo_off = 0U;
+  uint16_t ret_guard_hi_off = 0U;
+  uint64_t ready_ns = 0;
+  uint64_t generation = 0;
+};
+
+struct DynPageSegment;
+struct RetiredChunk;
+
+}  // namespace pool_detail
+
+class SlotPoolCore;
+
+class RawExecSlot {
  public:
+  constexpr RawExecSlot() noexcept = default;
+  constexpr RawExecSlot(SlotPoolCore* pool, const void* cfg, void* addr, void* page_base,
+                        void* write_base, size_t page_size, int exec_prot, bool pooled,
+                        bool fresh_page, bool elf_gap = false, uint64_t generation = 0U) noexcept
+      : pool_(pool),
+        cfg_(cfg),
+        addr_(addr),
+        page_base_(page_base),
+        write_base_(write_base),
+        page_size_(page_size),
+        generation_(generation),
+        exec_prot_(exec_prot),
+        pooled_(pooled),
+        fresh_page_(fresh_page),
+        elf_gap_(elf_gap) {}
+  RawExecSlot(const RawExecSlot&) = delete;
+  RawExecSlot& operator=(const RawExecSlot&) = delete;
+  RawExecSlot(RawExecSlot&& other) noexcept;
+  RawExecSlot& operator=(RawExecSlot&& other) noexcept;
+  ~RawExecSlot() { reset(); }
+
+  [[nodiscard]] explicit operator bool() const noexcept { return addr_ != nullptr; }
+  [[nodiscard]] void* get() const noexcept { return addr_; }
+  [[nodiscard]] void* page_base() const noexcept { return page_base_; }
+  [[nodiscard]] void* write_base() const noexcept { return write_base_; }
+  [[nodiscard]] size_t page_size() const noexcept { return page_size_; }
+  [[nodiscard]] uint64_t generation() const noexcept { return generation_; }
+  [[nodiscard]] int exec_prot() const noexcept { return exec_prot_; }
+  [[nodiscard]] bool is_pooled() const noexcept { return pooled_; }
+  [[nodiscard]] bool is_fresh_page() const noexcept { return fresh_page_; }
+  [[nodiscard]] bool is_elf_gap() const noexcept { return elf_gap_; }
+
+  [[nodiscard]] void* release(bool* pooled_out = nullptr, uint64_t* gen_out = nullptr) noexcept;
+  void reset();
+
+ private:
+  void clear_fields() noexcept;
+
+  SlotPoolCore* pool_ = nullptr;
+  const void* cfg_ = nullptr;
+  void* addr_ = nullptr;
+  void* page_base_ = nullptr;
+  void* write_base_ = nullptr;
+  size_t page_size_ = 0;
+  uint64_t generation_ = 0;
+  int exec_prot_ = 0;
+  bool pooled_ = false;
+  bool fresh_page_ = false;
+  bool elf_gap_ = false;
+};
+
+class SlotPoolCore {
+ public:
+  static constexpr size_t kMaxSlotSize = 512U;
   static constexpr size_t kMaxSlotsPerPage = 256U;
-  static constexpr size_t kInlineRetired = 256U;
   static constexpr uint64_t kDefaultGraceNs = 5000000000ULL;
 
+  struct Config {
+    uint16_t slot_size;
+    uint16_t head_page_cap;
+    uint16_t dyn_page_cap;
+    uint16_t inline_retired_cap;
+    uint32_t head_pages_off;
+    uint32_t inline_retired_off;
+  };
+
+  constexpr SlotPoolCore() noexcept = default;
+  SlotPoolCore(const SlotPoolCore&) = delete;
+  SlotPoolCore& operator=(const SlotPoolCore&) = delete;
+
+  [[nodiscard]] bool query_slot_origin(const Config& cfg, const void* slot_addr,
+                                       uint64_t expected_gen, SlotOriginInfo* out) noexcept;
+  [[nodiscard]] RawExecSlot alloc_near_erased(
+      const Config& cfg, uintptr_t min_addr, uintptr_t max_addr, uintptr_t preferred, int exec_prot,
+      alloc_detail::SlotAcceptCallback accept_fn, void* accept_ctx, bool allow_mprotect_reuse,
+      bool allow_elf_gaps, bool allow_dead_init_caves, bool allow_dl_iterate, pid_t tx_tid);
+  [[nodiscard]] RawExecSlot alloc_any_erased(const Config& cfg, int exec_prot,
+                                             alloc_detail::SlotAcceptCallback accept_fn,
+                                             void* accept_ctx, bool allow_mprotect_reuse,
+                                             pid_t tx_tid);
+  [[nodiscard]] bool commit_slot_raw(const Config& cfg, const RawExecSlot& slot,
+                                     const uint8_t* staging, size_t size, bool* indeterminate_out,
+                                     PoolCommitMode mode);
+  [[nodiscard]] bool finalize_tx_pages_for_tid(const Config& cfg, pid_t tid) noexcept;
+  [[nodiscard]] bool finalize_foreign_tx_pages(const Config& cfg, pid_t keep_tid) noexcept;
+  void retire_slot_expected(const Config& cfg, void* addr, bool pooled, uint64_t expected_gen,
+                            bool defer, uint64_t grace_ns, uint16_t ret_guard_lo_off,
+                            uint16_t ret_guard_hi_off);
+  void retire_published_slot_expected(const Config& cfg, void* addr, bool pooled,
+                                      uint64_t expected_gen, bool single_thread,
+                                      uint16_t ret_guard_lo_off, uint16_t ret_guard_hi_off);
+  void release_slot_expected(const Config& cfg, void* addr, bool pooled, uint64_t expected_gen);
+  [[nodiscard]] uint64_t query_slot_generation(const Config& cfg, const void* addr) noexcept;
+  void notify_parent_forked(const Config& cfg) noexcept;
+  void sanitize_after_fork_child(const Config& cfg, pid_t parent_tid, pid_t child_tid) noexcept;
+  [[nodiscard]] bool atomic_patch_live_literal(const Config& cfg, void* slot_addr,
+                                               size_t byte_offset, uintptr_t new_value) noexcept;
+  void drain_retired(const Config& cfg, bool force);
+  void invalidate_range(const Config& cfg, uintptr_t start, size_t size,
+                        uint64_t instance_token) noexcept;
+  void set_slot_bypassed_expected(const Config& cfg, void* addr, bool pooled, uint64_t expected_gen,
+                                  bool bypassed) noexcept;
+  [[nodiscard]] bool idle(const Config& cfg);
+  [[nodiscard]] bool strictly_empty(const Config& cfg) noexcept;
+  [[nodiscard]] size_t active_page_count(const Config& cfg);
+  [[nodiscard]] bool has_dual_mapped_pages(const Config& cfg);
+  [[nodiscard]] bool contains_address(const Config& cfg, uintptr_t addr, size_t len) noexcept;
+  void enumerate_mappings_erased(const Config& cfg, uint32_t rx_kind, uint32_t rw_kind,
+                                 void (*emit)(const yukiihook_c_owned_mapping&, void*) noexcept,
+                                 void* ctx);
+  [[nodiscard]] bool try_enumerate_mappings_erased(
+      const Config& cfg, uint32_t rx_kind, uint32_t rw_kind,
+      void (*emit)(const yukiihook_c_owned_mapping&, void*) noexcept, void* ctx) noexcept;
+
+ private:
+  friend class RawExecSlot;
+  struct ScopedPoolLocks;
+  struct SegmentCursor;
+  struct ConstSegmentCursor;
+
+  [[nodiscard]] pool_detail::PoolPage* head_pages(const Config& cfg) noexcept {
+    return reinterpret_cast<pool_detail::PoolPage*>(reinterpret_cast<uint8_t*>(this) +
+                                                    cfg.head_pages_off);
+  }
+  [[nodiscard]] const pool_detail::PoolPage* head_pages(const Config& cfg) const noexcept {
+    return reinterpret_cast<const pool_detail::PoolPage*>(reinterpret_cast<const uint8_t*>(this) +
+                                                          cfg.head_pages_off);
+  }
+  [[nodiscard]] pool_detail::RetiredSlot* inline_retired(const Config& cfg) noexcept {
+    return reinterpret_cast<pool_detail::RetiredSlot*>(reinterpret_cast<uint8_t*>(this) +
+                                                       cfg.inline_retired_off);
+  }
+  [[nodiscard]] SegmentCursor first_segment(const Config& cfg) noexcept;
+  [[nodiscard]] ConstSegmentCursor first_segment_const(const Config& cfg) const noexcept;
+
+  void enumerate_mappings_locked(const Config& cfg, uint32_t rx_kind, uint32_t rw_kind,
+                                 void (*emit)(const yukiihook_c_owned_mapping&, void*) noexcept,
+                                 void* ctx) const noexcept;
+  [[nodiscard]] bool privatize_fork_shared_page_locked(pool_detail::PoolPage& page) noexcept;
+  [[nodiscard]] static bool verify_borrowed_page_vma(const pool_detail::PoolPage& page,
+                                                     bool allow_provider = true,
+                                                     uint64_t preverified_token = 0U,
+                                                     bool have_preverified_token = false) noexcept;
+  static void refresh_borrowed_gap_prot_locked(pool_detail::PoolPage& page) noexcept;
+  [[nodiscard]] static bool slot_used(const pool_detail::PoolPage& page, size_t index) noexcept;
+  [[nodiscard]] static bool slot_poisoned(const pool_detail::PoolPage& page, size_t index) noexcept;
+  static void mark_slot_poisoned(pool_detail::PoolPage& page, size_t index) noexcept;
+  static void mark_slot(pool_detail::PoolPage& page, size_t index, bool used) noexcept;
+  [[nodiscard]] static bool page_empty(const pool_detail::PoolPage& page) noexcept;
+  [[nodiscard]] pool_detail::PoolPage* find_page_by_slot_locked(const Config& cfg,
+                                                                const void* slot_addr) noexcept;
+  void prune_empty_segments_locked() noexcept;
+  [[nodiscard]] pool_detail::PoolPage* allocate_page_entry_locked(const Config& cfg) noexcept;
+  void release_slot_locked(const Config& cfg, void* addr, bool pooled, uint64_t expected_gen);
+  void enqueue_retired_locked(const Config& cfg,
+                              const pool_detail::RetiredSlot& slot_entry) noexcept;
+  [[nodiscard]] bool verify_peer_ret_guards_locked(const Config& cfg,
+                                                   const pool_detail::RetiredSlot* batch,
+                                                   size_t batch_count) noexcept;
+  void drain_retired_locked(const Config& cfg, bool force);
+  [[nodiscard]] RawExecSlot register_fresh_page(const Config& cfg, void* fresh_exec,
+                                                void* fresh_write, size_t page_size, int exec_prot,
+                                                pid_t tx_tid = 0, uint64_t created_memfd_epoch = 0);
+  [[nodiscard]] RawExecSlot try_borrow_elf_gap(const Config& cfg, uintptr_t min_addr,
+                                               uintptr_t max_addr, uintptr_t preferred,
+                                               size_t page_size, int exec_prot,
+                                               alloc_detail::SlotAcceptCallback accept_fn,
+                                               void* accept_ctx, bool allow_dl_iterate) noexcept;
+  [[nodiscard]] RawExecSlot try_borrow_dead_init_cave(const Config& cfg, uintptr_t min_addr,
+                                                      uintptr_t max_addr, uintptr_t preferred,
+                                                      size_t page_size,
+                                                      alloc_detail::SlotAcceptCallback accept_fn,
+                                                      void* accept_ctx) noexcept;
+  [[nodiscard]] uint64_t alloc_generation_locked() noexcept;
+
+  arena::InternalMutex mutex_{};
+  std::atomic<bool> needs_patch_lock_{false};
+  pool_detail::DynPageSegment* next_segment_ = nullptr;
+  size_t retired_count_ = 0U;
+  uint32_t draining_in_progress_ = 0U;
+  pool_detail::RetiredChunk* overflow_head_ = nullptr;
+  pool_detail::RetiredChunk* overflow_tail_ = nullptr;
+  uint64_t last_generation_ = 0U;
+};
+
+static_assert(std::is_trivially_destructible_v<SlotPoolCore>,
+              "SlotPoolCore must remain trivially destructible");
+static_assert(std::is_standard_layout_v<SlotPoolCore>, "SlotPoolCore must remain standard-layout");
+
+template <size_t SlotSize, size_t MaxPages>
+class SlotPool;
+
+template <size_t SlotSize, size_t MaxPages>
+class ExecSlot : public RawExecSlot {
+ public:
+  constexpr ExecSlot() noexcept = default;
+  ExecSlot(RawExecSlot&& raw) noexcept : RawExecSlot(std::move(raw)) {}
+  ExecSlot(SlotPool<SlotSize, MaxPages>* pool, void* addr, void* page_base, void* write_base,
+           size_t page_size, int exec_prot, bool pooled, bool fresh_page, bool elf_gap = false,
+           uint64_t generation = 0U) noexcept;
+  ExecSlot(const ExecSlot&) = delete;
+  ExecSlot& operator=(const ExecSlot&) = delete;
+  ExecSlot(ExecSlot&&) noexcept = default;
+  ExecSlot& operator=(ExecSlot&&) noexcept = default;
+};
+
+template <size_t SlotSize, size_t MaxPages>
+class SlotPool {
+  static_assert(SlotSize > 0U && SlotSize <= SlotPoolCore::kMaxSlotSize,
+                "SlotSize must fit within SlotPoolCore::kMaxSlotSize");
+  static_assert(MaxPages > 0U && MaxPages <= UINT16_MAX, "MaxPages must fit within uint16_t");
+
+ public:
+  static constexpr size_t kMaxSlotsPerPage = SlotPoolCore::kMaxSlotsPerPage;
+#if YUKIIHOOK_PROFILE_LITE
+  static constexpr size_t kHeadPages = (MaxPages > 8U) ? 8U : MaxPages;
+  static constexpr size_t kInlineRetired = 32U;
+#else
+  static constexpr size_t kHeadPages = MaxPages;
+  static constexpr size_t kInlineRetired = 256U;
+#endif
+  static constexpr uint64_t kDefaultGraceNs = SlotPoolCore::kDefaultGraceNs;
+
+  [[nodiscard]] SlotPoolCore* core_ptr() noexcept { return &storage_.core; }
+  [[nodiscard]] static constexpr const SlotPoolCore::Config& pool_config() noexcept {
+    return kConfig;
+  }
+
   [[nodiscard]] bool query_slot_origin(const void* slot_addr, uint64_t expected_gen,
-                                       SlotOriginInfo* out) noexcept;
+                                       SlotOriginInfo* out) noexcept {
+    return storage_.core.query_slot_origin(kConfig, slot_addr, expected_gen, out);
+  }
 
   template <typename AcceptFn>
   [[nodiscard]] ExecSlot<SlotSize, MaxPages> alloc_near(
       uintptr_t min_addr, uintptr_t max_addr, uintptr_t preferred, int exec_prot, AcceptFn accept,
       bool allow_mprotect_reuse = true, bool allow_elf_gaps = false,
       bool allow_dead_init_caves = false, bool allow_dl_iterate = true, pid_t tx_tid = 0) {
-    return alloc_near_erased(
-        min_addr, max_addr, preferred, exec_prot,
+    return ExecSlot<SlotSize, MaxPages>(storage_.core.alloc_near_erased(
+        kConfig, min_addr, max_addr, preferred, exec_prot,
         +[](uintptr_t addr, void* ctx) noexcept -> bool {
           return (*static_cast<AcceptFn*>(ctx))(addr);
         },
         &accept, allow_mprotect_reuse, allow_elf_gaps, allow_dead_init_caves, allow_dl_iterate,
-        tx_tid);
+        tx_tid));
   }
 
   template <typename AcceptFn>
   [[nodiscard]] ExecSlot<SlotSize, MaxPages> alloc_any(int exec_prot, AcceptFn accept,
                                                        bool allow_mprotect_reuse = true,
                                                        pid_t tx_tid = 0) {
-    return alloc_any_erased(
-        exec_prot,
+    return ExecSlot<SlotSize, MaxPages>(storage_.core.alloc_any_erased(
+        kConfig, exec_prot,
         +[](uintptr_t addr, void* ctx) noexcept -> bool {
           return (*static_cast<AcceptFn*>(ctx))(addr);
         },
-        &accept, allow_mprotect_reuse, tx_tid);
+        &accept, allow_mprotect_reuse, tx_tid));
   }
 
   [[nodiscard]] bool commit_slot(const ExecSlot<SlotSize, MaxPages>& slot, const uint8_t* staging,
                                  size_t size, bool* indeterminate_out = nullptr,
-                                 PoolCommitMode mode = PoolCommitMode::kImmediate);
-  [[nodiscard]] bool finalize_tx_pages_for_tid(pid_t tid) noexcept;
-  [[nodiscard]] bool finalize_foreign_tx_pages(pid_t keep_tid) noexcept;
+                                 PoolCommitMode mode = PoolCommitMode::kImmediate) {
+    return storage_.core.commit_slot_raw(kConfig, slot, staging, size, indeterminate_out, mode);
+  }
+  [[nodiscard]] bool finalize_tx_pages_for_tid(pid_t tid) noexcept {
+    return storage_.core.finalize_tx_pages_for_tid(kConfig, tid);
+  }
+  [[nodiscard]] bool finalize_foreign_tx_pages(pid_t keep_tid) noexcept {
+    return storage_.core.finalize_foreign_tx_pages(kConfig, keep_tid);
+  }
   void retire_slot_expected(void* addr, bool pooled, uint64_t expected_gen, bool defer,
                             uint64_t grace_ns = kDefaultGraceNs, uint16_t ret_guard_lo_off = 0U,
-                            uint16_t ret_guard_hi_off = 0U);
-  void retire_slot(void* addr, bool pooled, bool defer, uint64_t grace_ns = kDefaultGraceNs);
+                            uint16_t ret_guard_hi_off = 0U) {
+    storage_.core.retire_slot_expected(kConfig, addr, pooled, expected_gen, defer, grace_ns,
+                                       ret_guard_lo_off, ret_guard_hi_off);
+  }
+  void retire_slot(void* addr, bool pooled, bool defer, uint64_t grace_ns = kDefaultGraceNs) {
+    retire_slot_expected(addr, pooled, 0U, defer, grace_ns);
+  }
   void retire_published_slot_expected(void* addr, bool pooled, uint64_t expected_gen,
                                       bool single_thread, uint16_t ret_guard_lo_off = 0U,
-                                      uint16_t ret_guard_hi_off = 0U);
-  void retire_published_slot(void* addr, bool pooled, bool single_thread);
-  void release_slot(void* addr, bool pooled);
-  void release_slot_expected(void* addr, bool pooled, uint64_t expected_gen);
-  [[nodiscard]] uint64_t query_slot_generation(const void* addr) noexcept;
-  void notify_parent_forked() noexcept;
-  void sanitize_after_fork_child(pid_t parent_tid, pid_t child_tid) noexcept;
+                                      uint16_t ret_guard_hi_off = 0U) {
+    storage_.core.retire_published_slot_expected(kConfig, addr, pooled, expected_gen, single_thread,
+                                                 ret_guard_lo_off, ret_guard_hi_off);
+  }
+  void retire_published_slot(void* addr, bool pooled, bool single_thread) {
+    retire_published_slot_expected(addr, pooled, 0U, single_thread);
+  }
+  void release_slot(void* addr, bool pooled) { retire_slot(addr, pooled, false); }
+  void release_slot_expected(void* addr, bool pooled, uint64_t expected_gen) {
+    storage_.core.release_slot_expected(kConfig, addr, pooled, expected_gen);
+  }
+  [[nodiscard]] uint64_t query_slot_generation(const void* addr) noexcept {
+    return storage_.core.query_slot_generation(kConfig, addr);
+  }
+  void notify_parent_forked() noexcept { storage_.core.notify_parent_forked(kConfig); }
+  void sanitize_after_fork_child(pid_t parent_tid, pid_t child_tid) noexcept {
+    storage_.core.sanitize_after_fork_child(kConfig, parent_tid, child_tid);
+  }
   [[nodiscard]] bool atomic_patch_live_literal(void* slot_addr, size_t byte_offset,
-                                               uintptr_t new_value) noexcept;
-  void drain_retired(bool force = false);
-  void invalidate_range(uintptr_t start, size_t size, uint64_t instance_token) noexcept;
+                                               uintptr_t new_value) noexcept {
+    return storage_.core.atomic_patch_live_literal(kConfig, slot_addr, byte_offset, new_value);
+  }
+  void drain_retired(bool force = false) { storage_.core.drain_retired(kConfig, force); }
+  void invalidate_range(uintptr_t start, size_t size, uint64_t instance_token) noexcept {
+    storage_.core.invalidate_range(kConfig, start, size, instance_token);
+  }
   void set_slot_bypassed_expected(void* addr, bool pooled, uint64_t expected_gen,
-                                  bool bypassed) noexcept;
-  [[nodiscard]] bool idle();
-  [[nodiscard]] bool strictly_empty() noexcept;
-  [[nodiscard]] size_t active_page_count();
-  [[nodiscard]] bool has_dual_mapped_pages();
-  [[nodiscard]] bool contains_address(uintptr_t addr, size_t len = 1U) noexcept;
+                                  bool bypassed) noexcept {
+    storage_.core.set_slot_bypassed_expected(kConfig, addr, pooled, expected_gen, bypassed);
+  }
+  [[nodiscard]] bool idle() { return storage_.core.idle(kConfig); }
+  [[nodiscard]] bool strictly_empty() noexcept { return storage_.core.strictly_empty(kConfig); }
+  [[nodiscard]] size_t active_page_count() { return storage_.core.active_page_count(kConfig); }
+  [[nodiscard]] bool has_dual_mapped_pages() {
+    return storage_.core.has_dual_mapped_pages(kConfig);
+  }
+  [[nodiscard]] bool contains_address(uintptr_t addr, size_t len = 1U) noexcept {
+    return storage_.core.contains_address(kConfig, addr, len);
+  }
 
   template <typename EmitFn>
   void enumerate_mappings(uint32_t rx_kind, uint32_t rw_kind, EmitFn&& emit) {
-    enumerate_mappings_erased(
-        rx_kind, rw_kind,
+    storage_.core.enumerate_mappings_erased(
+        kConfig, rx_kind, rw_kind,
         +[](const yukiihook_c_owned_mapping& rec, void* ctx) noexcept {
           (*static_cast<std::remove_reference_t<EmitFn>*>(ctx))(rec);
         },
@@ -256,8 +522,8 @@ class SlotPool {
   template <typename EmitFn>
   [[nodiscard]] bool try_enumerate_mappings(uint32_t rx_kind, uint32_t rw_kind,
                                             EmitFn&& emit) noexcept {
-    return try_enumerate_mappings_erased(
-        rx_kind, rw_kind,
+    return storage_.core.try_enumerate_mappings_erased(
+        kConfig, rx_kind, rw_kind,
         +[](const yukiihook_c_owned_mapping& rec, void* ctx) noexcept {
           (*static_cast<std::remove_reference_t<EmitFn>*>(ctx))(rec);
         },
@@ -265,124 +531,44 @@ class SlotPool {
   }
 
  private:
-  struct ScopedPoolLocks;
-  struct PoolPage {
-    void* base = nullptr;
-    void* page_base = nullptr;
-    void* write_base = nullptr;
-    size_t page_size = 0;
-    uint64_t generation = 0;
-    uint64_t memfd_epoch = 0;
-    uint64_t instance_token = 0;
-    uint64_t inode = 0;
-    uint64_t vma_offset = 0;
-    uint32_t dev_major = 0;
-    uint32_t dev_minor = 0;
-    uintptr_t img_lo = 0;
-    uintptr_t img_hi = 0;
-    uint64_t used_words[4] = {};
-    uint64_t bypassed_words[4] = {};
-    uint64_t poisoned_words[4] = {};
-    int exec_prot = 0;
-    size_t slot_count = 0;
-    pid_t tx_owner_tid = 0;
-    pid_t pending_commit_tid = 0;
-    uint32_t active_backend_writes = 0U;
-    bool tx_dirty = false;
-    bool is_rx = false;
-    bool unusable = false;
-    bool invalidated = false;
-    bool fork_shared = false;
-    bool elf_gap = false;
-    bool immortal_system = false;
-    bool dead_init_cave = false;
+  struct Storage {
+    SlotPoolCore core{};
+    pool_detail::PoolPage head_pages[kHeadPages]{};
+    pool_detail::RetiredSlot retired[kInlineRetired]{};
   };
-  struct PageSegment {
-    PoolPage pages[MaxPages]{};
-    PageSegment* next = nullptr;
-  };
-  struct RetiredSlot {
-    void* addr = nullptr;
-    bool pooled = false;
-    uint16_t ret_guard_lo_off = 0U;
-    uint16_t ret_guard_hi_off = 0U;
-    uint64_t ready_ns = 0;
-    uint64_t generation = 0;
-  };
-  struct RetiredChunk;
+  static_assert(std::is_standard_layout_v<Storage>, "SlotPool::Storage must be standard-layout");
+  static_assert(offsetof(Storage, core) == 0U, "SlotPool::Storage must place SlotPoolCore at 0");
+  static_assert(kInlineRetired > 0U && kInlineRetired <= UINT16_MAX,
+                "kInlineRetired must fit within uint16_t");
+  static_assert(sizeof(Storage) <= UINT32_MAX,
+                "SlotPool::Storage offsets must fit within uint32_t");
 
-  [[nodiscard]] ExecSlot<SlotSize, MaxPages> alloc_near_erased(
-      uintptr_t min_addr, uintptr_t max_addr, uintptr_t preferred, int exec_prot,
-      alloc_detail::SlotAcceptCallback accept_fn, void* accept_ctx, bool allow_mprotect_reuse,
-      bool allow_elf_gaps, bool allow_dead_init_caves, bool allow_dl_iterate, pid_t tx_tid);
-  [[nodiscard]] ExecSlot<SlotSize, MaxPages> alloc_any_erased(
-      int exec_prot, alloc_detail::SlotAcceptCallback accept_fn, void* accept_ctx,
-      bool allow_mprotect_reuse, pid_t tx_tid);
-  void enumerate_mappings_erased(uint32_t rx_kind, uint32_t rw_kind,
-                                 void (*emit)(const yukiihook_c_owned_mapping&, void*) noexcept,
-                                 void* ctx);
-  [[nodiscard]] bool try_enumerate_mappings_erased(uint32_t rx_kind, uint32_t rw_kind,
-                                                   void (*emit)(const yukiihook_c_owned_mapping&,
-                                                                void*) noexcept,
-                                                   void* ctx) noexcept;
-  void enumerate_mappings_locked(uint32_t rx_kind, uint32_t rw_kind,
-                                 void (*emit)(const yukiihook_c_owned_mapping&, void*) noexcept,
-                                 void* ctx) const noexcept;
-  [[nodiscard]] bool privatize_fork_shared_page_locked(PoolPage& page) noexcept;
-  [[nodiscard]] static bool verify_borrowed_page_vma(const PoolPage& page,
-                                                     bool allow_provider = true,
-                                                     uint64_t preverified_token = 0U,
-                                                     bool have_preverified_token = false) noexcept;
-  static void refresh_borrowed_gap_prot_locked(PoolPage& page) noexcept;
-  [[nodiscard]] static bool slot_used(const PoolPage& page, size_t index);
-  [[nodiscard]] static bool slot_poisoned(const PoolPage& page, size_t index);
-  static void mark_slot_poisoned(PoolPage& page, size_t index);
-  static void mark_slot(PoolPage& page, size_t index, bool used);
-  [[nodiscard]] static bool page_empty(const PoolPage& page);
-  [[nodiscard]] PoolPage* find_page_by_slot_locked(const void* slot_addr) noexcept;
-  void prune_empty_segments_locked() noexcept;
-  [[nodiscard]] PoolPage* allocate_page_entry_locked() noexcept;
-  void release_slot_locked(void* addr, bool pooled, uint64_t expected_gen);
-  void enqueue_retired_locked(const RetiredSlot& slot_entry) noexcept;
-  [[nodiscard]] bool verify_peer_ret_guards_locked(const RetiredSlot* batch,
-                                                   size_t batch_count) noexcept;
-  void drain_retired_locked(bool force);
-  [[nodiscard]] ExecSlot<SlotSize, MaxPages> register_fresh_page(void* fresh_exec,
-                                                                 void* fresh_write,
-                                                                 size_t page_size, int exec_prot,
-                                                                 pid_t tx_tid = 0,
-                                                                 uint64_t created_memfd_epoch = 0);
-  [[nodiscard]] ExecSlot<SlotSize, MaxPages> try_borrow_elf_gap(
-      uintptr_t min_addr, uintptr_t max_addr, uintptr_t preferred, size_t page_size, int exec_prot,
-      alloc_detail::SlotAcceptCallback accept_fn, void* accept_ctx, bool allow_dl_iterate) noexcept;
-  [[nodiscard]] ExecSlot<SlotSize, MaxPages> try_borrow_dead_init_cave(
-      uintptr_t min_addr, uintptr_t max_addr, uintptr_t preferred, size_t page_size,
-      alloc_detail::SlotAcceptCallback accept_fn, void* accept_ctx) noexcept;
-  [[nodiscard]] uint64_t alloc_generation_locked() noexcept;
+  static constexpr SlotPoolCore::Config kConfig{
+      static_cast<uint16_t>(SlotSize),
+      static_cast<uint16_t>(kHeadPages),
+      static_cast<uint16_t>(MaxPages),
+      static_cast<uint16_t>(kInlineRetired),
+      static_cast<uint32_t>(offsetof(Storage, head_pages)),
+      static_cast<uint32_t>(offsetof(Storage, retired)),
+  };
 
-  arena::InternalMutex mutex_{};
-  std::atomic<bool> needs_patch_lock_{false};
-  PageSegment head_segment_{};
-  RetiredSlot retired_[kInlineRetired]{};
-  size_t retired_count_ = 0U;
-  uint32_t draining_in_progress_ = 0U;
-  RetiredChunk* overflow_head_ = nullptr;
-  RetiredChunk* overflow_tail_ = nullptr;
-  uint64_t last_generation_ = 0U;
+  Storage storage_{};
 };
 
-extern template class ExecSlot<512, 32>;
-extern template class ExecSlot<64, 16>;
-extern template class SlotPool<512, 32>;
-extern template class SlotPool<64, 16>;
+template <size_t SlotSize, size_t MaxPages>
+inline ExecSlot<SlotSize, MaxPages>::ExecSlot(SlotPool<SlotSize, MaxPages>* pool, void* addr,
+                                              void* page_base, void* write_base, size_t page_size,
+                                              int exec_prot, bool pooled, bool fresh_page,
+                                              bool elf_gap, uint64_t generation) noexcept
+    : RawExecSlot(pool != nullptr ? pool->core_ptr() : nullptr,
+                  pool != nullptr ? &SlotPool<SlotSize, MaxPages>::pool_config() : nullptr, addr,
+                  page_base, write_base, page_size, exec_prot, pooled, fresh_page, elf_gap,
+                  generation) {}
+
 #if defined(__aarch64__)
-extern template class ExecSlot<24, 16>;
-extern template class SlotPool<24, 16>;
 using MiniIslandPool = SlotPool<24, 16>;
 using MiniIslandSlot = ExecSlot<24, 16>;
 #else
-extern template class ExecSlot<8, 16>;
-extern template class SlotPool<8, 16>;
 using MiniIslandPool = SlotPool<8, 16>;
 using MiniIslandSlot = ExecSlot<8, 16>;
 #endif

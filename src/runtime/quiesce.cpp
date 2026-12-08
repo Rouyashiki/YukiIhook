@@ -36,7 +36,11 @@ namespace quiesce_detail {
 
 namespace {
 
+#if YUKIIHOOK_PROFILE_LITE
+constexpr size_t kInlinePeerThreads = 64U;
+#else
 constexpr size_t kInlinePeerThreads = 256U;
+#endif
 
 struct PeerTidBuffer {
   pid_t inline_tids[kInlinePeerThreads];

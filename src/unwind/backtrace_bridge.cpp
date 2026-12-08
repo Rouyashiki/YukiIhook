@@ -295,6 +295,7 @@ capture_engine_backtrace(const yukiihook_c_register_context* optional_context, u
       shadow_entries[shadow_count++] = {pf.override_lr, pf.caller_lr, pf.entry_sp, 0U, false};
 #endif
     }
+#if YUKIIHOOK_ENABLE_LISTENER
     for (uint32_t i = tslot->listener_stack.depth; i != 0U && shadow_count < 96U; --i) {
       const ListenerShadowFrame& lf = tslot->listener_stack.frames[i - 1U];
 #if defined(__aarch64__)
@@ -304,7 +305,6 @@ capture_engine_backtrace(const yukiihook_c_register_context* optional_context, u
       shadow_entries[shadow_count++] = {lf.override_lr, lf.caller_lr, lf.entry_sp, 0U, false};
 #endif
     }
-#if YUKIIHOOK_ENABLE_LISTENER
     const uintptr_t listener_exit_pc =
 #if defined(__aarch64__)
         reinterpret_cast<uintptr_t>(&yukiihook_listener_exit_a64) & ~uintptr_t{1};

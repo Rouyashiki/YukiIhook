@@ -3,6 +3,10 @@
 
 #include "internal/backtracer.hpp"
 
+#include "internal/config.hpp"
+
+#if YUKIIHOOK_ENABLE_BACKTRACER || YUKIIHOOK_ENABLE_DWARF_SHADOW_UNWIND
+
 #if defined(__linux__)
 #include <elf.h>
 #include <link.h>
@@ -291,6 +295,7 @@ namespace {
 }
 #endif
 
+#if YUKIIHOOK_ENABLE_BACKTRACER
 uintptr_t normalize_and_restore_pc(uintptr_t raw_pc, uintptr_t approx_sp, const UnwindHooks& hooks,
                                    uint32_t* frame_flags_out,
                                    uint64_t* a64_regs = nullptr) noexcept {
@@ -372,6 +377,7 @@ uintptr_t normalize_and_restore_pc(uintptr_t raw_pc, uintptr_t approx_sp, const 
   if (frame_flags_out != nullptr) *frame_flags_out |= fflags;
   return pc;
 }
+#endif
 
 }  // namespace
 
@@ -1059,6 +1065,7 @@ bool find_unwind_table_for_pc(uintptr_t addr_raw, bool avoid_dl_iterate, bool av
 
 }  // namespace detail
 
+#if YUKIIHOOK_ENABLE_BACKTRACER
 __attribute__((noinline)) int32_t capture_backtrace(
     const yukiihook_c_register_context* optional_context, uint32_t flags, const UnwindHooks& hooks,
     yukiihook_c_backtrace_frame* out_frames, size_t capacity, size_t* out_total) noexcept {
@@ -1533,7 +1540,10 @@ __attribute__((noinline)) int32_t capture_backtrace(
   *out_total = emitted;
   return YUKIIHOOK_C_SUCCESS;
 }
+#endif
 
 }  // namespace yukiihook::backtracer
 
 #pragma GCC visibility pop
+
+#endif  // YUKIIHOOK_ENABLE_BACKTRACER || YUKIIHOOK_ENABLE_DWARF_SHADOW_UNWIND

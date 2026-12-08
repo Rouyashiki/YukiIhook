@@ -36,10 +36,84 @@ target_compile_options(yukiihook PRIVATE
     -fno-rtti
     "$<$<COMPILE_LANGUAGE:CXX>:-fno-threadsafe-statics>"
     -funwind-tables
-    "$<$<CONFIG:Release>:-ffunction-sections>"
-    "$<$<CONFIG:Release>:-fdata-sections>"
-    "$<$<AND:$<CONFIG:Release>,$<COMPILE_LANG_AND_ID:CXX,Clang>>:-${YUKIIHOOK_RELEASE_OPTIMIZATION}>"
-    "$<$<AND:$<CONFIG:Release>,$<COMPILE_LANG_AND_ID:CXX,GNU>>:${_yukiihook_gnu_opt}>")
+    "$<$<NOT:$<CONFIG:Debug>>:-ffunction-sections>"
+    "$<$<NOT:$<CONFIG:Debug>>:-fdata-sections>"
+    "$<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>,$<COMPILE_LANG_AND_ID:CXX,Clang>>:-${YUKIIHOOK_RELEASE_OPTIMIZATION}>"
+    "$<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>,$<COMPILE_LANG_AND_ID:CXX,GNU>>:${_yukiihook_gnu_opt}>")
+
+include(CheckLinkerFlag)
+if(NOT DEFINED YUKIIHOOK_HAS_ICF_SAFE)
+    check_linker_flag(CXX "-Wl,--icf=safe" YUKIIHOOK_HAS_ICF_SAFE)
+endif()
+
+# Internal leaf/management TUs never appear on intercepted user call stacks and do not propagate
+# C++ exceptions; suppress DWARF/EHABI unwind tables on them in non-Debug builds (paired with
+# -ffunction-sections) while preserving full CFI on dispatch, deflector, proxy, listener,
+# slot-interceptor, symbol-monitor, self-unwinding backtracer/thread-table units, and public C-API
+# entry units.
+set(_yukiihook_no_unwind_sources
+    "${PROJECT_SOURCE_DIR}/src/runtime/arena.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/sig_guard.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/sync.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/quiesce.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/patch_backend.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/fork.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/pool.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/trap_dispatch.cpp"
+    "${PROJECT_SOURCE_DIR}/src/runtime/recorder.cpp"
+    "${PROJECT_SOURCE_DIR}/src/elf/bounds.cpp"
+    "${PROJECT_SOURCE_DIR}/src/elf/xz_minidec.cpp"
+    "${PROJECT_SOURCE_DIR}/src/elf/sym_cache.cpp"
+    "${PROJECT_SOURCE_DIR}/src/elf/elf_sym.cpp"
+    "${PROJECT_SOURCE_DIR}/src/elf/insn_decode.cpp"
+    "${PROJECT_SOURCE_DIR}/src/elf/pattern_scan.cpp"
+    "${PROJECT_SOURCE_DIR}/src/arch/arm64_reloc.cpp"
+    "${PROJECT_SOURCE_DIR}/src/arch/arm32_reloc.cpp"
+    "${PROJECT_SOURCE_DIR}/src/engine/hook_install.cpp"
+    "${PROJECT_SOURCE_DIR}/src/engine/hook_lifecycle.cpp"
+    "${PROJECT_SOURCE_DIR}/src/engine/chain_hook.cpp")
+if(NOT YUKIIHOOK_ENABLE_DWARF_SHADOW_UNWIND AND NOT YUKIIHOOK_ENABLE_BACKTRACER)
+    list(APPEND _yukiihook_no_unwind_sources "${PROJECT_SOURCE_DIR}/src/engine/thread_table.cpp")
+endif()
+set_source_files_properties(${_yukiihook_no_unwind_sources} PROPERTIES
+    COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:-fno-unwind-tables>;$<$<NOT:$<CONFIG:Debug>>:-fno-asynchronous-unwind-tables>")
+
+if(YUKIIHOOK_LTO)
+    set(_yukiihook_lto_flag "-flto=full")
+    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        set(_yukiihook_lto_flag "-flto")
+    endif()
+    string(TOUPPER "${CMAKE_BUILD_TYPE}" _yukiihook_cfg_upper)
+    if(CMAKE_CONFIGURATION_TYPES)
+        target_compile_options(yukiihook PRIVATE
+            "$<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>,$<COMPILE_LANGUAGE:C,CXX>>:${_yukiihook_lto_flag}>")
+        target_link_options(yukiihook PRIVATE
+            "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:${_yukiihook_lto_flag}>")
+        if(YUKIIHOOK_LIBRARY_TYPE STREQUAL "STATIC")
+            target_link_options(yukiihook INTERFACE
+                "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:${_yukiihook_lto_flag}>")
+            if(YUKIIHOOK_HAS_ICF_SAFE)
+                target_link_options(yukiihook INTERFACE
+                    "$<BUILD_INTERFACE:$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Wl,--icf=safe>>")
+            endif()
+        endif()
+    elseif(_yukiihook_cfg_upper MATCHES "^(RELEASE|MINSIZEREL)$")
+        target_compile_options(yukiihook PRIVATE
+            "$<$<COMPILE_LANGUAGE:C,CXX>:${_yukiihook_lto_flag}>")
+        target_link_options(yukiihook PRIVATE "${_yukiihook_lto_flag}")
+        if(YUKIIHOOK_LIBRARY_TYPE STREQUAL "STATIC")
+            target_link_options(yukiihook INTERFACE
+                "$<BUILD_INTERFACE:${_yukiihook_lto_flag}>"
+                "$<INSTALL_INTERFACE:${_yukiihook_lto_flag}>")
+            if(YUKIIHOOK_HAS_ICF_SAFE)
+                target_link_options(yukiihook INTERFACE
+                    "$<BUILD_INTERFACE:-Wl,--icf=safe>")
+            endif()
+        endif()
+    endif()
+    unset(_yukiihook_cfg_upper)
+    unset(_yukiihook_lto_flag)
+endif()
 
 target_compile_definitions(yukiihook PRIVATE ${YUKIIHOOK_COMPILE_DEFINITIONS})
 
@@ -52,10 +126,6 @@ target_link_libraries(yukiihook PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 if(YUKIIHOOK_LIBRARY_TYPE STREQUAL "STATIC")
     target_compile_definitions(yukiihook PUBLIC YUKIIHOOK_STATIC=1)
 else()
-    include(CheckLinkerFlag)
-    if(NOT DEFINED YUKIIHOOK_HAS_ICF_SAFE)
-        check_linker_flag(CXX "-Wl,--icf=safe" YUKIIHOOK_HAS_ICF_SAFE)
-    endif()
     set_target_properties(yukiihook PROPERTIES LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/yukiihook.map")
     target_link_options(yukiihook PRIVATE
         -Wl,-z,max-page-size=16384
@@ -63,8 +133,8 @@ else()
         "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/yukiihook.map"
         -Wl,--exclude-libs,ALL
         -Wl,-Bsymbolic-functions
-        "$<$<CONFIG:Release>:-Wl,--gc-sections>"
-        "$<$<AND:$<CONFIG:Release>,$<BOOL:${YUKIIHOOK_HAS_ICF_SAFE}>>:-Wl,--icf=safe>")
+        "$<$<NOT:$<CONFIG:Debug>>:-Wl,--gc-sections>"
+        "$<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>,$<BOOL:${YUKIIHOOK_HAS_ICF_SAFE}>>:-Wl,--icf=safe>")
 endif()
 
 if(ANDROID)

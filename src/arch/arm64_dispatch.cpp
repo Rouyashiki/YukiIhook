@@ -19,6 +19,7 @@ static_assert(offsetof(yukiihook_c_arm64_context, q) == 272U, "unexpected arm64 
 #if defined(__aarch64__)
 __asm__(
     ".text\n"
+#if YUKIIHOOK_ENABLE_SVE_PRESERVE
     ".macro YUKIIHOOK_SVE_Z_OP op_base, reg\n"
     "  .inst ((\\op_base) | ((((\\reg) >> 3) & 0x3f) << 16) | (((\\reg) & 7) << 10) | (\\reg))\n"
     ".endm\n"
@@ -131,6 +132,15 @@ __asm__(
     "  YUKIIHOOK_SVE_Z_OP32 0x85804000\n"
     "  mov sp, x3\n"
     "  ret\n"
+#else
+    ".balign 16\n"
+    ".hidden yukiihook_asm_dispatch_begin\n"
+    ".globl yukiihook_asm_dispatch_begin\n"
+    "yukiihook_asm_dispatch_begin:\n"
+    ".Lyh_a64_sve_save:\n"
+    ".Lyh_a64_sve_restore:\n"
+    "  ret\n"
+#endif
     "\n"
     ".balign 16\n"
     ".hidden yukiihook_proxy_dispatch_a64\n"
@@ -1513,6 +1523,7 @@ __asm__(
     "  YUKIIHOOK_A64_UNWIND_SLOT8 (\\base + 48), \\target_fn\n"
     "  YUKIIHOOK_A64_UNWIND_SLOT8 (\\base + 56), \\target_fn\n"
     ".endm\n"
+#if !YUKIIHOOK_PROFILE_LITE
     ".macro YUKIIHOOK_A64_UNWIND_SLOT512 base, target_fn\n"
     "  YUKIIHOOK_A64_UNWIND_SLOT64 (\\base + 0), \\target_fn\n"
     "  YUKIIHOOK_A64_UNWIND_SLOT64 (\\base + 64), \\target_fn\n"
@@ -1523,14 +1534,22 @@ __asm__(
     "  YUKIIHOOK_A64_UNWIND_SLOT64 (\\base + 384), \\target_fn\n"
     "  YUKIIHOOK_A64_UNWIND_SLOT64 (\\base + 448), \\target_fn\n"
     ".endm\n"
+#endif
     ".balign 16\n"
     ".hidden yukiihook_a64_unwind_slots_base\n"
     ".globl yukiihook_a64_unwind_slots_base\n"
     ".type yukiihook_a64_unwind_slots_base, %function\n"
     "yukiihook_a64_unwind_slots_base:\n"
+#if YUKIIHOOK_PROFILE_LITE
+    "  YUKIIHOOK_A64_UNWIND_SLOT64 0, yukiihook_proxy_exit_a64\n"
+#if YUKIIHOOK_ENABLE_LISTENER
+    "  YUKIIHOOK_A64_UNWIND_SLOT64 64, yukiihook_listener_exit_a64\n"
+#endif
+#else
     "  YUKIIHOOK_A64_UNWIND_SLOT512 0, yukiihook_proxy_exit_a64\n"
 #if YUKIIHOOK_ENABLE_LISTENER
     "  YUKIIHOOK_A64_UNWIND_SLOT512 512, yukiihook_listener_exit_a64\n"
+#endif
 #endif
     ".size yukiihook_a64_unwind_slots_base, .-yukiihook_a64_unwind_slots_base\n"
     ".hidden yukiihook_asm_dispatch_end\n"

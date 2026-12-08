@@ -23,7 +23,11 @@ namespace quiesce_detail {
 
 inline constexpr size_t kMaxDynamicPeerThreads = 32768U;
 inline constexpr size_t kEpochSlots = 8U;
+#if YUKIIHOOK_PROFILE_LITE
+inline constexpr uint32_t kInlineRecordedPeers = 64U;
+#else
 inline constexpr uint32_t kInlineRecordedPeers = 512U;
+#endif
 
 inline constexpr uint32_t kRelocClearBtype = 1U << 0U;
 inline constexpr uint32_t kRelocClearIt = 1U << 1U;
@@ -64,7 +68,11 @@ struct PendingMigration {
 };
 
 struct PendingMigrationBuffer {
+#if YUKIIHOOK_PROFILE_LITE
+  static constexpr size_t kInlineCap = 16U;
+#else
   static constexpr size_t kInlineCap = 64U;
+#endif
   PendingMigration inline_items[kInlineCap];
   PendingMigration* items = inline_items;
   size_t count = 0U;

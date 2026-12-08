@@ -108,7 +108,7 @@ void write_le32(uint8_t* p, uint32_t v) {
   p[2] = static_cast<uint8_t>((v >> 16U) & 0xffU);
   p[3] = static_cast<uint8_t>((v >> 24U) & 0xffU);
 }
-void write_le64(uint8_t* p, uint64_t v) {
+[[maybe_unused]] void write_le64(uint8_t* p, uint64_t v) {
   write_le32(p, static_cast<uint32_t>(v & 0xffffffffULL));
   write_le32(p + 4U, static_cast<uint32_t>(v >> 32U));
 }
@@ -763,6 +763,7 @@ void test_pool_caves_deflector_and_trap(bool under_qemu) {
   TEST_CHECK(yukiihook::pools_idle());
 }
 
+#if YUKIIHOOK_ENABLE_DEBUGDATA_XZ
 size_t write_xz_vli(uint8_t* out, uint64_t val) {
   size_t n = 0U;
   while (val >= 0x80ULL) {
@@ -818,7 +819,9 @@ size_t encode_xz_uncompressed(const uint8_t* payload, size_t payload_len, uint8_
   write_le32(out + pos, yukiihook::xz_minidec::detail::crc32_calc(out + pos + 4U, 6U));
   return pos + 12U;
 }
+#endif
 
+#if YUKIIHOOK_ENABLE_SYMBOL_HOOK && YUKIIHOOK_ENABLE_DEBUGDATA_XZ
 struct SynthSymSpec {
   const char* name;
   uint64_t value;
@@ -905,6 +908,7 @@ size_t build_synthetic_elf_image(const SynthSymSpec* specs, size_t spec_count,
   ph->p_align = 0x1000U;
   return cur;
 }
+#endif
 
 __attribute__((noinline)) int lsda_throwing_helper(int x) {
   if (x < 0) throw int{7};
@@ -921,9 +925,12 @@ __attribute__((noinline)) int lsda_noexcept_fn(int x) noexcept {
   volatile int y = x + 5;
   return y;
 }
+#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
 void dummy_symbol_repl() {}
+#endif
 
 void test_xz_sym_cache_elf_and_bounds() {
+#if YUKIIHOOK_ENABLE_DEBUGDATA_XZ
   static const uint8_t kXzArm64Vec[108] = {
       0xfdU, 0x37U, 0x7aU, 0x58U, 0x5aU, 0x00U, 0x00U, 0x01U, 0x69U, 0x22U, 0xdeU, 0x36U,
       0x02U, 0x01U, 0x0aU, 0x00U, 0x21U, 0x01U, 0x08U, 0x00U, 0xa2U, 0xd8U, 0x7eU, 0xf1U,
@@ -962,7 +969,9 @@ void test_xz_sym_cache_elf_and_bounds() {
   yukiihook::xz_minidec::detail::apply_bcj(yukiihook::xz_minidec::detail::BcjFilter::X86, 0U,
                                            bcj_buf, sizeof(bcj_buf));
   TEST_CHECK(bcj_buf[1] == 0x10U && bcj_buf[7] == 0x11U);
+#endif
 
+#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
 #ifdef __NR_memfd_create
   const int mfd = static_cast<int>(syscall(__NR_memfd_create, "yukiihook_zip_test", 1U));
   if (mfd >= 0) {
@@ -1007,6 +1016,7 @@ void test_xz_sym_cache_elf_and_bounds() {
              is_safe_clone_suffix(".cfi") && !is_safe_clone_suffix(".cfi_jt") &&
              !is_safe_clone_suffix(".constprop.0") && !is_safe_clone_suffix(".cold"));
 
+#if YUKIIHOOK_ENABLE_DEBUGDATA_XZ
   const uint8_t fn_info = static_cast<uint8_t>(ELF32_ST_INFO(STB_LOCAL, STT_FUNC));
   const SynthSymSpec inner_specs[2] = {
       {"dbg_only_fn", 0x180ULL, 0x48ULL, fn_info, STO_AARCH64_VARIANT_PCS},
@@ -1045,17 +1055,21 @@ void test_xz_sym_cache_elf_and_bounds() {
   }
   flush_all_cached_elfs();
   (void)unlink(tmp_path);
+#endif
+#endif
 
   TEST_CHECK(
       yukiihook::alloc_detail::is_immortal_system_elf("/system/lib64/libc.so", 0U, nullptr, 0U) &&
       !yukiihook::alloc_detail::is_immortal_system_elf("/system/lib64/libc.so (deleted)", 0U,
                                                        nullptr, 0U));
+#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
   {
     yukiihook::elf_sym::detail::SymDedupTable dedup;
     for (size_t i = 1U; i <= 70000U; ++i)
       TEST_CHECK(dedup.insert(static_cast<uintptr_t>(0x10000U + i * 4U), "sym_dedup"));
     TEST_CHECK(!dedup.insert(static_cast<uintptr_t>(0x10000U + 4U), "sym_dedup"));
   }
+#endif
 
   alignas(8) uint8_t eh_buf[64]{};
   const int32_t neg_disp = -32;
@@ -1079,6 +1093,7 @@ void test_xz_sym_cache_elf_and_bounds() {
              b_post_bti.symbol_size == 24U);
 #endif
 
+#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
   uintptr_t probe_addr = (reinterpret_cast<uintptr_t>(&lsda_noexcept_fn) & ~uintptr_t{1}) + 2U;
 #if defined(__aarch64__)
   probe_addr = (probe_addr & 0x00ffffffffffffffULL) | (uintptr_t{0x3aU} << 56U);
@@ -1113,9 +1128,11 @@ void test_xz_sym_cache_elf_and_bounds() {
     TEST_CHECK(yukiihook_c_set_image_provider(nullptr) == YUKIIHOOK_C_SUCCESS);
   }
   yukiihook::detail::clear_android_api_level_override_for_test();
+#endif
 }
 
 void test_pattern_scan_xom_insn_and_recorder() {
+#if YUKIIHOOK_ENABLE_PATTERN_SCAN
   const size_t ps = yukiihook::raw_sys::page_size();
   void* page = mmap(nullptr, ps * 2U, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   TEST_CHECK(page != MAP_FAILED);
@@ -1177,7 +1194,9 @@ void test_pattern_scan_xom_insn_and_recorder() {
   TEST_CHECK(decode_arm32_bytes(defl, 6U, 0x00400002U, true, YUKIIHOOK_C_DECODE_DEFAULT, nullptr,
                                 nullptr, &info) &&
              info.ref_kind == YUKIIHOOK_C_INSN_REF_BRANCH && info.insn_size == 6U);
+#endif
 
+#if YUKIIHOOK_ENABLE_RECORDER
   yukiihook::recorder::clear();
   TEST_CHECK(yukiihook::recorder::set_capacity(64U) == YUKIIHOOK_C_SUCCESS);
   const uint32_t w2[2] = {0x11U, 0x22U};
@@ -1206,6 +1225,7 @@ void test_pattern_scan_xom_insn_and_recorder() {
   TEST_CHECK(yukiihook::recorder::set_capacity(yukiihook::recorder::kDefaultCapacity) ==
              YUKIIHOOK_C_SUCCESS);
   yukiihook::recorder::clear();
+#endif
 }
 
 #if defined(__aarch64__)
@@ -1217,9 +1237,10 @@ __attribute__((noinline)) uint64_t gcs_sim_sum12(uint64_t a0, uint64_t a1, uint6
   acc += a8 * 2ULL + a9 * 3ULL + a10 * 5ULL + a11 * 7ULL;
   return acc;
 }
-__attribute__((noinline)) double gcs_sim_sum10_f64(double d0, double d1, double d2, double d3,
-                                                   double d4, double d5, double d6, double d7,
-                                                   double d8, double d9) {
+[[maybe_unused]] __attribute__((noinline)) double gcs_sim_sum10_f64(double d0, double d1, double d2,
+                                                                    double d3, double d4, double d5,
+                                                                    double d6, double d7, double d8,
+                                                                    double d9) {
   volatile double acc = d0 + d1 + d2 + d3 + d4 + d5 + d6 + d7 + d8 * 10.0 + d9 * 100.0;
   return acc;
 }
@@ -1269,6 +1290,7 @@ void test_gcs_strict_simulation(bool under_qemu) {
     TEST_CHECK(ph.value.uninstall() == yukiihook::Error::kSuccess);
   }
 
+#if YUKIIHOOK_ENABLE_LISTENER
   for (int mode : {1, 2}) {
     yukiihook::set_gcs_override_for_test(mode);
     TEST_CHECK(yukiihook::process_gcs_mode() == (mode == 1 ? yukiihook::GcsMode::kEnabledStrict
@@ -1302,6 +1324,7 @@ void test_gcs_strict_simulation(bool under_qemu) {
     TEST_CHECK(lf.ok() && gcs_sim_sum10_f64(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) == 42.0);
     TEST_CHECK(lf.value.detach() == yukiihook::Error::kSuccess);
   }
+#endif
 
   yukiihook::set_gcs_override_for_test(1);
   static yukiihook::OriginalSlot<int (*)(int)> s_throw_orig;
@@ -1332,6 +1355,7 @@ void test_gcs_strict_simulation(bool under_qemu) {
         return yukiihook::current_original<uint64_t (*)(uint64_t)>()(x) + uint64_t{1000};
       },
       nullptr, popts);
+#if YUKIIHOOK_ENABLE_LISTENER
   yukiihook::InvocationListener l_in_spec{};
   l_in_spec.on_enter = [](yukiihook_c_invocation_context* inv) {
     s_listener_caller = reinterpret_cast<uintptr_t>(inv->caller_lr);
@@ -1347,6 +1371,16 @@ void test_gcs_strict_simulation(bool under_qemu) {
   TEST_CHECK(l_in.value.detach() == yukiihook::Error::kSuccess &&
              cn_in.value.unhook() == yukiihook::Error::kSuccess &&
              h_out.value.uninstall() == yukiihook::Error::kSuccess);
+#else
+  (void)s_listener_caller;
+  TEST_CHECK(h_out.ok() && cn_in.ok() && gcs_sim_outer(4ULL) == 1134ULL);
+  const uintptr_t outer_base = reinterpret_cast<uintptr_t>(yukiihook::strip_pac(&gcs_sim_outer));
+  const uintptr_t pc_p =
+      reinterpret_cast<uintptr_t>(yukiihook::strip_pac(reinterpret_cast<void*>(s_proxy_caller)));
+  TEST_CHECK(pc_p >= outer_base && pc_p < outer_base + 256U);
+  TEST_CHECK(cn_in.value.unhook() == yukiihook::Error::kSuccess &&
+             h_out.value.uninstall() == yukiihook::Error::kSuccess);
+#endif
 
   yukiihook::set_gcs_override_for_test(-1);
   if (qb) {
@@ -1622,8 +1656,10 @@ __attribute__((noinline)) void run_native_atfork_hook_isolation_subtest() {
 }
 
 __attribute__((noinline)) void run_native_atfork_nested_idle_subtest() {
+#if YUKIIHOOK_ENABLE_RECORDER
   TEST_CHECK(yukiihook_c_set_record_capacity(64U) == YUKIIHOOK_C_SUCCESS);
   yukiihook_c_clear_records();
+#endif
   TEST_CHECK(yukiihook::enable_native_atfork(3000U) == yukiihook::Error::kSuccess);
 
   const pid_t pid = fork();
@@ -1635,10 +1671,12 @@ __attribute__((noinline)) void run_native_atfork_nested_idle_subtest() {
         _exit(50);
       }
     }
+#if YUKIIHOOK_ENABLE_RECORDER
     yukiihook_c_flight_record evs[128]{};
     size_t out_n = 0U;
     if (yukiihook_c_get_records(evs, 128U, &out_n) != YUKIIHOOK_C_SUCCESS || out_n != 64U)
       _exit(51);
+#endif
     const pid_t gchild = fork();
     if (gchild < 0) _exit(52);
     if (gchild == 0) {
@@ -1657,9 +1695,11 @@ __attribute__((noinline)) void run_native_atfork_nested_idle_subtest() {
   TEST_CHECK(wait_child_exit_code(pid) == 0);
 
   TEST_CHECK(yukiihook::disable_atfork() == yukiihook::Error::kSuccess);
+#if YUKIIHOOK_ENABLE_RECORDER
   TEST_CHECK(yukiihook_c_set_record_capacity(yukiihook::recorder::kDefaultCapacity) ==
              YUKIIHOOK_C_SUCCESS);
   yukiihook_c_clear_records();
+#endif
 }
 
 void foreign_dummy_sig_handler(int, siginfo_t*, void*) {}
@@ -1775,7 +1815,11 @@ void test_host_embedding_and_trim_idle_contracts() {
   TEST_CHECK(yukiihook::trim_idle_storage() == yukiihook::Error::kInvalidArgument);
   TEST_CHECK(yukiihook::disable_atfork() == yukiihook::Error::kSuccess && disp.unsub_count == 1);
 
+#if YUKIIHOOK_ENABLE_RECORDER
   TEST_CHECK(yukiihook_c_set_record_capacity(1024U) == YUKIIHOOK_C_SUCCESS);
+#else
+  TEST_CHECK(yukiihook_c_set_record_capacity(1024U) == YUKIIHOOK_C_FEATURE_DISABLED);
+#endif
   std::vector<std::thread> tls_burst;
   tls_burst.reserve(72U);
   std::atomic<size_t> ready{0U};
@@ -1820,7 +1864,11 @@ void test_host_embedding_and_trim_idle_contracts() {
     }
   });
   while (!bg_ready.load(std::memory_order_acquire)) std::this_thread::yield();
+#if YUKIIHOOK_ENABLE_RECORDER
   TEST_CHECK(yukiihook_c_set_record_capacity(512U) == YUKIIHOOK_C_SUCCESS);
+#else
+  TEST_CHECK(yukiihook_c_set_record_capacity(512U) == YUKIIHOOK_C_FEATURE_DISABLED);
+#endif
   yukiihook_c_ignore_current_thread();
   TEST_CHECK(yukiihook::trim_idle_storage() == yukiihook::Error::kInvalidArgument);
   yukiihook_c_unignore_current_thread();

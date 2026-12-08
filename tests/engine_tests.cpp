@@ -683,165 +683,171 @@ void test_direct_closure_chain_listener_instrument_and_slots(bool under_qemu) {
   }
 
   // 4. InvocationListener: UNIGNORABLE under ThreadIgnoreGuard, NO_SIMD, FILTER_TID, short-circuit.
-  struct ListenerProbe {
-    uint32_t normal_hits = 0U;
-    uint32_t unign_hits = 0U;
-    uint32_t tid_hits = 0U;
-  } lp{};
-  yukiihook::InvocationListener ls_norm{};
-  ls_norm.flags = yukiihook::ListenerFlags::kNoSimd;
-  ls_norm.user_data = &lp;
-  ls_norm.on_enter = [](yukiihook_c_invocation_context* ctx) {
-    ++static_cast<ListenerProbe*>(ctx->listener_user_data)->normal_hits;
-  };
-  yukiihook::InvocationListener ls_unign{};
-  ls_unign.flags = yukiihook::ListenerFlags::kUnignorable;
-  ls_unign.user_data = &lp;
-  ls_unign.on_enter = [](yukiihook_c_invocation_context* ctx) {
-    ++static_cast<ListenerProbe*>(ctx->listener_user_data)->unign_hits;
-  };
-  yukiihook::InvocationListener ls_tid{};
-  ls_tid.flags = yukiihook::ListenerFlags::kFilterTid;
-  ls_tid.target_tid = static_cast<int32_t>(syscall(SYS_gettid));
-  ls_tid.user_data = &lp;
-  ls_tid.on_leave = [](yukiihook_c_invocation_context* ctx) {
-    ++static_cast<ListenerProbe*>(ctx->listener_user_data)->tid_hits;
-  };
-  auto l1 = yukiihook::attach(target_calc, ls_norm);
-  auto l2 = yukiihook::attach(target_calc, ls_unign);
-  auto l3 = yukiihook::attach(target_calc, ls_tid);
-  TEST_CHECK(l1.ok() && l2.ok() && l3.ok());
-  TEST_CHECK(target_calc(2, 3) == 23 && lp.normal_hits == 1U && lp.unign_hits == 1U &&
-             lp.tid_hits == 1U);
-  {
-    yukiihook::ThreadIgnoreGuard guard;
-    TEST_CHECK(yukiihook::is_current_thread_ignored());
-    TEST_CHECK(target_calc(2, 3) == 23 && lp.normal_hits == 1U && lp.unign_hits == 2U &&
+  if (yukiihook::has_feature(yukiihook::Feature::kInvocationListener)) {
+    struct ListenerProbe {
+      uint32_t normal_hits = 0U;
+      uint32_t unign_hits = 0U;
+      uint32_t tid_hits = 0U;
+    } lp{};
+    yukiihook::InvocationListener ls_norm{};
+    ls_norm.flags = yukiihook::ListenerFlags::kNoSimd;
+    ls_norm.user_data = &lp;
+    ls_norm.on_enter = [](yukiihook_c_invocation_context* ctx) {
+      ++static_cast<ListenerProbe*>(ctx->listener_user_data)->normal_hits;
+    };
+    yukiihook::InvocationListener ls_unign{};
+    ls_unign.flags = yukiihook::ListenerFlags::kUnignorable;
+    ls_unign.user_data = &lp;
+    ls_unign.on_enter = [](yukiihook_c_invocation_context* ctx) {
+      ++static_cast<ListenerProbe*>(ctx->listener_user_data)->unign_hits;
+    };
+    yukiihook::InvocationListener ls_tid{};
+    ls_tid.flags = yukiihook::ListenerFlags::kFilterTid;
+    ls_tid.target_tid = static_cast<int32_t>(syscall(SYS_gettid));
+    ls_tid.user_data = &lp;
+    ls_tid.on_leave = [](yukiihook_c_invocation_context* ctx) {
+      ++static_cast<ListenerProbe*>(ctx->listener_user_data)->tid_hits;
+    };
+    auto l1 = yukiihook::attach(target_calc, ls_norm);
+    auto l2 = yukiihook::attach(target_calc, ls_unign);
+    auto l3 = yukiihook::attach(target_calc, ls_tid);
+    TEST_CHECK(l1.ok() && l2.ok() && l3.ok());
+    TEST_CHECK(target_calc(2, 3) == 23 && lp.normal_hits == 1U && lp.unign_hits == 1U &&
                lp.tid_hits == 1U);
+    {
+      yukiihook::ThreadIgnoreGuard guard;
+      TEST_CHECK(yukiihook::is_current_thread_ignored());
+      TEST_CHECK(target_calc(2, 3) == 23 && lp.normal_hits == 1U && lp.unign_hits == 2U &&
+                 lp.tid_hits == 1U);
+    }
+    std::thread([&]() { TEST_CHECK(target_calc(2, 3) == 23); }).join();
+    TEST_CHECK(lp.normal_hits == 2U && lp.unign_hits == 3U && lp.tid_hits == 1U);
+    TEST_CHECK(l1.value.detach() == yukiihook::Error::kSuccess &&
+               l2.value.detach() == yukiihook::Error::kSuccess &&
+               l3.value.detach() == yukiihook::Error::kSuccess);
+
+    // Short-circuit return_early (int, double, float).
+    yukiihook::InvocationListener sc_i{};
+    sc_i.on_enter = [](yukiihook_c_invocation_context* ctx) {
+      TEST_CHECK(yukiihook::return_early(ctx, 777) == yukiihook::Error::kSuccess);
+    };
+    auto l_sci = yukiihook::attach(target_calc, sc_i);
+    TEST_CHECK(l_sci.ok() && target_calc(1, 2) == 777 &&
+               l_sci.value.detach() == yukiihook::Error::kSuccess);
+
+    yukiihook::InvocationListener sc_d{};
+    sc_d.on_enter = [](yukiihook_c_invocation_context* ctx) {
+      TEST_CHECK(yukiihook::return_early(ctx, 42.5) == yukiihook::Error::kSuccess);
+    };
+    auto l_scd = yukiihook::attach(target_fp_add, sc_d);
+    TEST_CHECK(l_scd.ok() && target_fp_add(1.0, 2.0) == 42.5 &&
+               l_scd.value.detach() == yukiihook::Error::kSuccess);
+
+    yukiihook::InvocationListener sc_f{};
+    sc_f.on_enter = [](yukiihook_c_invocation_context* ctx) {
+      TEST_CHECK(yukiihook::return_early(ctx, 9.5f) == yukiihook::Error::kSuccess);
+    };
+    auto l_scf = yukiihook::attach(target_f32_mul, sc_f);
+    TEST_CHECK(l_scf.ok() && target_f32_mul(2.0f, 3.0f) == 9.5f &&
+               l_scf.value.detach() == yukiihook::Error::kSuccess);
   }
-  std::thread([&]() { TEST_CHECK(target_calc(2, 3) == 23); }).join();
-  TEST_CHECK(lp.normal_hits == 2U && lp.unign_hits == 3U && lp.tid_hits == 1U);
-  TEST_CHECK(l1.value.detach() == yukiihook::Error::kSuccess &&
-             l2.value.detach() == yukiihook::Error::kSuccess &&
-             l3.value.detach() == yukiihook::Error::kSuccess);
-
-  // Short-circuit return_early (int, double, float).
-  yukiihook::InvocationListener sc_i{};
-  sc_i.on_enter = [](yukiihook_c_invocation_context* ctx) {
-    TEST_CHECK(yukiihook::return_early(ctx, 777) == yukiihook::Error::kSuccess);
-  };
-  auto l_sci = yukiihook::attach(target_calc, sc_i);
-  TEST_CHECK(l_sci.ok() && target_calc(1, 2) == 777 &&
-             l_sci.value.detach() == yukiihook::Error::kSuccess);
-
-  yukiihook::InvocationListener sc_d{};
-  sc_d.on_enter = [](yukiihook_c_invocation_context* ctx) {
-    TEST_CHECK(yukiihook::return_early(ctx, 42.5) == yukiihook::Error::kSuccess);
-  };
-  auto l_scd = yukiihook::attach(target_fp_add, sc_d);
-  TEST_CHECK(l_scd.ok() && target_fp_add(1.0, 2.0) == 42.5 &&
-             l_scd.value.detach() == yukiihook::Error::kSuccess);
-
-  yukiihook::InvocationListener sc_f{};
-  sc_f.on_enter = [](yukiihook_c_invocation_context* ctx) {
-    TEST_CHECK(yukiihook::return_early(ctx, 9.5f) == yukiihook::Error::kSuccess);
-  };
-  auto l_scf = yukiihook::attach(target_f32_mul, sc_f);
-  TEST_CHECK(l_scf.ok() && target_f32_mul(2.0f, 3.0f) == 9.5f &&
-             l_scf.value.detach() == yukiihook::Error::kSuccess);
 
   // 5. Instruction instrument (GPR + FP + PC redirect + ARMv9 FEAT_AFP / SME Streaming Mode).
+  if (yukiihook::has_feature(yukiihook::Feature::kInstrument)) {
 #if defined(__aarch64__)
-  {
-    InstrState st{};
-    auto ih = yukiihook::instrument(yukiihook_test_a64_get_instr_mid(), a64_mid_instr_cb, &st);
-    TEST_CHECK(ih.ok());
-    st.expected_a = 5;
-    st.expected_b = 6;
-    TEST_CHECK(yukiihook_test_a64_instr_fn(5, 6) == 127 && st.hits == 1U);
-    st.redirect_pc = reinterpret_cast<uintptr_t>(yukiihook_test_a64_get_instr_redirect());
-    TEST_CHECK(yukiihook_test_a64_instr_fn(5, 6) == 777 && st.hits == 2U);
-    TEST_CHECK(ih.value.uninstall() == yukiihook::Error::kSuccess &&
-               yukiihook_test_a64_instr_fn(5, 6) == 117);
+    {
+      InstrState st{};
+      auto ih = yukiihook::instrument(yukiihook_test_a64_get_instr_mid(), a64_mid_instr_cb, &st);
+      TEST_CHECK(ih.ok());
+      st.expected_a = 5;
+      st.expected_b = 6;
+      TEST_CHECK(yukiihook_test_a64_instr_fn(5, 6) == 127 && st.hits == 1U);
+      st.redirect_pc = reinterpret_cast<uintptr_t>(yukiihook_test_a64_get_instr_redirect());
+      TEST_CHECK(yukiihook_test_a64_instr_fn(5, 6) == 777 && st.hits == 2U);
+      TEST_CHECK(ih.value.uninstall() == yukiihook::Error::kSuccess &&
+                 yukiihook_test_a64_instr_fn(5, 6) == 117);
 
-    const unsigned long hwcap2 = getauxval(AT_HWCAP2);
-    const bool has_afp = (hwcap2 & (1UL << 20U)) != 0UL;
-    const bool has_sme = (hwcap2 & (1UL << 23U)) != 0UL;
-    if (has_afp) {
-      uint32_t afp_hits = 0U;
-      yukiihook::InvocationListener afp_ls{};
-      afp_ls.user_data = &afp_hits;
-      afp_ls.on_enter = [](yukiihook_c_invocation_context* ctx) {
-        __asm__ volatile("movi v0.2d, #0\n  msr fpcr, xzr\n  msr fpsr, xzr" ::: "v0");
-        ++(*static_cast<uint32_t*>(ctx->listener_user_data));
-      };
-      afp_ls.on_leave = [](yukiihook_c_invocation_context* ctx) {
-        __asm__ volatile("movi v0.2d, #0\n  msr fpcr, xzr\n  msr fpsr, xzr" ::: "v0");
-        *static_cast<uint32_t*>(ctx->listener_user_data) += 10U;
-      };
-      auto alh = yukiihook::attach(yh_engine_afp_target, afp_ls);
-      const uintptr_t mid_nop =
-          (reinterpret_cast<uintptr_t>(yukiihook::strip_pac(&yh_engine_afp_target)) &
-           ~uintptr_t{1}) +
-          20U;
-      auto aih = yukiihook::instrument(
-          reinterpret_cast<void*>(mid_nop),
-          [](yukiihook_c_register_context*, void* d) {
-            __asm__ volatile("movi v0.2d, #0\n  msr fpcr, xzr\n  msr fpsr, xzr" ::: "v0");
-            *static_cast<uint32_t*>(d) += 100U;
-          },
-          &afp_hits);
-      TEST_CHECK(alh.ok() && aih.ok());
-      uint64_t base_fpcr = 0ULL;
-      __asm__ volatile("mrs %0, fpcr" : "=r"(base_fpcr));
-      const uint64_t want_fpcr = base_fpcr | 0x7ULL, want_fpsr = 1ULL << 27U;
-      for (uint64_t sm_mode : {uint64_t{0ULL}, uint64_t{has_sme ? 1ULL : 0ULL}}) {
-        afp_hits = 0U;
-        uint64_t got_fpcr = 0ULL, got_fpsr = 0ULL, got_svcr = 0ULL;
-        TEST_CHECK(yh_engine_afp_call(&yh_engine_afp_target, 100ULL, want_fpcr, want_fpsr, sm_mode,
-                                      &got_fpcr, &got_fpsr, &got_svcr) == 137ULL);
-        TEST_CHECK(afp_hits == 111U && (got_fpcr & 0x7ULL) == 0x7ULL &&
-                   (got_fpsr & want_fpsr) == want_fpsr);
-        if (sm_mode != 0ULL) TEST_CHECK((got_svcr & 1ULL) == 1ULL);
-        if (!has_sme) break;
+      const unsigned long hwcap2 = getauxval(AT_HWCAP2);
+      const bool has_afp = (hwcap2 & (1UL << 20U)) != 0UL;
+      const bool has_sme = (hwcap2 & (1UL << 23U)) != 0UL;
+      if (has_afp && yukiihook::has_feature(yukiihook::Feature::kInvocationListener)) {
+        uint32_t afp_hits = 0U;
+        yukiihook::InvocationListener afp_ls{};
+        afp_ls.user_data = &afp_hits;
+        afp_ls.on_enter = [](yukiihook_c_invocation_context* ctx) {
+          __asm__ volatile("movi v0.2d, #0\n  msr fpcr, xzr\n  msr fpsr, xzr" ::: "v0");
+          ++(*static_cast<uint32_t*>(ctx->listener_user_data));
+        };
+        afp_ls.on_leave = [](yukiihook_c_invocation_context* ctx) {
+          __asm__ volatile("movi v0.2d, #0\n  msr fpcr, xzr\n  msr fpsr, xzr" ::: "v0");
+          *static_cast<uint32_t*>(ctx->listener_user_data) += 10U;
+        };
+        auto alh = yukiihook::attach(yh_engine_afp_target, afp_ls);
+        const uintptr_t mid_nop =
+            (reinterpret_cast<uintptr_t>(yukiihook::strip_pac(&yh_engine_afp_target)) &
+             ~uintptr_t{1}) +
+            20U;
+        auto aih = yukiihook::instrument(
+            reinterpret_cast<void*>(mid_nop),
+            [](yukiihook_c_register_context*, void* d) {
+              __asm__ volatile("movi v0.2d, #0\n  msr fpcr, xzr\n  msr fpsr, xzr" ::: "v0");
+              *static_cast<uint32_t*>(d) += 100U;
+            },
+            &afp_hits);
+        TEST_CHECK(alh.ok() && aih.ok());
+        uint64_t base_fpcr = 0ULL;
+        __asm__ volatile("mrs %0, fpcr" : "=r"(base_fpcr));
+        const uint64_t want_fpcr = base_fpcr | 0x7ULL, want_fpsr = 1ULL << 27U;
+        for (uint64_t sm_mode : {uint64_t{0ULL}, uint64_t{has_sme ? 1ULL : 0ULL}}) {
+          afp_hits = 0U;
+          uint64_t got_fpcr = 0ULL, got_fpsr = 0ULL, got_svcr = 0ULL;
+          TEST_CHECK(yh_engine_afp_call(&yh_engine_afp_target, 100ULL, want_fpcr, want_fpsr,
+                                        sm_mode, &got_fpcr, &got_fpsr, &got_svcr) == 137ULL);
+          TEST_CHECK(afp_hits == 111U && (got_fpcr & 0x7ULL) == 0x7ULL &&
+                     (got_fpsr & want_fpsr) == want_fpsr);
+          if (sm_mode != 0ULL) TEST_CHECK((got_svcr & 1ULL) == 1ULL);
+          if (!has_sme) break;
+        }
+        TEST_CHECK(aih.value.uninstall() == yukiihook::Error::kSuccess &&
+                   alh.value.detach() == yukiihook::Error::kSuccess);
       }
-      TEST_CHECK(aih.value.uninstall() == yukiihook::Error::kSuccess &&
-                 alh.value.detach() == yukiihook::Error::kSuccess);
     }
-  }
 #elif defined(__arm__)
-  {
-    InstrState st{};
-    auto ih_a = yukiihook::instrument(yukiihook_test_a32_get_instr_mid(), arm32_mid_instr_cb, &st);
-    TEST_CHECK(ih_a.ok());
-    st.expected_a = 5;
-    st.expected_b = 6;
-    TEST_CHECK(yukiihook_test_a32_instr_fn(5, 6) == 127 && st.hits == 1U);
-    st.redirect_pc = reinterpret_cast<uintptr_t>(yukiihook_test_a32_get_instr_redirect());
-    TEST_CHECK(yukiihook_test_a32_instr_fn(5, 6) == 777 && st.hits == 2U);
-    TEST_CHECK(ih_a.value.uninstall() == yukiihook::Error::kSuccess);
+    {
+      InstrState st{};
+      auto ih_a =
+          yukiihook::instrument(yukiihook_test_a32_get_instr_mid(), arm32_mid_instr_cb, &st);
+      TEST_CHECK(ih_a.ok());
+      st.expected_a = 5;
+      st.expected_b = 6;
+      TEST_CHECK(yukiihook_test_a32_instr_fn(5, 6) == 127 && st.hits == 1U);
+      st.redirect_pc = reinterpret_cast<uintptr_t>(yukiihook_test_a32_get_instr_redirect());
+      TEST_CHECK(yukiihook_test_a32_instr_fn(5, 6) == 777 && st.hits == 2U);
+      TEST_CHECK(ih_a.value.uninstall() == yukiihook::Error::kSuccess);
 
-    st = {};
-    auto ih_t = yukiihook::instrument(yukiihook_test_t32_get_instr_mid(), arm32_mid_instr_cb, &st);
-    TEST_CHECK(ih_t.ok());
-    st.expected_a = 5;
-    st.expected_b = 8;
-    TEST_CHECK(yukiihook_test_t32_instr_fn(5, 8) == 229 && st.hits == 1U);
-    st.expected_b = 6;
-    st.redirect_pc = reinterpret_cast<uintptr_t>(yukiihook_test_t32_get_instr_redirect());
-    TEST_CHECK(yukiihook_test_t32_instr_fn(5, 6) == 777 && st.hits == 2U);
-    TEST_CHECK(ih_t.value.uninstall() == yukiihook::Error::kSuccess);
+      st = {};
+      auto ih_t =
+          yukiihook::instrument(yukiihook_test_t32_get_instr_mid(), arm32_mid_instr_cb, &st);
+      TEST_CHECK(ih_t.ok());
+      st.expected_a = 5;
+      st.expected_b = 8;
+      TEST_CHECK(yukiihook_test_t32_instr_fn(5, 8) == 229 && st.hits == 1U);
+      st.expected_b = 6;
+      st.redirect_pc = reinterpret_cast<uintptr_t>(yukiihook_test_t32_get_instr_redirect());
+      TEST_CHECK(yukiihook_test_t32_instr_fn(5, 6) == 777 && st.hits == 2U);
+      TEST_CHECK(ih_t.value.uninstall() == yukiihook::Error::kSuccess);
 
-    uint32_t mis_hits = 0U;
-    auto ih_sp = yukiihook::instrument(yukiihook_test_a32_get_misaligned_mid(),
-                                       arm32_misaligned_sp_cb, &mis_hits);
-    TEST_CHECK(ih_sp.ok() && yukiihook_test_a32_misaligned_sp_fn(7) == 18 && mis_hits == 1U);
-    TEST_CHECK(ih_sp.value.uninstall() == yukiihook::Error::kSuccess);
-  }
+      uint32_t mis_hits = 0U;
+      auto ih_sp = yukiihook::instrument(yukiihook_test_a32_get_misaligned_mid(),
+                                         arm32_misaligned_sp_cb, &mis_hits);
+      TEST_CHECK(ih_sp.ok() && yukiihook_test_a32_misaligned_sp_fn(7) == 18 && mis_hits == 1U);
+      TEST_CHECK(ih_sp.value.uninstall() == yukiihook::Error::kSuccess);
+    }
 #endif
+  }
 
   // 6. SlotInterceptor (Closure, Chain with kChainAppend, Listener).
-  {
+  if (yukiihook::has_feature(yukiihook::Feature::kSlotInterceptor)) {
     int bonus = 400;
     auto sc = yukiihook::create_slot_closure(
         +[](int x) -> int {
@@ -870,24 +876,26 @@ void test_direct_closure_chain_listener_instrument_and_slots(bool under_qemu) {
                cfn(7) == 208);
     TEST_CHECK(sch.value.release() == yukiihook::Error::kSuccess);
 
-    uint32_t sl_hits = 0U;
-    auto sl = yukiihook::create_slot_listener();
-    TEST_CHECK(sl.ok());
-    *sl.value.original_slot() = fn_to_void(yukiihook_test_concurrent_fn);
-    yukiihook::InvocationListener sl_spec{};
-    sl_spec.user_data = &sl_hits;
-    sl_spec.on_enter = [](yukiihook_c_invocation_context* ctx) {
-      ++(*static_cast<uint32_t*>(ctx->listener_user_data));
-    };
-    sl_spec.on_leave = [](yukiihook_c_invocation_context* ctx) {
-      *static_cast<uint32_t*>(ctx->listener_user_data) += 10U;
-    };
-    auto sln = sl.value.add_listener(sl_spec);
-    TEST_CHECK(sln.ok());
-    auto lfn = reinterpret_cast<UnaryFn>(reinterpret_cast<uintptr_t>(sl.value.stub_entry()));
-    TEST_CHECK(lfn(7) == 8 && sl_hits == 11U);
-    TEST_CHECK(sl.value.remove_listener(sln.value) == yukiihook::Error::kSuccess &&
-               sl.value.release() == yukiihook::Error::kSuccess);
+    if (yukiihook::has_feature(yukiihook::Feature::kInvocationListener)) {
+      uint32_t sl_hits = 0U;
+      auto sl = yukiihook::create_slot_listener();
+      TEST_CHECK(sl.ok());
+      *sl.value.original_slot() = fn_to_void(yukiihook_test_concurrent_fn);
+      yukiihook::InvocationListener sl_spec{};
+      sl_spec.user_data = &sl_hits;
+      sl_spec.on_enter = [](yukiihook_c_invocation_context* ctx) {
+        ++(*static_cast<uint32_t*>(ctx->listener_user_data));
+      };
+      sl_spec.on_leave = [](yukiihook_c_invocation_context* ctx) {
+        *static_cast<uint32_t*>(ctx->listener_user_data) += 10U;
+      };
+      auto sln = sl.value.add_listener(sl_spec);
+      TEST_CHECK(sln.ok());
+      auto lfn = reinterpret_cast<UnaryFn>(reinterpret_cast<uintptr_t>(sl.value.stub_entry()));
+      TEST_CHECK(lfn(7) == 8 && sl_hits == 11U);
+      TEST_CHECK(sl.value.remove_listener(sln.value) == yukiihook::Error::kSuccess &&
+                 sl.value.release() == yukiihook::Error::kSuccess);
+    }
   }
 
   TEST_CHECK(drain_and_wait_idle());
@@ -996,12 +1004,14 @@ void test_arch_edges_tiny_whole_func_trap_and_stubs(bool under_qemu) {
 #if defined(__aarch64__)
   TEST_CHECK(yukiihook::install(yukiihook_test_a64_tiny_ret, tiny_repl, &s_tiny_orig, no_trap_opts)
                  .error == yukiihook::Error::kSymbolTooShort);
-  auto ht = yukiihook::install(yukiihook_test_a64_tiny_ret, tiny_repl, &s_tiny_orig, trap_opts);
-  TEST_CHECK(ht.ok());
-  yukiihook_test_a64_tiny_ret();
-  TEST_CHECK(s_tiny_hits.load() == 1U && yukiihook_test_a64_adjacent_after_tiny(5) == 12);
-  TEST_CHECK(ht.value.uninstall() == yukiihook::Error::kSuccess &&
-             yukiihook_test_a64_adjacent_after_tiny(5) == 12);
+  if (yukiihook::has_feature(yukiihook::Feature::kTrapHook)) {
+    auto ht = yukiihook::install(yukiihook_test_a64_tiny_ret, tiny_repl, &s_tiny_orig, trap_opts);
+    TEST_CHECK(ht.ok());
+    yukiihook_test_a64_tiny_ret();
+    TEST_CHECK(s_tiny_hits.load() == 1U && yukiihook_test_a64_adjacent_after_tiny(5) == 12);
+    TEST_CHECK(ht.value.uninstall() == yukiihook::Error::kSuccess &&
+               yukiihook_test_a64_adjacent_after_tiny(5) == 12);
+  }
 
   // Bionic-style ARM64 assembly functions emit `bti c` before `.cfi_startproc` (FDE at +4).
   {
@@ -1065,12 +1075,14 @@ void test_arch_edges_tiny_whole_func_trap_and_stubs(bool under_qemu) {
   TEST_CHECK(
       yukiihook::install(yukiihook_test_t16_tiny_bx_lr, tiny_repl, &s_tiny_orig, no_trap_opts)
           .error == yukiihook::Error::kSymbolTooShort);
-  auto ht = yukiihook::install(yukiihook_test_t16_tiny_bx_lr, tiny_repl, &s_tiny_orig, trap_opts);
-  TEST_CHECK(ht.ok());
-  yukiihook_test_t16_tiny_bx_lr();
-  TEST_CHECK(s_tiny_hits.load() == 1U && yukiihook_test_t16_adjacent_fn(5) == 12);
-  TEST_CHECK(ht.value.uninstall() == yukiihook::Error::kSuccess &&
-             yukiihook_test_t16_adjacent_fn(5) == 12);
+  if (yukiihook::has_feature(yukiihook::Feature::kTrapHook)) {
+    auto ht = yukiihook::install(yukiihook_test_t16_tiny_bx_lr, tiny_repl, &s_tiny_orig, trap_opts);
+    TEST_CHECK(ht.ok());
+    yukiihook_test_t16_tiny_bx_lr();
+    TEST_CHECK(s_tiny_hits.load() == 1U && yukiihook_test_t16_adjacent_fn(5) == 12);
+    TEST_CHECK(ht.value.uninstall() == yukiihook::Error::kSuccess &&
+               yukiihook_test_t16_adjacent_fn(5) == 12);
+  }
 #endif
 
   // 2. WHOLE_FUNC live execution (leaf loop, non-leaf BL loop, and multithreaded LL/SC increment).
@@ -1160,7 +1172,7 @@ void test_arch_edges_tiny_whole_func_trap_and_stubs(bool under_qemu) {
 #endif
 
   // 3. UDF trap fallback + SA_RESETHAND SIGILL chaining coexistence.
-  {
+  if (yukiihook::has_feature(yukiihook::Feature::kTrapHook)) {
     struct sigaction sa_new{}, sa_prev{};
     sa_new.sa_sigaction = sigill_resethand_handler;
     sigemptyset(&sa_new.sa_mask);
@@ -1397,7 +1409,7 @@ void test_memcpy_quiesce_and_80_thread_errno(bool under_qemu) {
   if (under_qemu) lopts.backend_override = &qemu_be;
 
   // 1. >2 Listener overflow spill + hooked memcpy + concurrent QuiesceGuard install/uninstall.
-  {
+  if (yukiihook::has_feature(yukiihook::Feature::kInvocationListener)) {
     struct SpillState {
       std::atomic<uint32_t> enters[3]{{0U}, {0U}, {0U}};
       std::atomic<uint32_t> leaves[3]{{0U}, {0U}, {0U}};
@@ -1656,10 +1668,15 @@ void test_fibers_bidirectional_and_cross_thread_migration(bool under_qemu) {
       tr->ids[slot].store(static_cast<uint32_t>(ctx->invocation_data[0]),
                           std::memory_order_release);
   };
+  const bool has_fiber_listener = yukiihook::has_feature(yukiihook::Feature::kInvocationListener);
   yukiihook::InstallOptions lopts{};
   if (under_qemu) lopts.backend_override = &qemu_be;
-  auto lh = yukiihook::attach(fiber_hooked_target, cspec, lopts);
-  TEST_CHECK(lh.ok());
+  yukiihook::Listener lh;
+  if (has_fiber_listener) {
+    auto lres = yukiihook::attach(fiber_hooked_target, cspec, lopts);
+    TEST_CHECK(lres.ok());
+    lh = std::move(lres.value);
+  }
 
   constexpr size_t kStackBytes = 64U * 1024U;
   void* slab =
@@ -1674,21 +1691,27 @@ void test_fibers_bidirectional_and_cross_thread_migration(bool under_qemu) {
   // 1. Forward merged-slab order: A -> B -> resume A -> resume B.
   FiberCtx sched{};
   FiberTask ta{}, tb{};
-  ta.sched = &sched;
-  ta.id = 11;
-  init_fiber(&ta.ctx, stack_a, kStackBytes, fiber_body, &ta);
-  tb.sched = &sched;
-  tb.id = 22;
-  init_fiber(&tb.ctx, stack_b, kStackBytes, fiber_body, &tb);
+  uint32_t expected_tracker_count = 0U;
+  if (yukiihook::has_feature(yukiihook::Feature::kBacktracer)) {
+    ta.sched = &sched;
+    ta.id = 11;
+    init_fiber(&ta.ctx, stack_a, kStackBytes, fiber_body, &ta);
+    tb.sched = &sched;
+    tb.id = 22;
+    init_fiber(&tb.ctx, stack_b, kStackBytes, fiber_body, &tb);
 
-  for (FiberTask* step : {&ta, &tb, &ta, &tb}) {
-    g_tls_active_fiber = step;
-    yh_engine_fiber_switch(&sched, &step->ctx);
+    for (FiberTask* step : {&ta, &tb, &ta, &tb}) {
+      g_tls_active_fiber = step;
+      yh_engine_fiber_switch(&sched, &step->ctx);
+    }
+    g_tls_active_fiber = nullptr;
+    TEST_CHECK(ta.done && ta.out == 613 && tb.done && tb.out == 723);
+    if (has_fiber_listener) {
+      TEST_CHECK(tracker.count.load() == 2U && tracker.ids[0].load() == 11U &&
+                 tracker.ids[1].load() == 22U);
+      expected_tracker_count = 2U;
+    }
   }
-  g_tls_active_fiber = nullptr;
-  TEST_CHECK(ta.done && ta.out == 613 && tb.done && tb.out == 723);
-  TEST_CHECK(tracker.count.load() == 2U && tracker.ids[0].load() == 11U &&
-             tracker.ids[1].load() == 22U);
 
   // 2. Reverse merged-slab order: B -> A -> resume B -> resume A.
   ta = {};
@@ -1706,8 +1729,12 @@ void test_fibers_bidirectional_and_cross_thread_migration(bool under_qemu) {
   }
   g_tls_active_fiber = nullptr;
   TEST_CHECK(tb.done && tb.out == 1053 && ta.done && ta.out == 943);
-  TEST_CHECK(tracker.count.load() == 4U && tracker.ids[2].load() == 55U &&
-             tracker.ids[3].load() == 44U);
+  if (has_fiber_listener) {
+    TEST_CHECK(tracker.count.load() == expected_tracker_count + 2U &&
+               tracker.ids[expected_tracker_count].load() == 55U &&
+               tracker.ids[expected_tracker_count + 1U].load() == 44U);
+    expected_tracker_count += 2U;
+  }
 
   // 3. Cross-OS-thread fiber migration: enter on T1, resume and exit on T2 while T1 stays alive.
   FiberTask tc{};
@@ -1749,10 +1776,12 @@ void test_fibers_bidirectional_and_cross_thread_migration(bool under_qemu) {
   t1.join();
   pthread_cond_destroy(&ccv);
   pthread_mutex_destroy(&cmtx);
-  TEST_CHECK(tracker.count.load() == 5U && tracker.ids[4].load() == 33U);
-
-  TEST_CHECK(lh.value.detach() == yukiihook::Error::kSuccess &&
-             cn.value.unhook() == yukiihook::Error::kSuccess);
+  if (has_fiber_listener) {
+    TEST_CHECK(tracker.count.load() == expected_tracker_count + 1U &&
+               tracker.ids[expected_tracker_count].load() == 33U);
+    TEST_CHECK(lh.detach() == yukiihook::Error::kSuccess);
+  }
+  TEST_CHECK(cn.value.unhook() == yukiihook::Error::kSuccess);
   TEST_CHECK(munmap(slab, 3U * kStackBytes) == 0);
   TEST_CHECK(drain_and_wait_idle());
 }
@@ -1838,10 +1867,16 @@ void test_unwind_idle_peer_reclaim_and_backtracer(bool under_qemu) {
   uls.on_leave = [](yukiihook_c_invocation_context* ctx) {
     ++(*static_cast<uint32_t*>(ctx->listener_user_data));
   };
+  const bool has_uw_listener = yukiihook::has_feature(yukiihook::Feature::kInvocationListener);
   yukiihook::InstallOptions uls_opts{};
   if (under_qemu) uls_opts.backend_override = &qemu_be;
-  auto l_uw = yukiihook::attach(unwind_target_fn, uls, uls_opts);
-  TEST_CHECK(l_uw.ok() && unwind_target_fn(4) == 13 && leave_hits == 1U);
+  yukiihook::Listener l_uw;
+  if (has_uw_listener) {
+    auto lres = yukiihook::attach(unwind_target_fn, uls, uls_opts);
+    TEST_CHECK(lres.ok());
+    l_uw = std::move(lres.value);
+  }
+  TEST_CHECK(unwind_target_fn(4) == 13 && (!has_uw_listener || leave_hits == 1U));
 
   bool caught = false;
   try {
@@ -1849,25 +1884,27 @@ void test_unwind_idle_peer_reclaim_and_backtracer(bool under_qemu) {
   } catch (const std::runtime_error&) {
     caught = true;
   }
-  TEST_CHECK(caught && unwind_target_fn(5) == 16 && leave_hits == 2U);
-  TEST_CHECK(l_uw.value.detach() == yukiihook::Error::kSuccess &&
-             yukiihook::chain_unhook(unwind_target_fn, uw_repl) == yukiihook::Error::kSuccess);
+  TEST_CHECK(caught && unwind_target_fn(5) == 16 && (!has_uw_listener || leave_hits == 2U));
+  if (has_uw_listener) TEST_CHECK(l_uw.detach() == yukiihook::Error::kSuccess);
+  TEST_CHECK(yukiihook::chain_unhook(unwind_target_fn, uw_repl) == yukiihook::Error::kSuccess);
 
   // Trap-hook exception unwind.
-  yukiihook::InstallOptions ftrap{};
-  ftrap.allow_trap = true;
-  ftrap.force_trap = true;
-  auto h_tuw = yukiihook::install(
-      unwind_target_fn, +[](int x) { return s_uw_orig.load()(x) + 2; }, &s_uw_orig, ftrap);
-  TEST_CHECK(h_tuw.ok());
-  caught = false;
-  try {
-    (void)unwind_target_fn(-1);
-  } catch (const std::runtime_error&) {
-    caught = true;
+  if (yukiihook::has_feature(yukiihook::Feature::kTrapHook)) {
+    yukiihook::InstallOptions ftrap{};
+    ftrap.allow_trap = true;
+    ftrap.force_trap = true;
+    auto h_tuw = yukiihook::install(
+        unwind_target_fn, +[](int x) { return s_uw_orig.load()(x) + 2; }, &s_uw_orig, ftrap);
+    TEST_CHECK(h_tuw.ok());
+    caught = false;
+    try {
+      (void)unwind_target_fn(-1);
+    } catch (const std::runtime_error&) {
+      caught = true;
+    }
+    TEST_CHECK(caught && unwind_target_fn(3) == 11 &&
+               h_tuw.value.uninstall() == yukiihook::Error::kSuccess);
   }
-  TEST_CHECK(caught && unwind_target_fn(3) == 11 &&
-             h_tuw.value.uninstall() == yukiihook::Error::kSuccess);
 
   // 2. Idle-peer unwound shadow-frame reclamation (drain_retired(true) -> is_idle() == true).
   if (!under_qemu) {
@@ -1911,83 +1948,88 @@ void test_unwind_idle_peer_reclaim_and_backtracer(bool under_qemu) {
   }
 
   // 3. Backtracer shadow-stack LR restoration (kShadowRestored & kTrampolineMapped).
-  g_bt = {};
-  int dummy_ud = 1;
-  auto h_cl = yukiihook::install_closure(
-      bt_mid_closure, +[](int x) { return yukiihook::current_original<UnaryFn>()(x) + 100; },
-      &dummy_ud, popts);
-  yukiihook::InvocationListener bt_ls{};
-  bt_ls.on_enter = [](yukiihook_c_invocation_context* ctx) {
-    TEST_CHECK(yukiihook::backtrace(g_bt.enter_ctx, 32U, &g_bt.enter_ctx_count,
-                                    yukiihook::BacktraceFlags::kDefault,
-                                    ctx->cpu_context) == yukiihook::Error::kSuccess);
-  };
-  bt_ls.on_leave = [](yukiihook_c_invocation_context* ctx) {
-    TEST_CHECK(yukiihook::backtrace(g_bt.leave_ctx, 32U, &g_bt.leave_ctx_count,
-                                    yukiihook::BacktraceFlags::kDefault,
-                                    ctx->cpu_context) == yukiihook::Error::kSuccess);
-  };
-  auto h_att = yukiihook::attach(bt_mid_listener, bt_ls);
-  auto h_inst = yukiihook::instrument(bt_leaf, [](yukiihook_c_register_context* ctx, void*) {
-    TEST_CHECK(yukiihook::backtrace(g_bt.inst_ctx, 32U, &g_bt.inst_ctx_count,
-                                    yukiihook::BacktraceFlags::kDefault,
-                                    ctx) == yukiihook::Error::kSuccess);
-  });
-  TEST_CHECK(h_cl.ok() && h_att.ok() && h_inst.ok() && bt_outer(5) == 112);
+  if (yukiihook::has_feature(yukiihook::Feature::kBacktracer) &&
+      yukiihook::has_feature(yukiihook::Feature::kInvocationListener) &&
+      yukiihook::has_feature(yukiihook::Feature::kInstrument)) {
+    g_bt = {};
+    int dummy_ud = 1;
+    auto h_cl = yukiihook::install_closure(
+        bt_mid_closure, +[](int x) { return yukiihook::current_original<UnaryFn>()(x) + 100; },
+        &dummy_ud, popts);
+    yukiihook::InvocationListener bt_ls{};
+    bt_ls.on_enter = [](yukiihook_c_invocation_context* ctx) {
+      TEST_CHECK(yukiihook::backtrace(g_bt.enter_ctx, 32U, &g_bt.enter_ctx_count,
+                                      yukiihook::BacktraceFlags::kDefault,
+                                      ctx->cpu_context) == yukiihook::Error::kSuccess);
+    };
+    bt_ls.on_leave = [](yukiihook_c_invocation_context* ctx) {
+      TEST_CHECK(yukiihook::backtrace(g_bt.leave_ctx, 32U, &g_bt.leave_ctx_count,
+                                      yukiihook::BacktraceFlags::kDefault,
+                                      ctx->cpu_context) == yukiihook::Error::kSuccess);
+    };
+    auto h_att = yukiihook::attach(bt_mid_listener, bt_ls);
+    auto h_inst = yukiihook::instrument(bt_leaf, [](yukiihook_c_register_context* ctx, void*) {
+      TEST_CHECK(yukiihook::backtrace(g_bt.inst_ctx, 32U, &g_bt.inst_ctx_count,
+                                      yukiihook::BacktraceFlags::kDefault,
+                                      ctx) == yukiihook::Error::kSuccess);
+    });
+    TEST_CHECK(h_cl.ok() && h_att.ok() && h_inst.ok() && bt_outer(5) == 112);
 
-  uint32_t f_listener = 0U, f_closure = 0U;
-  TEST_CHECK(g_bt.live_leaf_count >= 4U &&
-             frames_contain_fn(g_bt.live_leaf, g_bt.live_leaf_count, fn_to_void(bt_mid_closure),
-                               &f_listener) &&
-             (f_listener & yukiihook::BacktraceFrameFlags::kShadowRestored) != 0U);
-  TEST_CHECK(
-      frames_contain_fn(g_bt.live_leaf, g_bt.live_leaf_count, fn_to_void(bt_outer), &f_closure) &&
-      (f_closure & yukiihook::BacktraceFrameFlags::kShadowRestored) != 0U);
-  TEST_CHECK(frames_contain_fn(g_bt.enter_ctx, g_bt.enter_ctx_count, fn_to_void(bt_outer)) &&
-             frames_contain_fn(g_bt.leave_ctx, g_bt.leave_ctx_count, fn_to_void(bt_outer)) &&
-             frames_contain_fn(g_bt.inst_ctx, g_bt.inst_ctx_count, fn_to_void(bt_outer)));
-  TEST_CHECK(h_inst.value.uninstall() == yukiihook::Error::kSuccess &&
-             h_att.value.detach() == yukiihook::Error::kSuccess &&
-             h_cl.value.uninstall() == yukiihook::Error::kSuccess);
+    uint32_t f_listener = 0U, f_closure = 0U;
+    TEST_CHECK(g_bt.live_leaf_count >= 4U &&
+               frames_contain_fn(g_bt.live_leaf, g_bt.live_leaf_count, fn_to_void(bt_mid_closure),
+                                 &f_listener) &&
+               (f_listener & yukiihook::BacktraceFrameFlags::kShadowRestored) != 0U);
+    TEST_CHECK(
+        frames_contain_fn(g_bt.live_leaf, g_bt.live_leaf_count, fn_to_void(bt_outer), &f_closure) &&
+        (f_closure & yukiihook::BacktraceFrameFlags::kShadowRestored) != 0U);
+    TEST_CHECK(frames_contain_fn(g_bt.enter_ctx, g_bt.enter_ctx_count, fn_to_void(bt_outer)) &&
+               frames_contain_fn(g_bt.leave_ctx, g_bt.leave_ctx_count, fn_to_void(bt_outer)) &&
+               frames_contain_fn(g_bt.inst_ctx, g_bt.inst_ctx_count, fn_to_void(bt_outer)));
+    TEST_CHECK(h_inst.value.uninstall() == yukiihook::Error::kSuccess &&
+               h_att.value.detach() == yukiihook::Error::kSuccess &&
+               h_cl.value.uninstall() == yukiihook::Error::kSuccess);
 
-  if (!under_qemu) {
-    yukiihook::BacktraceFrame wf_bt[32]{};
-    size_t wf_bt_count = 0U;
+    if (!under_qemu) {
+      yukiihook::BacktraceFrame wf_bt[32]{};
+      size_t wf_bt_count = 0U;
 #if defined(__aarch64__)
-    const void* wf_fn_ptr = fn_to_void(yukiihook_test_a64_nonleaf_loop);
-    const void* wf_callee = fn_to_void(yukiihook_test_a64_thunk_dst);
-    yukiihook::InstallOptions wfo{};
-    wfo.prefer_relative = false;
-    auto h_wf =
-        yukiihook::install(yukiihook_test_a64_nonleaf_loop, repl_unary_100, &g_orig_unary, wfo);
+      const void* wf_fn_ptr = fn_to_void(yukiihook_test_a64_nonleaf_loop);
+      const void* wf_callee = fn_to_void(yukiihook_test_a64_thunk_dst);
+      yukiihook::InstallOptions wfo{};
+      wfo.prefer_relative = false;
+      auto h_wf =
+          yukiihook::install(yukiihook_test_a64_nonleaf_loop, repl_unary_100, &g_orig_unary, wfo);
 #elif defined(__arm__)
-    const void* wf_fn_ptr = fn_to_void(yukiihook_test_t16_nonleaf_loop);
-    const void* wf_callee = fn_to_void(yukiihook_test_arm32_thunk_dst);
-    auto h_wf = yukiihook::install(yukiihook_test_t16_nonleaf_loop, repl_unary_100, &g_orig_unary);
+      const void* wf_fn_ptr = fn_to_void(yukiihook_test_t16_nonleaf_loop);
+      const void* wf_callee = fn_to_void(yukiihook_test_arm32_thunk_dst);
+      auto h_wf =
+          yukiihook::install(yukiihook_test_t16_nonleaf_loop, repl_unary_100, &g_orig_unary);
 #endif
-    TEST_CHECK(h_wf.ok());
-    std::pair<yukiihook::BacktraceFrame*, size_t*> wf_pair{wf_bt, &wf_bt_count};
-    auto h_ci = yukiihook::instrument(
-        const_cast<void*>(wf_callee),
-        [](yukiihook_c_register_context* ctx, void* raw) {
-          auto* p = static_cast<std::pair<yukiihook::BacktraceFrame*, size_t*>*>(raw);
-          if (*p->second == 0U)
-            TEST_CHECK(yukiihook::backtrace(p->first, 32U, p->second,
-                                            yukiihook::BacktraceFlags::kDefault,
-                                            ctx) == yukiihook::Error::kSuccess);
-        },
-        &wf_pair);
-    TEST_CHECK(h_ci.ok());
+      TEST_CHECK(h_wf.ok());
+      std::pair<yukiihook::BacktraceFrame*, size_t*> wf_pair{wf_bt, &wf_bt_count};
+      auto h_ci = yukiihook::instrument(
+          const_cast<void*>(wf_callee),
+          [](yukiihook_c_register_context* ctx, void* raw) {
+            auto* p = static_cast<std::pair<yukiihook::BacktraceFrame*, size_t*>*>(raw);
+            if (*p->second == 0U)
+              TEST_CHECK(yukiihook::backtrace(p->first, 32U, p->second,
+                                              yukiihook::BacktraceFlags::kDefault,
+                                              ctx) == yukiihook::Error::kSuccess);
+          },
+          &wf_pair);
+      TEST_CHECK(h_ci.ok());
 #if defined(__aarch64__)
-    TEST_CHECK(yukiihook_test_a64_nonleaf_loop(2) == 123);
+      TEST_CHECK(yukiihook_test_a64_nonleaf_loop(2) == 123);
 #elif defined(__arm__)
-    TEST_CHECK(yukiihook_test_t16_nonleaf_loop(1) == 131);
+      TEST_CHECK(yukiihook_test_t16_nonleaf_loop(1) == 131);
 #endif
-    uint32_t wf_flags = 0U;
-    TEST_CHECK(wf_bt_count >= 2U && frames_contain_fn(wf_bt, wf_bt_count, wf_fn_ptr, &wf_flags) &&
-               (wf_flags & yukiihook::BacktraceFrameFlags::kTrampolineMapped) != 0U);
-    TEST_CHECK(h_ci.value.uninstall() == yukiihook::Error::kSuccess &&
-               h_wf.value.uninstall() == yukiihook::Error::kSuccess);
+      uint32_t wf_flags = 0U;
+      TEST_CHECK(wf_bt_count >= 2U && frames_contain_fn(wf_bt, wf_bt_count, wf_fn_ptr, &wf_flags) &&
+                 (wf_flags & yukiihook::BacktraceFrameFlags::kTrampolineMapped) != 0U);
+      TEST_CHECK(h_ci.value.uninstall() == yukiihook::Error::kSuccess &&
+                 h_wf.value.uninstall() == yukiihook::Error::kSuccess);
+    }
   }
 
   yukiihook::drain_retired(true);
@@ -2075,113 +2117,121 @@ void test_symbol_hook_lifecycle_and_caller_lr() {
   // 2. SymbolHook: PRE_INIT before .init_array, hook_symbol_closure, attach_symbol,
   //    instrument_symbol, dlclose PRE_UNMAP before .fini_array, deferred UNLOADED without deadlock,
   //    and AUTO_REHOOK on reload.
-  g_dtor = {};
-  yukiihook_test_set_dlopen_dtor_cb(record_dtor_cb);
+  if (yukiihook::has_feature(yukiihook::Feature::kSymbolHook) &&
+      yukiihook::has_feature(yukiihook::Feature::kInvocationListener) &&
+      yukiihook::has_feature(yukiihook::Feature::kInstrument)) {
+    g_dtor = {};
+    yukiihook_test_set_dlopen_dtor_cb(record_dtor_cb);
 
-  uint32_t pre_init_hits = 0U;
-  auto obs = yukiihook::register_image_observer(
-      [](uint32_t ev, const yukiihook_c_image_view* view, void* ud) -> int32_t {
-        if (view != nullptr && view->name != nullptr &&
-            std::strstr(view->name, "libyukiihook_dlopen_target.so") != nullptr) {
-          if (ev == YUKIIHOOK_C_IMAGE_EVENT_PRE_INIT) ++(*static_cast<uint32_t*>(ud));
-          if (ev == YUKIIHOOK_C_IMAGE_EVENT_PRE_UNMAP && !g_dtor.dtor_ran &&
-              view->program_headers != nullptr && view->program_header_count != 0U) {
-            g_dtor.pre_unmap_saw_phdr = true;
+    uint32_t pre_init_hits = 0U;
+    auto obs = yukiihook::register_image_observer(
+        [](uint32_t ev, const yukiihook_c_image_view* view, void* ud) -> int32_t {
+          if (view != nullptr && view->name != nullptr &&
+              std::strstr(view->name, "libyukiihook_dlopen_target.so") != nullptr) {
+            if (ev == YUKIIHOOK_C_IMAGE_EVENT_PRE_INIT) ++(*static_cast<uint32_t*>(ud));
+            if (ev == YUKIIHOOK_C_IMAGE_EVENT_PRE_UNMAP && !g_dtor.dtor_ran &&
+                view->program_headers != nullptr && view->program_header_count != 0U) {
+              g_dtor.pre_unmap_saw_phdr = true;
+            }
           }
-        }
-        return YUKIIHOOK_C_SUCCESS;
-      },
-      &pre_init_hits);
-  TEST_CHECK(obs.ok());
+          return YUKIIHOOK_C_SUCCESS;
+        },
+        &pre_init_hits);
+    TEST_CHECK(obs.ok());
 
-  static yukiihook::OriginalSlot<UnaryFn> s_ctor_orig;
-  auto sh_ctor = yukiihook::hook_symbol(
-      "libyukiihook_dlopen_target.so", "yukiihook_dlopen_ctor_probe",
-      +[](int x) { return s_ctor_orig.load()(x) + 500; }, &s_ctor_orig);
-  TEST_CHECK(sh_ctor.ok());
+    static yukiihook::OriginalSlot<UnaryFn> s_ctor_orig;
+    auto sh_ctor = yukiihook::hook_symbol(
+        "libyukiihook_dlopen_target.so", "yukiihook_dlopen_ctor_probe",
+        +[](int x) { return s_ctor_orig.load()(x) + 500; }, &s_ctor_orig);
+    TEST_CHECK(sh_ctor.ok());
 
-  int add_delta_200 = 200, add_delta_500 = 500;
-  auto sym_cl_fn = +[](int a, int b) {
-    return yukiihook::current_original<AddFn>()(a, b) + *yukiihook::current_hook_data<int>();
-  };
-  yukiihook::SymbolHookOptions cl_opts{};
-  cl_opts.use_chain = true;
-  cl_opts.auto_rehook = true;
-  cl_opts.callback = [](yukiihook_c_symbol_hook*, uint32_t ev, int32_t, void*, void*, void*) {
-    if (ev == YUKIIHOOK_C_SYM_EVENT_UNLOADED && g_dtor.dtor_ran) {
-      g_dtor.unloaded_after_dtor = true;
-      int visited = 0;
-      (void)dl_iterate_phdr(
-          [](struct dl_phdr_info*, size_t, void* arg) -> int {
-            ++(*static_cast<int*>(arg));
-            return 1;
-          },
-          &visited);
-      g_dtor.unloaded_dl_iterate_ok = (visited > 0);
-    }
-  };
-  auto sh_cl1 = yukiihook::hook_symbol_closure(
-      "libyukiihook_dlopen_target.so", "yukiihook_dlopen_add", sym_cl_fn, &add_delta_200, cl_opts);
-  cl_opts.callback = nullptr;
-  auto sh_cl2 = yukiihook::hook_symbol_closure(
-      "libyukiihook_dlopen_target.so", "yukiihook_dlopen_add", sym_cl_fn, &add_delta_500, cl_opts);
+    int add_delta_200 = 200, add_delta_500 = 500;
+    auto sym_cl_fn = +[](int a, int b) {
+      return yukiihook::current_original<AddFn>()(a, b) + *yukiihook::current_hook_data<int>();
+    };
+    yukiihook::SymbolHookOptions cl_opts{};
+    cl_opts.use_chain = true;
+    cl_opts.auto_rehook = true;
+    cl_opts.callback = [](yukiihook_c_symbol_hook*, uint32_t ev, int32_t, void*, void*, void*) {
+      if (ev == YUKIIHOOK_C_SYM_EVENT_UNLOADED && g_dtor.dtor_ran) {
+        g_dtor.unloaded_after_dtor = true;
+        int visited = 0;
+        (void)dl_iterate_phdr(
+            [](struct dl_phdr_info*, size_t, void* arg) -> int {
+              ++(*static_cast<int*>(arg));
+              return 1;
+            },
+            &visited);
+        g_dtor.unloaded_dl_iterate_ok = (visited > 0);
+      }
+    };
+    auto sh_cl1 =
+        yukiihook::hook_symbol_closure("libyukiihook_dlopen_target.so", "yukiihook_dlopen_add",
+                                       sym_cl_fn, &add_delta_200, cl_opts);
+    cl_opts.callback = nullptr;
+    auto sh_cl2 =
+        yukiihook::hook_symbol_closure("libyukiihook_dlopen_target.so", "yukiihook_dlopen_add",
+                                       sym_cl_fn, &add_delta_500, cl_opts);
 
-  uint32_t mul_hits = 0U, mid_hits = 0U;
-  yukiihook::InvocationListener mul_ls{};
-  mul_ls.user_data = &mul_hits;
-  mul_ls.on_enter = [](yukiihook_c_invocation_context* ctx) {
-    ++(*static_cast<uint32_t*>(ctx->listener_user_data));
-  };
-  mul_ls.on_leave = [](yukiihook_c_invocation_context* ctx) {
-    *static_cast<uint32_t*>(ctx->listener_user_data) += 10U;
-  };
-  auto sh_att =
-      yukiihook::attach_symbol("libyukiihook_dlopen_target.so", "yukiihook_dlopen_mul", mul_ls);
-  auto sh_inst = yukiihook::instrument_symbol(
-      "libyukiihook_dlopen_target.so", "yukiihook_dlopen_mid_instr", 4U,
-      [](yukiihook_c_register_context*, void* d) { ++(*static_cast<uint32_t*>(d)); }, &mid_hits);
-  TEST_CHECK(sh_cl1.ok() && sh_cl2.ok() && sh_att.ok() && sh_inst.ok());
+    uint32_t mul_hits = 0U, mid_hits = 0U;
+    yukiihook::InvocationListener mul_ls{};
+    mul_ls.user_data = &mul_hits;
+    mul_ls.on_enter = [](yukiihook_c_invocation_context* ctx) {
+      ++(*static_cast<uint32_t*>(ctx->listener_user_data));
+    };
+    mul_ls.on_leave = [](yukiihook_c_invocation_context* ctx) {
+      *static_cast<uint32_t*>(ctx->listener_user_data) += 10U;
+    };
+    auto sh_att =
+        yukiihook::attach_symbol("libyukiihook_dlopen_target.so", "yukiihook_dlopen_mul", mul_ls);
+    auto sh_inst = yukiihook::instrument_symbol(
+        "libyukiihook_dlopen_target.so", "yukiihook_dlopen_mid_instr", 4U,
+        [](yukiihook_c_register_context*, void* d) { ++(*static_cast<uint32_t*>(d)); }, &mid_hits);
+    TEST_CHECK(sh_cl1.ok() && sh_cl2.ok() && sh_att.ok() && sh_inst.ok());
 
-  void* dh1 = open_dlopen_dso();
-  TEST_CHECK(dh1 != nullptr);
+    void* dh1 = open_dlopen_dso();
+    TEST_CHECK(dh1 != nullptr);
 #if defined(__ANDROID__)
-  auto get_ctor_res = reinterpret_cast<int (*)()>(
-      reinterpret_cast<uintptr_t>(dlsym(dh1, "yukiihook_dlopen_get_ctor_result")));
-  TEST_CHECK(pre_init_hits >= 1U && get_ctor_res != nullptr && get_ctor_res() == 515);
+    auto get_ctor_res = reinterpret_cast<int (*)()>(
+        reinterpret_cast<uintptr_t>(dlsym(dh1, "yukiihook_dlopen_get_ctor_result")));
+    TEST_CHECK(pre_init_hits >= 1U && get_ctor_res != nullptr && get_ctor_res() == 515);
 #endif
-  auto add_fn =
-      reinterpret_cast<AddFn>(reinterpret_cast<uintptr_t>(dlsym(dh1, "yukiihook_dlopen_add")));
-  auto mul_fn =
-      reinterpret_cast<AddFn>(reinterpret_cast<uintptr_t>(dlsym(dh1, "yukiihook_dlopen_mul")));
-  auto mid_fn = reinterpret_cast<UnaryFn>(
-      reinterpret_cast<uintptr_t>(dlsym(dh1, "yukiihook_dlopen_mid_instr")));
-  TEST_CHECK(add_fn(3, 4) == 707 && mul_fn(3, 5) == 15 && mul_hits == 11U && mid_fn(10) == 26 &&
-             mid_hits == 1U);
+    auto add_fn =
+        reinterpret_cast<AddFn>(reinterpret_cast<uintptr_t>(dlsym(dh1, "yukiihook_dlopen_add")));
+    auto mul_fn =
+        reinterpret_cast<AddFn>(reinterpret_cast<uintptr_t>(dlsym(dh1, "yukiihook_dlopen_mul")));
+    auto mid_fn = reinterpret_cast<UnaryFn>(
+        reinterpret_cast<uintptr_t>(dlsym(dh1, "yukiihook_dlopen_mid_instr")));
+    TEST_CHECK(add_fn(3, 4) == 707 && mul_fn(3, 5) == 15 && mul_hits == 11U && mid_fn(10) == 26 &&
+               mid_hits == 1U);
 
-  TEST_CHECK(dlclose(dh1) == 0 && g_dtor.dtor_ran);
+    TEST_CHECK(dlclose(dh1) == 0 && g_dtor.dtor_ran);
 #if defined(__ANDROID__)
-  TEST_CHECK(g_dtor.pre_unmap_saw_phdr && g_dtor.dtor_add_res == 42 && g_dtor.unloaded_after_dtor &&
-             g_dtor.unloaded_dl_iterate_ok);
+    TEST_CHECK(g_dtor.pre_unmap_saw_phdr && g_dtor.dtor_add_res == 42 &&
+               g_dtor.unloaded_after_dtor && g_dtor.unloaded_dl_iterate_ok);
 #endif
-  TEST_CHECK(sh_cl1.value.status().value.state == yukiihook::SymbolHookState::kPending);
+    TEST_CHECK(sh_cl1.value.status().value.state == yukiihook::SymbolHookState::kPending);
 
-  void* dh2 = open_dlopen_dso();
-  TEST_CHECK(dh2 != nullptr);
-  add_fn = reinterpret_cast<AddFn>(reinterpret_cast<uintptr_t>(dlsym(dh2, "yukiihook_dlopen_add")));
-  mul_fn = reinterpret_cast<AddFn>(reinterpret_cast<uintptr_t>(dlsym(dh2, "yukiihook_dlopen_mul")));
-  mid_fn = reinterpret_cast<UnaryFn>(
-      reinterpret_cast<uintptr_t>(dlsym(dh2, "yukiihook_dlopen_mid_instr")));
-  TEST_CHECK(add_fn(3, 4) == 707 && mul_fn(3, 5) == 15 && mul_hits == 22U && mid_fn(10) == 26 &&
-             mid_hits == 2U);
+    void* dh2 = open_dlopen_dso();
+    TEST_CHECK(dh2 != nullptr);
+    add_fn =
+        reinterpret_cast<AddFn>(reinterpret_cast<uintptr_t>(dlsym(dh2, "yukiihook_dlopen_add")));
+    mul_fn =
+        reinterpret_cast<AddFn>(reinterpret_cast<uintptr_t>(dlsym(dh2, "yukiihook_dlopen_mul")));
+    mid_fn = reinterpret_cast<UnaryFn>(
+        reinterpret_cast<uintptr_t>(dlsym(dh2, "yukiihook_dlopen_mid_instr")));
+    TEST_CHECK(add_fn(3, 4) == 707 && mul_fn(3, 5) == 15 && mul_hits == 22U && mid_fn(10) == 26 &&
+               mid_hits == 2U);
 
-  TEST_CHECK(sh_ctor.value.uninstall() == yukiihook::Error::kSuccess &&
-             sh_cl1.value.uninstall() == yukiihook::Error::kSuccess &&
-             sh_cl2.value.uninstall() == yukiihook::Error::kSuccess &&
-             sh_att.value.uninstall() == yukiihook::Error::kSuccess &&
-             sh_inst.value.uninstall() == yukiihook::Error::kSuccess);
-  TEST_CHECK(obs.value.unregister() == yukiihook::Error::kSuccess && dlclose(dh2) == 0);
-  yukiihook_test_set_dlopen_dtor_cb(nullptr);
-  yukiihook::linker_monitor_shutdown();
+    TEST_CHECK(sh_ctor.value.uninstall() == yukiihook::Error::kSuccess &&
+               sh_cl1.value.uninstall() == yukiihook::Error::kSuccess &&
+               sh_cl2.value.uninstall() == yukiihook::Error::kSuccess &&
+               sh_att.value.uninstall() == yukiihook::Error::kSuccess &&
+               sh_inst.value.uninstall() == yukiihook::Error::kSuccess);
+    TEST_CHECK(obs.value.unregister() == yukiihook::Error::kSuccess && dlclose(dh2) == 0);
+    yukiihook_test_set_dlopen_dtor_cb(nullptr);
+    yukiihook::linker_monitor_shutdown();
+  }
   yukiihook::drain_retired(true);
   TEST_CHECK(yukiihook::is_idle());
 }

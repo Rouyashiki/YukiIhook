@@ -14,6 +14,7 @@
 #include <type_traits>
 
 #include "internal/arena.hpp"
+#include "internal/raw_sys.hpp"
 
 #ifndef STT_GNU_IFUNC
 #define STT_GNU_IFUNC 10
@@ -150,9 +151,31 @@ struct ScopedFileWindow {
   ScopedFileWindow() noexcept = default;
   ScopedFileWindow(const ScopedFileWindow&) = delete;
   ScopedFileWindow& operator=(const ScopedFileWindow&) = delete;
-  ~ScopedFileWindow();
+  ~ScopedFileWindow() {
+    if (map_base != MAP_FAILED && map_len != 0U) {
+      (void)raw_sys::sys_munmap(map_base, map_len);
+    }
+  }
 
-  [[nodiscard]] bool map(int fd, uint64_t abs_offset, uint64_t byte_len) noexcept;
+  [[nodiscard]] bool map(int fd, uint64_t abs_offset, uint64_t byte_len) noexcept {
+    if (fd < 0 || byte_len == 0ULL) return false;
+    constexpr uint64_t kMaxWindow =
+        sizeof(void*) == 8 ? (512ULL * 1024ULL * 1024ULL) : (128ULL * 1024ULL * 1024ULL);
+    if (byte_len > kMaxWindow) return false;
+    const size_t ps = raw_sys::page_size();
+    if (ps == 0U) return false;
+    const uint64_t page_off = abs_offset & ~static_cast<uint64_t>(ps - 1U);
+    const size_t intra = static_cast<size_t>(abs_offset - page_off);
+    if (byte_len > SIZE_MAX - intra) return false;
+    const size_t total = intra + static_cast<size_t>(byte_len);
+    void* mem = raw_sys::sys_mmap(nullptr, total, PROT_READ, MAP_PRIVATE, fd, page_off);
+    if (mem == MAP_FAILED) return false;
+    map_base = mem;
+    map_len = total;
+    ptr = static_cast<const uint8_t*>(mem) + intra;
+    size = static_cast<size_t>(byte_len);
+    return true;
+  }
 };
 
 using EnumerateMappingsFn = void (*)(const arena::OwnedMappingSnapshot& snap, void* ctx) noexcept;

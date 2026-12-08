@@ -600,6 +600,7 @@ void scan_file_symtab(const ParsedVma& target_vma, uintptr_t elf_base, uint64_t 
   const size_t ps = raw_sys::page_size();
   if (ps == 0U || (elf_file_offset % ps) != 0ULL) return;
 
+#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
   sym_cache::ScopedBlobRef cached =
       sym_cache::acquire_cached_elf(target_vma.path, elf_file_offset, true, true, target_vma.inode,
                                     target_vma.dev_major, target_vma.dev_minor);
@@ -610,6 +611,7 @@ void scan_file_symtab(const ParsedVma& target_vma, uintptr_t elf_base, uint64_t 
                                     variant_pcs_out, containing_start_out);
     return;
   }
+#endif
 
   const int fd = raw_sys::sys_openat_ro(target_vma.path);
   if (fd < 0) return;
@@ -667,12 +669,14 @@ void scan_file_symtab(const ParsedVma& target_vma, uintptr_t elf_base, uint64_t 
     bias = elf_base - aligned_min;
     have_bias = true;
   }
+#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
   if (have_bias && cached) {
     (void)raw_sys::sys_close(fd);
     sym_cache::query_bounds_in_blob(*cached, bias, target_addr, exact_size, next_gap,
                                     variant_pcs_out, containing_start_out);
     return;
   }
+#endif
   if (!have_bias || eh.e_shoff == 0 || eh.e_shentsize != sizeof(ElfW(Shdr)) || eh.e_shnum == 0 ||
       eh.e_shnum > 4096U || eh.e_shoff > avail_u64 ||
       static_cast<uint64_t>(eh.e_shnum) * sizeof(ElfW(Shdr)) > avail_u64 - eh.e_shoff) {

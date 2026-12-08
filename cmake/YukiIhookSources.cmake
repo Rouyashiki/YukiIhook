@@ -40,7 +40,60 @@ set(YUKIIHOOK_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/../src/api/c_api.cpp"
 )
 
-if(NOT DEFINED YUKIIHOOK_ENABLE_SYMBOL_HOOK OR YUKIIHOOK_ENABLE_SYMBOL_HOOK)
+if(NOT DEFINED YUKIIHOOK_PROFILE OR "${YUKIIHOOK_PROFILE}" STREQUAL "")
+    set(_yh_src_profile "FULL")
+else()
+    set(_yh_src_profile "${YUKIIHOOK_PROFILE}")
+endif()
+
+if(_yh_src_profile STREQUAL "LITE")
+    set(_yh_src_def_symbol_hook 0)
+    set(_yh_src_def_debugdata_xz 0)
+    set(_yh_src_def_backtracer 0)
+    set(_yh_src_def_pattern_scan 0)
+    set(_yh_src_def_listener 0)
+    set(_yh_src_def_instrument 0)
+    set(_yh_src_def_slot_interceptor 0)
+    set(_yh_src_def_trap_fallback 0)
+    set(_yh_src_def_sve_preserve 0)
+    set(_yh_src_def_recorder 0)
+    set(_yh_src_def_dwarf_shadow_unwind 0)
+elseif(_yh_src_profile STREQUAL "CORE")
+    set(_yh_src_def_symbol_hook 1)
+    set(_yh_src_def_debugdata_xz 0)
+    set(_yh_src_def_backtracer 0)
+    set(_yh_src_def_pattern_scan 0)
+    set(_yh_src_def_listener 1)
+    set(_yh_src_def_instrument 0)
+    set(_yh_src_def_slot_interceptor 0)
+    set(_yh_src_def_trap_fallback 1)
+    set(_yh_src_def_sve_preserve 1)
+    set(_yh_src_def_recorder 0)
+    set(_yh_src_def_dwarf_shadow_unwind 1)
+else()
+    set(_yh_src_def_symbol_hook 1)
+    set(_yh_src_def_debugdata_xz 1)
+    set(_yh_src_def_backtracer 1)
+    set(_yh_src_def_pattern_scan 1)
+    set(_yh_src_def_listener 1)
+    set(_yh_src_def_instrument 1)
+    set(_yh_src_def_slot_interceptor 1)
+    set(_yh_src_def_trap_fallback 1)
+    set(_yh_src_def_sve_preserve 1)
+    set(_yh_src_def_recorder 1)
+    set(_yh_src_def_dwarf_shadow_unwind 1)
+endif()
+set(_yh_src_def_sig_guard 1)
+set(_yh_src_def_pthread_tsd 1)
+set(_yh_src_def_raw_atfork 1)
+
+if(DEFINED YUKIIHOOK_ENABLE_SYMBOL_HOOK)
+    set(_yh_src_eff_symbol_hook ${YUKIIHOOK_ENABLE_SYMBOL_HOOK})
+else()
+    set(_yh_src_eff_symbol_hook ${_yh_src_def_symbol_hook})
+endif()
+
+if(_yh_src_eff_symbol_hook)
     list(APPEND YUKIIHOOK_SOURCES
         "${CMAKE_CURRENT_LIST_DIR}/../src/symbol/linker_monitor.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/../src/symbol/symbol_hook.cpp"
@@ -48,22 +101,25 @@ if(NOT DEFINED YUKIIHOOK_ENABLE_SYMBOL_HOOK OR YUKIIHOOK_ENABLE_SYMBOL_HOOK)
 endif()
 
 set(YUKIIHOOK_COMPILE_DEFINITIONS)
-foreach(_yh_opt IN ITEMS
-    YUKIIHOOK_ENABLE_SYMBOL_HOOK
-    YUKIIHOOK_ENABLE_DEBUGDATA_XZ
-    YUKIIHOOK_ENABLE_BACKTRACER
-    YUKIIHOOK_ENABLE_PATTERN_SCAN
-    YUKIIHOOK_ENABLE_LISTENER
-    YUKIIHOOK_ENABLE_INSTRUMENT
-    YUKIIHOOK_ENABLE_SLOT_INTERCEPTOR
-    YUKIIHOOK_ENABLE_TRAP_FALLBACK
-    YUKIIHOOK_ENABLE_SVE_PRESERVE
-    YUKIIHOOK_ENABLE_RECORDER
-    YUKIIHOOK_ENABLE_SIG_GUARD
-    YUKIIHOOK_ENABLE_PTHREAD_TSD
-    YUKIIHOOK_ENABLE_RAW_ATFORK)
-    if(_yh_opt STREQUAL "YUKIIHOOK_ENABLE_DEBUGDATA_XZ" AND
-       DEFINED YUKIIHOOK_ENABLE_SYMBOL_HOOK AND NOT YUKIIHOOK_ENABLE_SYMBOL_HOOK)
+foreach(_yh_pair IN ITEMS
+    "YUKIIHOOK_ENABLE_SYMBOL_HOOK:symbol_hook"
+    "YUKIIHOOK_ENABLE_DEBUGDATA_XZ:debugdata_xz"
+    "YUKIIHOOK_ENABLE_BACKTRACER:backtracer"
+    "YUKIIHOOK_ENABLE_PATTERN_SCAN:pattern_scan"
+    "YUKIIHOOK_ENABLE_LISTENER:listener"
+    "YUKIIHOOK_ENABLE_INSTRUMENT:instrument"
+    "YUKIIHOOK_ENABLE_SLOT_INTERCEPTOR:slot_interceptor"
+    "YUKIIHOOK_ENABLE_TRAP_FALLBACK:trap_fallback"
+    "YUKIIHOOK_ENABLE_SVE_PRESERVE:sve_preserve"
+    "YUKIIHOOK_ENABLE_RECORDER:recorder"
+    "YUKIIHOOK_ENABLE_DWARF_SHADOW_UNWIND:dwarf_shadow_unwind"
+    "YUKIIHOOK_ENABLE_SIG_GUARD:sig_guard"
+    "YUKIIHOOK_ENABLE_PTHREAD_TSD:pthread_tsd"
+    "YUKIIHOOK_ENABLE_RAW_ATFORK:raw_atfork")
+    string(REPLACE ":" ";" _yh_parts "${_yh_pair}")
+    list(GET _yh_parts 0 _yh_opt)
+    list(GET _yh_parts 1 _yh_key)
+    if(_yh_opt STREQUAL "YUKIIHOOK_ENABLE_DEBUGDATA_XZ" AND NOT _yh_src_eff_symbol_hook)
         list(APPEND YUKIIHOOK_COMPILE_DEFINITIONS "YUKIIHOOK_ENABLE_DEBUGDATA_XZ=0")
     elseif(_yh_opt STREQUAL "YUKIIHOOK_ENABLE_TRAP_FALLBACK" AND
            DEFINED YUKIIHOOK_ENABLE_SIG_GUARD AND NOT YUKIIHOOK_ENABLE_SIG_GUARD)
@@ -71,8 +127,22 @@ foreach(_yh_opt IN ITEMS
     elseif(DEFINED ${_yh_opt})
         list(APPEND YUKIIHOOK_COMPILE_DEFINITIONS "${_yh_opt}=$<BOOL:${${_yh_opt}}>")
     else()
-        list(APPEND YUKIIHOOK_COMPILE_DEFINITIONS "${_yh_opt}=1")
+        list(APPEND YUKIIHOOK_COMPILE_DEFINITIONS "${_yh_opt}=${_yh_src_def_${_yh_key}}")
     endif()
+endforeach()
+
+if(_yh_src_profile STREQUAL "LITE")
+    list(APPEND YUKIIHOOK_COMPILE_DEFINITIONS "YUKIIHOOK_PROFILE_LITE=1")
+else()
+    list(APPEND YUKIIHOOK_COMPILE_DEFINITIONS "YUKIIHOOK_PROFILE_LITE=0")
+endif()
+
+unset(_yh_src_profile)
+unset(_yh_src_eff_symbol_hook)
+foreach(_yh_key IN ITEMS
+    symbol_hook debugdata_xz backtracer pattern_scan listener instrument slot_interceptor
+    trap_fallback sve_preserve recorder dwarf_shadow_unwind sig_guard pthread_tsd raw_atfork)
+    unset(_yh_src_def_${_yh_key})
 endforeach()
 
 if(DEFINED YUKIIHOOK_SYSTEM_PHDR_ITERATOR AND NOT "${YUKIIHOOK_SYSTEM_PHDR_ITERATOR}" STREQUAL "")

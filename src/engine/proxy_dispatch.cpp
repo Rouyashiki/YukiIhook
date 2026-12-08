@@ -26,8 +26,9 @@ extern "C" __attribute__((weak)) int unw_get_proc_info(void*, void*);
 #define YUKIIHOOK_ASM_GLOBAL_NO_HWASAN
 #endif
 extern "C" {
-YUKIIHOOK_ASM_GLOBAL_NO_HWASAN __attribute__((
-    visibility("hidden"), used, aligned(64))) uintptr_t yukiihook_a64_unwind_lr[1024]{};
+YUKIIHOOK_ASM_GLOBAL_NO_HWASAN
+__attribute__((visibility("hidden"), used,
+               aligned(64))) uintptr_t yukiihook_a64_unwind_lr[kA64TotalUnwindSlots]{};
 YUKIIHOOK_ASM_GLOBAL_NO_HWASAN
 __attribute__((visibility("hidden"), used)) uint32_t yukiihook_a64_vec_caps = 0U;
 YUKIIHOOK_ASM_GLOBAL_NO_HWASAN
@@ -85,7 +86,7 @@ void ensure_a64_vec_caps_initialized() noexcept {
   }
 }
 
-std::atomic<uint64_t> g_a64_unwind_bits[16]{};
+std::atomic<uint64_t> g_a64_unwind_bits[kA64UnwindBitWords]{};
 
 void inc_a64_full_sve_exits() noexcept {
   __atomic_fetch_add(&yukiihook_a64_active_full_sve_exits, 1U, __ATOMIC_ACQ_REL);
@@ -102,14 +103,14 @@ void dec_a64_full_sve_exits() noexcept {
 }
 
 void mark_a64_unwind_slot_bit(int32_t slot) noexcept {
-  if (slot < 0 || slot >= 1024) return;
+  if (slot < 0 || static_cast<uint32_t>(slot) >= kA64TotalUnwindSlots) return;
   const uint32_t word = static_cast<uint32_t>(slot) >> 6U;
   const uint64_t mask = uint64_t{1} << (static_cast<uint32_t>(slot) & 63U);
   g_a64_unwind_bits[word].fetch_or(mask, std::memory_order_relaxed);
 }
 
 void release_a64_unwind_slot_bit(int32_t slot) noexcept {
-  if (slot < 0 || slot >= 1024) return;
+  if (slot < 0 || static_cast<uint32_t>(slot) >= kA64TotalUnwindSlots) return;
   const uint32_t word = static_cast<uint32_t>(slot) >> 6U;
   const uint64_t mask = uint64_t{1} << (static_cast<uint32_t>(slot) & 63U);
   g_a64_unwind_bits[word].fetch_and(~mask, std::memory_order_release);
@@ -139,7 +140,7 @@ void dispatch_vec_and_unwind_sanitize_after_fork_child() noexcept {
   if (g_a64_vec_caps_init_state.load(std::memory_order_relaxed) == 1U) {
     g_a64_vec_caps_init_state.store(0U, std::memory_order_release);
   }
-  for (size_t w = 0U; w != 16U; ++w) {
+  for (size_t w = 0U; w != kA64UnwindBitWords; ++w) {
     g_a64_unwind_bits[w].store(0ULL, std::memory_order_relaxed);
   }
   __atomic_store_n(&yukiihook_a64_active_full_sve_exits, 0U, __ATOMIC_RELAXED);
@@ -187,7 +188,7 @@ void flush_deferred_a64_unwind_slot(EngineThreadSlot* tslot) noexcept {
 }
 
 void free_a64_unwind_slot(EngineThreadSlot* tslot, int32_t slot, bool defer_for_step) noexcept {
-  if (slot < 0 || slot >= 1024) return;
+  if (slot < 0 || static_cast<uint32_t>(slot) >= kA64TotalUnwindSlots) return;
   if (defer_for_step && tslot != nullptr) {
     flush_deferred_a64_unwind_slot(tslot);
     tslot->deferred_a64_unwind_slot_plus1 = static_cast<uint32_t>(slot) + 1U;
@@ -199,19 +200,21 @@ void free_a64_unwind_slot(EngineThreadSlot* tslot, int32_t slot, bool defer_for_
 [[nodiscard]] uintptr_t alloc_a64_unwind_exit(EngineThreadSlot* tslot, bool is_listener,
                                               uintptr_t caller_lr, int32_t* slot_out) noexcept {
   flush_deferred_a64_unwind_slot(tslot);
-  const uint32_t first_word = is_listener ? 8U : 0U;
-  for (uint32_t w = first_word; w != first_word + 8U; ++w) {
-    uint64_t cur = g_a64_unwind_bits[w].load(std::memory_order_relaxed);
-    while (~cur != 0ULL) {
-      const unsigned bit = static_cast<unsigned>(__builtin_ctzll(~cur));
-      const uint64_t mask = uint64_t{1} << bit;
-      if (g_a64_unwind_bits[w].compare_exchange_weak(cur, cur | mask, std::memory_order_acq_rel,
-                                                     std::memory_order_relaxed)) {
-        const uint32_t idx = (w * 64U) + bit;
-        yukiihook_a64_unwind_lr[idx] = caller_lr;
-        *slot_out = static_cast<int32_t>(idx);
-        return reinterpret_cast<uintptr_t>(yukiihook_a64_unwind_slots_base) +
-               (static_cast<uintptr_t>(idx) * 16U) + 8U;
+  const uint32_t first_word = is_listener ? kA64ProxyUnwindBitWords : 0U;
+  if (first_word < kA64UnwindBitWords) {
+    for (uint32_t w = first_word; w != first_word + kA64ProxyUnwindBitWords; ++w) {
+      uint64_t cur = g_a64_unwind_bits[w].load(std::memory_order_relaxed);
+      while (~cur != 0ULL) {
+        const unsigned bit = static_cast<unsigned>(__builtin_ctzll(~cur));
+        const uint64_t mask = uint64_t{1} << bit;
+        if (g_a64_unwind_bits[w].compare_exchange_weak(cur, cur | mask, std::memory_order_acq_rel,
+                                                       std::memory_order_relaxed)) {
+          const uint32_t idx = (w * 64U) + bit;
+          yukiihook_a64_unwind_lr[idx] = caller_lr;
+          *slot_out = static_cast<int32_t>(idx);
+          return reinterpret_cast<uintptr_t>(yukiihook_a64_unwind_slots_base) +
+                 (static_cast<uintptr_t>(idx) * 16U) + 8U;
+        }
       }
     }
   }
@@ -227,6 +230,7 @@ void free_a64_unwind_slot(EngineThreadSlot* tslot, int32_t slot, bool defer_for_
 #endif
 
 #if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ENABLE_LISTENER || YUKIIHOOK_ENABLE_INSTRUMENT
 void push_active_dispatch(EngineThreadSlot* tslot, uintptr_t frame_sp, InstrumentRecord* inst_rec,
                           ListenerTargetHub* enter_only_hub, uintptr_t leave_entry_sp,
                           uintptr_t leave_caller_lr, ListenerCallSlot* leave_overflow_slots,
@@ -342,12 +346,15 @@ void pop_active_dispatch(EngineThreadSlot* tslot) noexcept {
     tslot->dispatch_stack.depth = next_d;
   }
 }
+#endif  // YUKIIHOOK_ENABLE_LISTENER || YUKIIHOOK_ENABLE_INSTRUMENT
 
 [[nodiscard]] uintptr_t unwrap_genuine_caller_lr(const EngineThreadSlot& tslot, uintptr_t entry_sp,
                                                  uintptr_t candidate_lr,
                                                  uint64_t max_seq) noexcept {
   uint64_t proxy_seen = 0ULL;
+#if YUKIIHOOK_ENABLE_LISTENER
   uint32_t listener_seen = 0U;
+#endif
   uint64_t cur_max_seq = max_seq;
   uintptr_t cur = candidate_lr;
 #if defined(__aarch64__)
@@ -387,6 +394,7 @@ void pop_active_dispatch(EngineThreadSlot* tslot) noexcept {
       }
     }
     if (unwrapped) continue;
+#if YUKIIHOOK_ENABLE_LISTENER
     for (uint32_t i = tslot.listener_stack.depth; i != 0U; --i) {
       const uint32_t idx = i - 1U;
       if (idx >= 32U || (listener_seen & (uint32_t{1} << idx)) != 0U) continue;
@@ -402,6 +410,7 @@ void pop_active_dispatch(EngineThreadSlot* tslot) noexcept {
       }
     }
     if (unwrapped) continue;
+#endif
 #if defined(__aarch64__)
     const bool in_asm_dispatch =
         asm_begin < asm_end && clean_cur >= asm_begin && clean_cur < asm_end;
@@ -409,7 +418,6 @@ void pop_active_dispatch(EngineThreadSlot* tslot) noexcept {
       const bool in_pgcs = pgcs_begin < pgcs_end && clean_cur >= pgcs_begin && clean_cur < pgcs_end;
       const bool in_lgcs = lgcs_begin < lgcs_end && clean_cur >= lgcs_begin && clean_cur < lgcs_end;
       const bool allow_proxy = in_pgcs || !in_lgcs;
-      const bool allow_listener = in_lgcs || !in_pgcs;
       bool best_is_listener = false;
       uint32_t best_idx = 0U;
       uintptr_t best_dist = UINTPTR_MAX;
@@ -433,6 +441,8 @@ void pop_active_dispatch(EngineThreadSlot* tslot) noexcept {
           }
         }
       }
+#if YUKIIHOOK_ENABLE_LISTENER
+      const bool allow_listener = in_lgcs || !in_pgcs;
       if (allow_listener) {
         for (uint32_t i = tslot.listener_stack.depth; i != 0U; --i) {
           const uint32_t idx = i - 1U;
@@ -451,12 +461,17 @@ void pop_active_dispatch(EngineThreadSlot* tslot) noexcept {
           }
         }
       }
+#endif
       if (have_best) {
         if (best_seq != 0ULL) cur_max_seq = best_seq;
+#if YUKIIHOOK_ENABLE_LISTENER
         if (best_is_listener) {
           listener_seen |= (uint32_t{1} << best_idx);
           cur = tslot.listener_stack.frames[best_idx].caller_lr;
-        } else {
+        } else
+#endif
+        {
+          (void)best_is_listener;
           proxy_seen |= (uint64_t{1} << best_idx);
           cur = tslot.proxy_stack.frames[best_idx].caller_lr;
         }
@@ -508,6 +523,7 @@ void wait_for_proxy_callbacks(ProxyRecord* rec) noexcept {
 }
 
 void wait_for_instrument_callbacks(InstrumentRecord* rec) noexcept {
+#if YUKIIHOOK_ENABLE_INSTRUMENT
   if (rec == nullptr) return;
   prune_current_thread_unwound_frames();
   uint32_t self_calls = 0U;
@@ -523,6 +539,9 @@ void wait_for_instrument_callbacks(InstrumentRecord* rec) noexcept {
     }
   }
   wait_for_active_count_below(rec->active_calls, self_calls);
+#else
+  (void)rec;
+#endif
 }
 
 void wait_for_chain_pin_callbacks(ChainActivePin* pin) noexcept {
@@ -534,6 +553,7 @@ void wait_for_chain_pin_callbacks(ChainActivePin* pin) noexcept {
       const ProxyRecord* pr = tslot->proxy_stack.frames[i].record;
       if (pr != nullptr && pr->chain_pin == pin) ++self_calls;
     }
+#if YUKIIHOOK_ENABLE_LISTENER
     for (uint32_t i = 0U; i < tslot->listener_stack.depth && i < 32U; ++i) {
       const ListenerTargetHub* hub = tslot->listener_stack.frames[i].hub;
       if (hub != nullptr && hub->chain_pin == pin) ++self_calls;
@@ -549,11 +569,13 @@ void wait_for_chain_pin_callbacks(ChainActivePin* pin) noexcept {
         if (hub != nullptr && hub->chain_pin == pin) ++self_calls;
       }
     }
+#endif
   }
   wait_for_active_count_below(pin->active_calls, self_calls);
 }
 
 void wait_for_listener_callbacks(yukiihook_c_listener* node) noexcept {
+#if YUKIIHOOK_ENABLE_LISTENER
   if (node == nullptr) return;
   prune_current_thread_unwound_frames();
   uint32_t self_calls = listener_count_tls_fallback_callbacks(node);
@@ -568,6 +590,9 @@ void wait_for_listener_callbacks(yukiihook_c_listener* node) noexcept {
     }
   }
   wait_for_active_count_below(node->active_callbacks, self_calls, true);
+#else
+  (void)node;
+#endif
 }
 
 [[nodiscard]] bool alloc_dispatch_stub(void* record_or_hub, void* dispatch_fn, void** stub_out,
@@ -741,9 +766,17 @@ YukiihookDispatchEnterResult proxy_enter_a64_impl(void* raw_record, uintptr_t ca
   EngineThreadSlot* tslot = get_or_alloc_thread_slot();
   if (tslot != nullptr) {
     (void)caller_fp;
-    if (tslot->proxy_stack.depth != 0U || tslot->listener_stack.depth != 0U ||
-        tslot->dispatch_stack.depth != 0U || tslot->dispatch_stack.overflow_top != nullptr ||
-        tslot->active_inv_stack.depth != 0U || tslot->active_inv_stack.overflow_top != nullptr) {
+    bool has_any_shadow = (tslot->proxy_stack.depth != 0U);
+#if YUKIIHOOK_ENABLE_LISTENER
+    has_any_shadow = has_any_shadow || tslot->listener_stack.depth != 0U ||
+                     tslot->active_inv_stack.depth != 0U ||
+                     tslot->active_inv_stack.overflow_top != nullptr;
+#endif
+#if YUKIIHOOK_ENABLE_LISTENER || YUKIIHOOK_ENABLE_INSTRUMENT
+    has_any_shadow = has_any_shadow || tslot->dispatch_stack.depth != 0U ||
+                     tslot->dispatch_stack.overflow_top != nullptr;
+#endif
+    if (has_any_shadow) {
       prune_current_thread_unwound_frames();
     } else if (tslot->bypassed_thunk_target != 0U) {
       prune_unwound_dispatch_frames(*tslot, entry_sp);
@@ -1547,7 +1580,12 @@ __attribute__((visibility("hidden"),
 #if defined(__aarch64__)
   if (owner_slot == tslot && tslot != nullptr) {
     free_a64_unwind_slot(tslot, frame.unwind_slot, false);
-    if (tslot->proxy_stack.depth == 0U && tslot->listener_stack.depth == 0U) {
+#if YUKIIHOOK_ENABLE_LISTENER
+    if (tslot->proxy_stack.depth == 0U && tslot->listener_stack.depth == 0U)
+#else
+    if (tslot->proxy_stack.depth == 0U)
+#endif
+    {
       flush_deferred_a64_unwind_slot(tslot);
     }
   } else {
@@ -1608,12 +1646,16 @@ yukiihook_instrument_invoke(void* raw_record, yukiihook_c_register_context* ctx)
     const uintptr_t target_fp = static_cast<uintptr_t>(ctx->regs.arm64.fp);
     const uintptr_t target_lr = static_cast<uintptr_t>(ctx->regs.arm64.lr);
     prune_unwound_proxy_frames(*tslot, target_sp, orig_addr, target_fp, target_lr, true, ctx);
+#if YUKIIHOOK_ENABLE_LISTENER
     prune_unwound_listener_frames(*tslot, target_sp, orig_addr, target_fp, target_lr, true, ctx);
+#endif
 #elif defined(__arm__)
     const uintptr_t target_sp = static_cast<uintptr_t>(ctx->regs.arm32.sp);
     const uintptr_t target_lr = static_cast<uintptr_t>(ctx->regs.arm32.lr);
     prune_unwound_proxy_frames(*tslot, target_sp, target_lr);
+#if YUKIIHOOK_ENABLE_LISTENER
     prune_unwound_listener_frames(*tslot, target_sp, target_lr);
+#endif
 #endif
   }
   bool reentered = false;

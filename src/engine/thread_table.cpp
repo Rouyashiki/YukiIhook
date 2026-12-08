@@ -4,7 +4,9 @@
 #include <pthread.h>
 
 #include "engine/internal_state.hpp"
+#if YUKIIHOOK_ENABLE_DWARF_SHADOW_UNWIND
 #include "internal/backtracer.hpp"
+#endif
 #include "internal/fork_guard.hpp"
 #include "internal/zero_tls.hpp"
 
@@ -29,11 +31,19 @@ struct FastThreadSlotCacheEntry {
   std::atomic<pid_t> tid{0};
   std::atomic<uint32_t> verify_tick{0U};
 };
+#if YUKIIHOOK_PROFILE_LITE
+constexpr size_t kFastSlotCacheCap = 32U;
+#else
 constexpr size_t kFastSlotCacheCap = 128U;
+#endif
 FastThreadSlotCacheEntry g_fast_slot_cache[kFastSlotCacheCap]{};
 
 struct InitializingTidTable {
+#if YUKIIHOOK_PROFILE_LITE
+  static constexpr size_t kCap = 16U;
+#else
   static constexpr size_t kCap = 64U;
+#endif
   std::atomic<pid_t> tids[kCap]{};
 
   [[nodiscard]] bool contains(pid_t self) const noexcept {
@@ -197,7 +207,11 @@ struct ScopedTlsProbeGuard {
 };
 
 #if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_PROFILE_LITE
+constexpr size_t kErrnoProbeCap = 64U;
+#else
 constexpr size_t kErrnoProbeCap = 256U;
+#endif
 std::atomic<uint32_t> g_errno_probe_active_count{0U};
 std::atomic<uintptr_t> g_errno_probe_active_keys[kErrnoProbeCap]{};
 
@@ -334,9 +348,13 @@ inline void clear_all_fast_slot_caches() noexcept {
 }
 #if defined(__aarch64__) || defined(__arm__)
 void* g_post_fork_dead_listener_overflows = nullptr;
+#if YUKIIHOOK_ENABLE_LISTENER || YUKIIHOOK_ENABLE_INSTRUMENT
 ActiveDispatchOverflowChunk* g_post_fork_dead_dispatch_chunks = nullptr;
 #endif
+#endif
+#if YUKIIHOOK_ENABLE_LISTENER
 ActiveInvocationOverflowNode* g_post_fork_dead_inv_overflows = nullptr;
+#endif
 SuspendedTxOverflowNode* g_post_fork_dead_suspended_tx_overflows = nullptr;
 
 [[nodiscard]] uint64_t query_tid_starttime(pid_t pid, pid_t tid) noexcept {
@@ -398,7 +416,8 @@ SuspendedTxOverflowNode* g_post_fork_dead_suspended_tx_overflows = nullptr;
   return cur_start != 0ULL && cur_start != recorded;
 }
 
-#if defined(__aarch64__) || defined(__arm__)
+#if (defined(__aarch64__) || defined(__arm__)) && \
+    (YUKIIHOOK_ENABLE_LISTENER || YUKIIHOOK_ENABLE_INSTRUMENT)
 inline void release_dispatch_frame_pins(const ActiveDispatchFrame& d) noexcept {
   if (d.inst_rec != nullptr) {
     d.inst_rec->active_calls.fetch_sub(1U, std::memory_order_release);
@@ -430,7 +449,9 @@ inline void defer_dispatch_frame_heaps(ActiveDispatchFrame& d, DeferFn&& defer_f
 
 inline void reset_slot_runtime_fields(EngineThreadSlot& slot) noexcept {
   slot.hook_ctx = {};
+#if YUKIIHOOK_ENABLE_LISTENER
   slot.active_inv_stack.depth = 0U;
+#endif
   slot.ignore_depth = 0U;
   slot.active_dispatch_depth = 0U;
   slot.stack_vma_lo = 0U;
@@ -477,6 +498,7 @@ inline void reset_slot_runtime_fields(EngineThreadSlot& slot) noexcept {
   if (void* p_ext = slot.proxy_stack.detach_ext_raw()) {
     arena::free_bytes(p_ext);
   }
+#if YUKIIHOOK_ENABLE_LISTENER
   while (slot.listener_stack.depth != 0U) {
     ListenerShadowFrame frame = slot.listener_stack.frames[--slot.listener_stack.depth];
     slot.listener_stack.frames[slot.listener_stack.depth].overflow_slots = nullptr;
@@ -495,6 +517,8 @@ inline void reset_slot_runtime_fields(EngineThreadSlot& slot) noexcept {
   if (void* l_ext = slot.listener_stack.detach_ext_raw()) {
     arena::free_bytes(l_ext);
   }
+#endif
+#if YUKIIHOOK_ENABLE_LISTENER || YUKIIHOOK_ENABLE_INSTRUMENT
   while (ActiveDispatchOverflowChunk* top = slot.dispatch_stack.overflow_top) {
     while (top->count != 0U) {
       const ActiveDispatchFrame d = top->frames[--top->count];
@@ -511,6 +535,7 @@ inline void reset_slot_runtime_fields(EngineThreadSlot& slot) noexcept {
   }
   slot.dispatch_stack.pushed_depth = 0U;
   slot.dispatch_stack.failed_push_count = 0U;
+#endif
 #endif
   TxBatchList::Chunk* c = nullptr;
   {
@@ -562,6 +587,7 @@ inline void reset_slot_runtime_fields(EngineThreadSlot& slot) noexcept {
     }
   }
   slot.tls_key_bound.store(false, std::memory_order_release);
+#if YUKIIHOOK_ENABLE_LISTENER
   while (ActiveInvocationOverflowNode* ov = slot.active_inv_stack.overflow_top) {
     slot.active_inv_stack.overflow_top = ov->prev;
     if (ov->frame.listener_node != nullptr) {
@@ -578,6 +604,7 @@ inline void reset_slot_runtime_fields(EngineThreadSlot& slot) noexcept {
       inv_f.listener_node->active_callbacks.fetch_sub(1U, std::memory_order_release);
     }
   }
+#endif
   slot.errno_access_depth.store(0U, std::memory_order_relaxed);
   slot.shadow_mut_tid.store(0, std::memory_order_release);
   reset_slot_runtime_fields(slot);
@@ -859,7 +886,9 @@ int32_t trim_thread_table_if_idle(bool can_reclaim_idle) noexcept {
       return false;
     }
     if (slot.committing_tx_head != nullptr || slot.active_dispatch_depth != 0U ||
+#if YUKIIHOOK_ENABLE_LISTENER
         slot.active_inv_stack.depth != 0U || slot.active_inv_stack.overflow_top != nullptr ||
+#endif
         slot.errno_access_depth.load(std::memory_order_acquire) != 0U ||
         slot.shadow_mut_tid.load(std::memory_order_acquire) != 0) {
       *err_out = YUKIIHOOK_C_CONCURRENT_UNSAFE;
@@ -871,17 +900,25 @@ int32_t trim_thread_table_if_idle(bool can_reclaim_idle) noexcept {
     }
 #endif
 #if defined(__aarch64__) || defined(__arm__)
-    if (slot.proxy_stack.depth != 0U || slot.listener_stack.depth != 0U ||
-        slot.dispatch_stack.depth != 0U || slot.dispatch_stack.overflow_top != nullptr) {
+    if (slot.proxy_stack.depth != 0U
+#if YUKIIHOOK_ENABLE_LISTENER
+        || slot.listener_stack.depth != 0U
+#endif
+#if YUKIIHOOK_ENABLE_LISTENER || YUKIIHOOK_ENABLE_INSTRUMENT
+        || slot.dispatch_stack.depth != 0U || slot.dispatch_stack.overflow_top != nullptr
+#endif
+    ) {
       *err_out = YUKIIHOOK_C_CONCURRENT_UNSAFE;
       return false;
     }
     if (void* p_ext = slot.proxy_stack.detach_ext_raw()) {
       arena::free_bytes(p_ext);
     }
+#if YUKIIHOOK_ENABLE_LISTENER
     if (void* l_ext = slot.listener_stack.detach_ext_raw()) {
       arena::free_bytes(l_ext);
     }
+#endif
 #endif
     return true;
   };
@@ -1019,14 +1056,22 @@ int32_t trim_thread_table_if_idle(bool can_reclaim_idle) noexcept {
   const uintptr_t slot_tp = slot.owner_tp.load(std::memory_order_acquire);
   bool matches_forking_thread = (tp != 0U && slot_tp == tp);
 #if defined(__aarch64__) || defined(__arm__)
-  if (!matches_forking_thread && tp == 0U &&
-      (slot.proxy_stack.depth != 0U || slot.listener_stack.depth != 0U)) {
+#if YUKIIHOOK_ENABLE_LISTENER
+  const bool has_fork_shadow = slot.proxy_stack.depth != 0U || slot.listener_stack.depth != 0U;
+#else
+  const bool has_fork_shadow = slot.proxy_stack.depth != 0U;
+#endif
+  if (!matches_forking_thread && tp == 0U && has_fork_shadow) {
     const uintptr_t cur_sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
     bounds_detail::ParsedVma vma{};
     if (cur_sp != 0U && bounds_detail::query_covering_vma(cur_sp, &vma)) {
+#if YUKIIHOOK_ENABLE_LISTENER
       const uintptr_t ref_sp = slot.proxy_stack.depth != 0U
                                    ? slot.proxy_stack.frames[0].entry_sp
                                    : slot.listener_stack.frames[0].entry_sp;
+#else
+      const uintptr_t ref_sp = slot.proxy_stack.frames[0].entry_sp;
+#endif
       if (ref_sp >= vma.begin && ref_sp <= vma.end) matches_forking_thread = true;
     }
   }
@@ -1342,7 +1387,11 @@ void engine_unlock_after_fork_parent() noexcept {
   if (tslot == nullptr) return true;
   if (tslot->active_dispatch_depth != 0U) return false;
 #if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ENABLE_LISTENER
   if (tslot->proxy_stack.depth != 0U || tslot->listener_stack.depth != 0U) return false;
+#else
+  if (tslot->proxy_stack.depth != 0U) return false;
+#endif
 #endif
   return true;
 }
@@ -1441,6 +1490,7 @@ void engine_unlock_after_fork_parent() noexcept {
 }
 
 #if defined(__aarch64__)
+#if YUKIIHOOK_ENABLE_DWARF_SHADOW_UNWIND
 [[nodiscard]] bool step_a64_eh_frame_cached(
     backtracer::detail::UnwindModuleTable& cached_tbl, uintptr_t lookup_pc, bool cur_is_exact_pc,
     bool avoid_dl_iterate, uint64_t (&regs)[backtracer::detail::DwarfState::kMaxRegs],
@@ -1478,6 +1528,7 @@ void engine_unlock_after_fork_parent() noexcept {
   }
   return false;
 }
+#endif
 
 [[nodiscard]] __attribute__((noinline)) bool a64_shadow_frame_still_on_stack(
     const EngineThreadSlot& tslot, uintptr_t target_sp, uintptr_t target_override_lr,
@@ -1490,7 +1541,8 @@ void engine_unlock_after_fork_parent() noexcept {
   if (start_pc == 0U || start_sp == 0U) return true;
   raw_sys::ScopedMteTagCheckOverride mte_tco;
 
-  uint64_t regs[backtracer::detail::DwarfState::kMaxRegs]{};
+  constexpr size_t kA64ShadowRegs = 35U;
+  uint64_t regs[kA64ShadowRegs]{};
   if (opt_ctx != nullptr && opt_ctx->arch == YUKIIHOOK_C_ARCH_ARM64) {
     for (size_t i = 0U; i < 29U; ++i) regs[i] = opt_ctx->regs.arm64.x[i];
   }
@@ -1503,35 +1555,43 @@ void engine_unlock_after_fork_parent() noexcept {
   const uintptr_t asm_end =
       reinterpret_cast<uintptr_t>(&yukiihook_asm_dispatch_end) & ~uintptr_t{1};
   const uintptr_t slots_base = reinterpret_cast<uintptr_t>(yukiihook_a64_unwind_slots_base);
-#if YUKIIHOOK_ENABLE_LISTENER
-  constexpr uintptr_t kA64UnwindSlotCount = 1024U;
-#else
-  constexpr uintptr_t kA64UnwindSlotCount = 512U;
-#endif
-  const uintptr_t slots_end = slots_base + (kA64UnwindSlotCount * 16U);
+  const uintptr_t slots_end = slots_base + (static_cast<uintptr_t>(kA64TotalUnwindSlots) * 16U);
   const uintptr_t p_exit =
       strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(yukiihook_proxy_exit_a64));
+  const uintptr_t pgcs_begin =
+      strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(&yukiihook_proxy_dispatch_gcs_a64)) &
+      ~uintptr_t{1};
+  const uintptr_t pgcs_end =
+      strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(&yukiihook_proxy_dispatch_gcs_a64_end)) &
+      ~uintptr_t{1};
 #if YUKIIHOOK_ENABLE_LISTENER
   const uintptr_t l_exit =
       strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(yukiihook_listener_exit_a64));
-#else
-  const uintptr_t l_exit = 0U;
+  const uintptr_t lgcs_begin =
+      strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(&yukiihook_listener_dispatch_gcs_a64)) &
+      ~uintptr_t{1};
+  const uintptr_t lgcs_end =
+      strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(&yukiihook_listener_dispatch_gcs_a64_end)) &
+      ~uintptr_t{1};
+  uint32_t listener_consumed = 0U;
 #endif
   uint64_t proxy_consumed = 0ULL;
-  uint32_t listener_consumed = 0U;
+#if YUKIIHOOK_ENABLE_DWARF_SHADOW_UNWIND
   const bool avoid_dl_iterate = force_no_dl_iterate || symbol_monitor_active_on_current_thread() ||
                                 current_thread_on_altstack() ||
                                 arena::is_locked_by_current_thread() ||
                                 image_provider_detail::current_thread_in_provider();
-
   backtracer::detail::UnwindModuleTable cached_tbl{};
+#else
+  (void)force_no_dl_iterate;
+#endif
   uintptr_t cur_pc = strip_pac_insn_ptr(start_pc);
   bool cur_is_exact_pc = start_is_exact_pc;
   bool sp_may_underestimate = false;
 
   for (size_t step = 0U; step < 96U && cur_pc != 0U; ++step) {
-    const uintptr_t cur_sp = static_cast<uintptr_t>(regs[31]);
-    const uintptr_t cur_fp = static_cast<uintptr_t>(regs[29]);
+    uintptr_t cur_sp = static_cast<uintptr_t>(regs[31]);
+    uintptr_t cur_fp = static_cast<uintptr_t>(regs[29]);
 
     if (target_gcs_fp != 0U) {
       if ((cur_fp == target_gcs_fp || cur_sp == target_gcs_fp ||
@@ -1586,6 +1646,34 @@ void engine_unlock_after_fork_parent() noexcept {
         if (!matched) return true;
         continue;
       }
+      if (sp_may_underestimate && pgcs_begin < pgcs_end && cur_pc >= pgcs_begin &&
+          cur_pc < pgcs_end) {
+        bool matched = false;
+        for (uint32_t i = tslot.proxy_stack.depth; i != 0U; --i) {
+          const uint32_t idx = i - 1U;
+          if (idx >= 64U || (proxy_consumed & (uint64_t{1} << idx)) != 0ULL) continue;
+          const ProxyShadowFrame& pf = tslot.proxy_stack.frames[idx];
+          if (pf.override_lr != 0U || pf.gcs_frame_fp == 0U || cur_sp > pf.gcs_frame_fp) continue;
+          uintptr_t saved_fp = 0U;
+          if (sig_guard::safe_read_bytes(pf.gcs_frame_fp, &saved_fp, sizeof(saved_fp)) &&
+              saved_fp != cur_fp) {
+            continue;
+          }
+          if (pf.gcs_frame_fp == target_gcs_fp) return true;
+          proxy_consumed |= (uint64_t{1} << idx);
+          cur_fp = pf.caller_fp;
+          cur_sp = pf.entry_sp;
+          regs[29] = static_cast<uint64_t>(cur_fp);
+          regs[31] = static_cast<uint64_t>(cur_sp);
+          cur_pc = strip_pac_insn_ptr(pf.caller_lr);
+          sp_may_underestimate = false;
+          matched = true;
+          break;
+        }
+        if (!matched) return true;
+        continue;
+      }
+#if YUKIIHOOK_ENABLE_LISTENER
       if (cur_pc == l_exit || cur_pc + 4U == l_exit) {
         bool matched = false;
         for (uint32_t i = tslot.listener_stack.depth; i != 0U; --i) {
@@ -1603,6 +1691,35 @@ void engine_unlock_after_fork_parent() noexcept {
         if (!matched) return true;
         continue;
       }
+      if (sp_may_underestimate && lgcs_begin < lgcs_end && cur_pc >= lgcs_begin &&
+          cur_pc < lgcs_end) {
+        bool matched = false;
+        for (uint32_t i = tslot.listener_stack.depth; i != 0U; --i) {
+          const uint32_t idx = i - 1U;
+          if (idx >= 32U || (listener_consumed & (uint32_t{1} << idx)) != 0U) continue;
+          const ListenerShadowFrame& lf = tslot.listener_stack.frames[idx];
+          if (lf.override_lr != 0U || lf.gcs_frame_fp == 0U || cur_sp > lf.gcs_frame_fp) continue;
+          uintptr_t saved_fp = 0U;
+          if (cur_fp != lf.gcs_frame_fp &&
+              sig_guard::safe_read_bytes(lf.gcs_frame_fp, &saved_fp, sizeof(saved_fp)) &&
+              saved_fp != cur_fp) {
+            continue;
+          }
+          if (lf.gcs_frame_fp == target_gcs_fp) return true;
+          listener_consumed |= (uint32_t{1} << idx);
+          cur_fp = lf.caller_fp;
+          cur_sp = lf.entry_sp;
+          regs[29] = static_cast<uint64_t>(cur_fp);
+          regs[31] = static_cast<uint64_t>(cur_sp);
+          cur_pc = strip_pac_insn_ptr(lf.caller_lr);
+          sp_may_underestimate = false;
+          matched = true;
+          break;
+        }
+        if (!matched) return true;
+        continue;
+      }
+#endif
       break;
     }
 
@@ -1612,6 +1729,11 @@ void engine_unlock_after_fork_parent() noexcept {
       return true;
     }
 
+    uintptr_t next_raw_pc = 0U;
+    bool stepped = false;
+    bool sig_frame = false;
+
+#if YUKIIHOOK_ENABLE_DWARF_SHADOW_UNWIND
     uintptr_t lookup_base = cur_pc;
     uintptr_t orig_pc = 0U;
     if (translate_trampoline_pc_for_unwind(cur_pc, &orig_pc) && orig_pc != 0U) {
@@ -1619,23 +1741,19 @@ void engine_unlock_after_fork_parent() noexcept {
     }
     const uintptr_t lookup_pc =
         cur_is_exact_pc ? (lookup_base & ~uintptr_t{3}) : ((lookup_base & ~uintptr_t{3}) - 1U);
-
-    uintptr_t next_raw_pc = 0U;
-    bool stepped = false;
     bool reached_end = false;
-    bool sig_frame = false;
-
     if (step_a64_eh_frame_cached(cached_tbl, lookup_pc, cur_is_exact_pc, avoid_dl_iterate, regs,
                                  cur_sp, 0U, &next_raw_pc, &reached_end, &sig_frame)) {
       sp_may_underestimate = false;
       stepped = true;
     }
     if (reached_end) return target_cpp_fp == 0U && cur_sp < target_sp;
+#endif
 
     if (!stepped) {
       if (cur_is_exact_pc) {
         uintptr_t fp_saved_lr = 0U;
-        const bool fp_valid = cur_fp != 0U && (cur_fp & 7U) == 0U &&
+        const bool fp_valid = cur_fp != 0U && (cur_fp & 7U) == 0U && cur_fp <= UINTPTR_MAX - 16U &&
                               sig_guard::safe_read_bytes(cur_fp + 8U, &fp_saved_lr, 8U);
         const uintptr_t live_lr = strip_pac_insn_ptr(static_cast<uintptr_t>(regs[30]));
         if (live_lr != 0U && (!fp_valid || strip_pac_insn_ptr(fp_saved_lr) != live_lr)) {
@@ -1646,7 +1764,7 @@ void engine_unlock_after_fork_parent() noexcept {
         }
       }
       if (!stepped) {
-        if (cur_fp == 0U || (cur_fp & 7U) != 0U || cur_fp < cur_sp ||
+        if (cur_fp == 0U || (cur_fp & 7U) != 0U || cur_fp > UINTPTR_MAX - 16U || cur_fp < cur_sp ||
             cur_fp - cur_sp > (uintptr_t{1U} << 20U)) {
           return true;
         }
@@ -1675,6 +1793,7 @@ void engine_unlock_after_fork_parent() noexcept {
   return true;
 }
 #elif defined(__arm__)
+#if YUKIIHOOK_ENABLE_DWARF_SHADOW_UNWIND
 [[nodiscard]] bool step_a32_unwind_cached(backtracer::detail::UnwindModuleTable& cached_tbl,
                                           uintptr_t lookup_pc, bool cur_is_exact_pc,
                                           bool avoid_dl_iterate, uint32_t (&regs)[16],
@@ -1739,6 +1858,12 @@ void engine_unlock_after_fork_parent() noexcept {
   }
   return false;
 }
+#endif
+
+[[nodiscard]] bool arm32_shadow_frame_still_live(const EngineThreadSlot& tslot,
+                                                 uintptr_t frame_entry_sp, uintptr_t override_lr,
+                                                 uintptr_t current_entry_sp,
+                                                 uintptr_t current_caller_lr) noexcept;
 
 [[nodiscard]] bool a32_shadow_frame_still_on_stack(const EngineThreadSlot& tslot,
                                                    uintptr_t target_sp,
@@ -1763,12 +1888,14 @@ void engine_unlock_after_fork_parent() noexcept {
   const uintptr_t p_exit = reinterpret_cast<uintptr_t>(yukiihook_proxy_exit_a32) & ~uintptr_t{1};
 #if YUKIIHOOK_ENABLE_LISTENER
   const uintptr_t l_exit = reinterpret_cast<uintptr_t>(yukiihook_listener_exit_a32) & ~uintptr_t{1};
-#else
-  const uintptr_t l_exit = 0U;
+  uint32_t listener_consumed = 0U;
 #endif
   uint64_t proxy_consumed = 0ULL;
-  uint32_t listener_consumed = 0U;
+#if YUKIIHOOK_ENABLE_DWARF_SHADOW_UNWIND
   backtracer::detail::UnwindModuleTable cached_tbl{};
+#else
+  bool cur_thumb = (uc->uc_mcontext.arm_cpsr & 0x20U) != 0U || (regs[15] & 1U) != 0U;
+#endif
   uintptr_t cur_pc = static_cast<uintptr_t>(regs[15]) & ~uintptr_t{1};
   bool cur_is_exact_pc = true;
 
@@ -1795,6 +1922,9 @@ void engine_unlock_after_fork_parent() noexcept {
           if (pf.entry_sp == cur_sp && (pf.override_lr & ~uintptr_t{1}) == p_exit) {
             proxy_consumed |= (uint64_t{1} << idx);
             cur_pc = pf.caller_lr & ~uintptr_t{1};
+#if !YUKIIHOOK_ENABLE_DWARF_SHADOW_UNWIND
+            cur_thumb = (pf.caller_lr & 1U) != 0U;
+#endif
             matched = true;
             break;
           }
@@ -1802,6 +1932,7 @@ void engine_unlock_after_fork_parent() noexcept {
         if (!matched) return true;
         continue;
       }
+#if YUKIIHOOK_ENABLE_LISTENER
       if (l_exit != 0U && cur_pc == l_exit) {
         bool matched = false;
         for (uint32_t i = tslot.listener_stack.depth; i != 0U; --i) {
@@ -1811,6 +1942,9 @@ void engine_unlock_after_fork_parent() noexcept {
           if (lf.entry_sp == cur_sp && (lf.override_lr & ~uintptr_t{1}) == l_exit) {
             listener_consumed |= (uint32_t{1} << idx);
             cur_pc = lf.caller_lr & ~uintptr_t{1};
+#if !YUKIIHOOK_ENABLE_DWARF_SHADOW_UNWIND
+            cur_thumb = (lf.caller_lr & 1U) != 0U;
+#endif
             matched = true;
             break;
           }
@@ -1818,6 +1952,7 @@ void engine_unlock_after_fork_parent() noexcept {
         if (!matched) return true;
         continue;
       }
+#endif
       break;
     }
 
@@ -1826,17 +1961,17 @@ void engine_unlock_after_fork_parent() noexcept {
       return true;
     }
 
+    uintptr_t next_raw_pc = 0U;
+    bool stepped = false;
+    bool sig_frame = false;
+#if YUKIIHOOK_ENABLE_DWARF_SHADOW_UNWIND
     uintptr_t lookup_base = cur_pc;
     uintptr_t orig_pc = 0U;
     if (translate_trampoline_pc_for_unwind(cur_pc, &orig_pc) && orig_pc != 0U) {
       lookup_base = orig_pc & ~uintptr_t{1};
     }
     const uintptr_t lookup_pc = cur_is_exact_pc ? lookup_base : (lookup_base - 1U);
-
-    uintptr_t next_raw_pc = 0U;
-    bool stepped = false;
     bool reached_end = false;
-    bool sig_frame = false;
     bool cantunwind = false;
     stepped = step_a32_unwind_cached(cached_tbl, lookup_pc, cur_is_exact_pc, true, regs, cur_sp, 0U,
                                      &next_raw_pc, &reached_end, &cantunwind, &sig_frame);
@@ -1846,7 +1981,39 @@ void engine_unlock_after_fork_parent() noexcept {
       regs[14] = 0U;
       stepped = true;
     }
+#else
+    if (target_cpp_fp == 0U) {
+      return arm32_shadow_frame_still_live(tslot, target_sp, target_override_lr, cur_sp,
+                                           static_cast<uintptr_t>(regs[14]));
+    }
+    const uint32_t primary_fp = cur_thumb ? regs[7] : regs[11];
+    uint32_t pair[2]{};
+    const bool fp_valid =
+        primary_fp != 0U && (primary_fp & 3U) == 0U && primary_fp <= UINT32_MAX - 8U &&
+        primary_fp >= cur_sp && primary_fp - cur_sp <= (1U << 20U) &&
+        sig_guard::safe_read_bytes(primary_fp, pair, sizeof(pair)) &&
+        !(pair[1] == 0U && pair[0] != 0U) &&
+        (pair[0] == 0U ||
+         ((pair[0] & 3U) == 0U && pair[0] > primary_fp && pair[0] - primary_fp <= (1U << 20U)));
+    if (cur_is_exact_pc && regs[14] != 0U &&
+        (!fp_valid || (pair[1] & ~uint32_t{1U}) != (regs[14] & ~uint32_t{1U}))) {
+      if (((regs[14] & 1U) != 0U) != cur_thumb) return true;
+      next_raw_pc = static_cast<uintptr_t>(regs[14]);
+      regs[14] = 0U;
+      stepped = true;
+    } else if (fp_valid) {
+      if (pair[1] == 0U) return false;
+      if (((pair[1] & 1U) != 0U) != cur_thumb) return true;
+      next_raw_pc = static_cast<uintptr_t>(pair[1]);
+      regs[cur_thumb ? 7 : 11] = pair[0];
+      regs[13] = primary_fp + 8U;
+      stepped = true;
+    }
+#endif
     if (!stepped || next_raw_pc == 0U) return true;
+#if !YUKIIHOOK_ENABLE_DWARF_SHADOW_UNWIND
+    cur_thumb = (next_raw_pc & 1U) != 0U;
+#endif
     const uintptr_t next_clean_pc = next_raw_pc & ~uintptr_t{1};
     if (!cur_is_exact_pc && next_clean_pc == cur_pc && static_cast<uintptr_t>(regs[13]) == cur_sp) {
       return true;
@@ -1952,12 +2119,14 @@ void engine_unlock_after_fork_parent() noexcept {
         enqueue(pf.override_lr);
       }
     }
+#if YUKIIHOOK_ENABLE_LISTENER
     for (uint32_t i = 0U; i != tslot.listener_stack.depth; ++i) {
       const ListenerShadowFrame& lf = tslot.listener_stack.frames[i];
       if (lf.entry_sp == frame_entry_sp && (lf.caller_lr & ~uintptr_t{1}) == lr) {
         enqueue(lf.override_lr);
       }
     }
+#endif
   }
   return false;
 }
@@ -1991,6 +2160,76 @@ void engine_unlock_after_fork_parent() noexcept {
   const uintptr_t genuine_lr =
       unwrap_genuine_caller_lr(tslot, frame_entry_sp, frame_caller_lr, frame_seq);
   if (genuine_lr == 0U) return false;
+
+#if !YUKIIHOOK_ENABLE_DWARF_SHADOW_UNWIND
+#if defined(__aarch64__)
+  (void)frame_caller_alt_fp;
+  (void)frame_override_lr;
+  raw_sys::ScopedMteTagCheckOverride mte_tco;
+  uintptr_t cur_fp = frame_caller_fp;
+  if (cur_fp == 0U || (cur_fp & 7U) != 0U || cur_fp < frame_entry_sp ||
+      cur_fp >= current_entry_sp) {
+    return false;
+  }
+  for (size_t step = 0U; step < 32U; ++step) {
+    if (cur_fp > UINTPTR_MAX - 16U) return false;
+    uintptr_t pair[2]{};
+    if (!sig_guard::safe_read_bytes(cur_fp, pair, sizeof(pair))) return false;
+    if (step == 0U && pair[1] == 0U) return false;
+    const uintptr_t next_fp = pair[0];
+    if (next_fp == 0U) return cur_fp < current_entry_sp;
+    if ((next_fp & 7U) != 0U || next_fp <= cur_fp || next_fp - cur_fp > (1U << 20U) ||
+        next_fp >= current_entry_sp) {
+      return false;
+    }
+    cur_fp = next_fp;
+  }
+  return false;
+#elif defined(__arm__)
+  if ((frame_override_lr & ~uintptr_t{1}) != 0U) {
+    const uintptr_t scan_lo = frame_entry_sp > 1024U ? (frame_entry_sp - 1024U) : 0U;
+    if (!arm32_override_lr_chain_matches(tslot, frame_entry_sp, frame_override_lr, scan_lo,
+                                         frame_entry_sp, 0U)) {
+      return false;
+    }
+  }
+  auto walk_coro_fp = [&](uintptr_t start_fp, bool gcc_arm_layout) noexcept -> bool {
+    uintptr_t cur_fp = start_fp;
+    const uintptr_t off = gcc_arm_layout ? 4U : 0U;
+    if (cur_fp <= off || (cur_fp & 3U) != 0U || cur_fp - off < frame_entry_sp ||
+        cur_fp >= current_entry_sp) {
+      return false;
+    }
+    for (size_t step = 0U; step < 32U; ++step) {
+      const uintptr_t rec_addr = cur_fp - off;
+      if (rec_addr > UINTPTR_MAX - 8U) return false;
+      uintptr_t pair[2]{};
+      if (!sig_guard::safe_read_bytes(rec_addr, pair, sizeof(pair))) return false;
+      if (step == 0U && pair[1] == 0U) return false;
+      const uintptr_t next_fp = pair[0];
+      if (next_fp == 0U) return cur_fp < current_entry_sp;
+      if ((next_fp & 3U) != 0U || next_fp <= cur_fp || next_fp - cur_fp > (1U << 20U) ||
+          next_fp >= current_entry_sp) {
+        return false;
+      }
+      cur_fp = next_fp;
+    }
+    return false;
+  };
+  const bool is_thumb = (genuine_lr & 1U) != 0U;
+  const uintptr_t primary_fp = is_thumb ? frame_caller_alt_fp : frame_caller_fp;
+  const uintptr_t secondary_fp = is_thumb ? frame_caller_fp : frame_caller_alt_fp;
+  if (walk_coro_fp(primary_fp, false)) return true;
+  if (!is_thumb && walk_coro_fp(frame_caller_fp, true)) return true;
+  if (secondary_fp != primary_fp && walk_coro_fp(secondary_fp, false)) return true;
+  return is_thumb && secondary_fp != primary_fp && walk_coro_fp(frame_caller_fp, true);
+#else
+  (void)frame_caller_fp;
+  (void)frame_caller_alt_fp;
+  (void)frame_override_lr;
+  return false;
+#endif
+#else
   const bool avoid_dl_iterate =
       symbol_monitor_active_on_current_thread() || current_thread_on_altstack() ||
       arena::is_locked_by_current_thread() || image_provider_detail::current_thread_in_provider();
@@ -2089,6 +2328,7 @@ void engine_unlock_after_fork_parent() noexcept {
   (void)frame_caller_alt_fp;
   (void)frame_override_lr;
   return false;
+#endif
 #endif
 }
 
@@ -2205,6 +2445,7 @@ void prune_unwound_proxy_frames(
   if (free_ext != nullptr) arena::free_bytes(free_ext);
 }
 
+#if YUKIIHOOK_ENABLE_LISTENER
 void prune_unwound_listener_frames(
     EngineThreadSlot& tslot, uintptr_t current_entry_sp, uintptr_t current_caller_lr,
     [[maybe_unused]] uintptr_t current_caller_fp, [[maybe_unused]] uintptr_t current_exact_lr,
@@ -2268,6 +2509,7 @@ void prune_unwound_listener_frames(
   }
   if (free_ext != nullptr) arena::free_bytes(free_ext);
 }
+#endif
 
 bool is_frame_sp_unwound(EngineThreadSlot& tslot, uintptr_t frame_sp,
                          uintptr_t current_sp) noexcept {
@@ -2290,6 +2532,7 @@ void prune_unwound_dispatch_frames(
     tslot.bypassed_thunk_sp = 0U;
     tslot.bypassed_thunk_lr = 0U;
   }
+#if YUKIIHOOK_ENABLE_LISTENER || YUKIIHOOK_ENABLE_INSTRUMENT
   auto frame_unwound = [&](uintptr_t fsp) noexcept -> bool {
     if (fsp == 0U || current_sp == 0U) return false;
     if (!same_stack_region(tslot, fsp, current_sp)) {
@@ -2305,6 +2548,7 @@ void prune_unwound_dispatch_frames(
 #endif
     return false;
   };
+#if YUKIIHOOK_ENABLE_LISTENER
   listener_prune_tls_fallback_invocation(tslot, current_sp);
   while (ActiveInvocationOverflowNode* ov = tslot.active_inv_stack.overflow_top) {
     if (!frame_unwound(ov->frame.frame_sp)) break;
@@ -2329,6 +2573,7 @@ void prune_unwound_dispatch_frames(
       }
     }
   }
+#endif
   while (ActiveDispatchOverflowChunk* top = tslot.dispatch_stack.overflow_top) {
     if (top->count == 0U) {
       tslot.dispatch_stack.overflow_top = top->prev;
@@ -2378,6 +2623,7 @@ void prune_unwound_dispatch_frames(
       }
     }
   }
+#endif
 }
 
 #if defined(__aarch64__)
@@ -2392,7 +2638,12 @@ __attribute__((noinline)) static void prune_current_thread_unwound_frames_a64(
   prune_unwound_dispatch_frames(tslot, sp_val, pc_val, fp_val, lr_val, true, &live_ctx);
   prune_unwound_proxy_frames(tslot, sp_val, pc_val, fp_val, lr_val, true, &live_ctx);
   prune_unwound_listener_frames(tslot, sp_val, pc_val, fp_val, lr_val, true, &live_ctx);
-  if (tslot.proxy_stack.depth == 0U && tslot.listener_stack.depth == 0U) {
+#if YUKIIHOOK_ENABLE_LISTENER
+  if (tslot.proxy_stack.depth == 0U && tslot.listener_stack.depth == 0U)
+#else
+  if (tslot.proxy_stack.depth == 0U)
+#endif
+  {
     flush_deferred_a64_unwind_slot(&tslot);
   }
 }
@@ -2401,14 +2652,21 @@ __attribute__((noinline)) static void prune_current_thread_unwound_frames_a64(
 __attribute__((noinline)) void prune_current_thread_unwound_frames() noexcept {
   EngineThreadSlot* tslot = find_current_thread_slot();
   if (tslot == nullptr) return;
-  const bool inline_empty =
-      (tslot->proxy_stack.depth == 0U && tslot->listener_stack.depth == 0U &&
-       tslot->dispatch_stack.depth == 0U && tslot->dispatch_stack.overflow_top == nullptr &&
-       tslot->active_dispatch_depth == 0U && tslot->active_inv_stack.depth == 0U &&
-       tslot->active_inv_stack.overflow_top == nullptr);
+  bool inline_empty = (tslot->proxy_stack.depth == 0U && tslot->active_dispatch_depth == 0U);
+#if YUKIIHOOK_ENABLE_LISTENER
+  inline_empty = inline_empty && tslot->listener_stack.depth == 0U &&
+                 tslot->active_inv_stack.depth == 0U &&
+                 tslot->active_inv_stack.overflow_top == nullptr;
+#endif
+#if YUKIIHOOK_ENABLE_LISTENER || YUKIIHOOK_ENABLE_INSTRUMENT
+  inline_empty = inline_empty && tslot->dispatch_stack.depth == 0U &&
+                 tslot->dispatch_stack.overflow_top == nullptr;
+#endif
   if (inline_empty) {
+#if YUKIIHOOK_ENABLE_LISTENER
     const uintptr_t cur_sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
     listener_prune_tls_fallback_invocation(*tslot, cur_sp);
+#endif
     return;
   }
 #if defined(__aarch64__)
@@ -2442,7 +2700,11 @@ __attribute__((noinline)) void prune_current_thread_unwound_frames() noexcept {
 
 class ProxyReclaimQueue {
  public:
+#if YUKIIHOOK_PROFILE_LITE
+  static constexpr size_t kInlineMax = 32U;
+#else
   static constexpr size_t kInlineMax = 256U;
+#endif
 
   void retire(const RetiredProxyItem& item) noexcept {
     if (item.proxy == nullptr && item.instrument == nullptr && item.provider_lease_token == 0U &&
@@ -2849,8 +3111,12 @@ void prune_peer_unwound_frames_via_quiesce() noexcept {
   }
 
   void* deferred_bytes = nullptr;
+#if YUKIIHOOK_ENABLE_LISTENER || YUKIIHOOK_ENABLE_INSTRUMENT
   ActiveDispatchOverflowChunk* deferred_disp = nullptr;
+#endif
+#if YUKIIHOOK_ENABLE_LISTENER
   ActiveInvocationOverflowNode* deferred_inv = nullptr;
+#endif
   auto defer_bytes = [&](void* raw) noexcept {
     if (raw == nullptr) return;
     *reinterpret_cast<void**>(raw) = deferred_bytes;
@@ -2909,6 +3175,7 @@ void prune_peer_unwound_frames_via_quiesce() noexcept {
       (void)peer_lr;
 #endif
 
+#if YUKIIHOOK_ENABLE_LISTENER || YUKIIHOOK_ENABLE_INSTRUMENT
       auto peer_cpp_frame_unwound = [&](uintptr_t frame_sp) noexcept -> bool {
         if (frame_sp == 0U || !same_stack_region(*pslot, frame_sp, peer_sp)) return false;
         if (peer_sp > frame_sp) return true;
@@ -2925,6 +3192,7 @@ void prune_peer_unwound_frames_via_quiesce() noexcept {
 #endif
         return false;
       };
+#endif
 
       auto peer_shadow_frame_unwound = [&](uintptr_t entry_sp, uintptr_t override_lr,
                                            uintptr_t gcs_fp) noexcept -> bool {
@@ -2949,6 +3217,7 @@ void prune_peer_unwound_frames_via_quiesce() noexcept {
       };
 
       raw_sys::ScopedMteTagCheckOverride mte_tco;
+#if YUKIIHOOK_ENABLE_LISTENER
       listener_prune_peer_tls_fallback_invocation(peer_tid, *pslot, peer_sp);
       while (ActiveInvocationOverflowNode* ov = pslot->active_inv_stack.overflow_top) {
         if (!peer_cpp_frame_unwound(ov->frame.frame_sp)) break;
@@ -2972,6 +3241,8 @@ void prune_peer_unwound_frames_via_quiesce() noexcept {
           }
         }
       }
+#endif
+#if YUKIIHOOK_ENABLE_LISTENER || YUKIIHOOK_ENABLE_INSTRUMENT
       while (ActiveDispatchOverflowChunk* top = pslot->dispatch_stack.overflow_top) {
         if (top->count == 0U) {
           pslot->dispatch_stack.overflow_top = top->prev;
@@ -3012,6 +3283,7 @@ void prune_peer_unwound_frames_via_quiesce() noexcept {
           defer_bytes(d.enter_leave_heap);
         }
       }
+#endif
       while (pslot->proxy_stack.depth != 0U) {
         const uint32_t idx = pslot->proxy_stack.depth - 1U;
         const ProxyShadowFrame f = pslot->proxy_stack.frames[idx];
@@ -3034,6 +3306,7 @@ void prune_peer_unwound_frames_via_quiesce() noexcept {
       if (pslot->proxy_stack.depth == 0U) {
         defer_bytes(pslot->proxy_stack.detach_ext_raw());
       }
+#if YUKIIHOOK_ENABLE_LISTENER
       while (pslot->listener_stack.depth != 0U) {
         const uint32_t idx = pslot->listener_stack.depth - 1U;
         ListenerShadowFrame& lref = pslot->listener_stack.frames[idx];
@@ -3070,6 +3343,7 @@ void prune_peer_unwound_frames_via_quiesce() noexcept {
       if (pslot->listener_stack.depth == 0U) {
         defer_bytes(pslot->listener_stack.detach_ext_raw());
       }
+#endif
     });
   }
 
@@ -3078,16 +3352,20 @@ void prune_peer_unwound_frames_via_quiesce() noexcept {
     arena::free_bytes(deferred_bytes);
     deferred_bytes = next;
   }
+#if YUKIIHOOK_ENABLE_LISTENER || YUKIIHOOK_ENABLE_INSTRUMENT
   while (deferred_disp != nullptr) {
     ActiveDispatchOverflowChunk* next = deferred_disp->prev;
     arena::free_obj(deferred_disp);
     deferred_disp = next;
   }
+#endif
+#if YUKIIHOOK_ENABLE_LISTENER
   while (deferred_inv != nullptr) {
     ActiveInvocationOverflowNode* next = deferred_inv->prev;
     arena::free_obj(deferred_inv);
     deferred_inv = next;
   }
+#endif
 }
 #endif
 
@@ -3102,7 +3380,9 @@ bool engine_sanitize_after_fork_child(pid_t parent_tid, pid_t child_tid) noexcep
   sanitize_all_pools_after_fork_child(parent_tid, child_tid);
   image_provider_detail::sanitize_after_fork_child(parent_tid);
   bounds_detail::sanitize_after_fork_child();
+#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
   sym_cache::sanitize_after_fork_child();
+#endif
 #if defined(__aarch64__) || defined(__arm__)
   trap_dispatch::sanitize_after_fork_child();
 #endif
@@ -3170,6 +3450,7 @@ bool engine_sanitize_after_fork_child(pid_t parent_tid, pid_t child_tid) noexcep
       }
       publish_fast_slot_cache(child_tp, child_pid_u32, child_tid, cookie, child_start, &slot,
                               /*allow_pthread_tls=*/false);
+#if YUKIIHOOK_ENABLE_LISTENER
       for (const ActiveInvocationOverflowNode* ov = slot.active_inv_stack.overflow_top;
            ov != nullptr; ov = ov->prev) {
         if (ov->frame.listener_node != nullptr) {
@@ -3183,6 +3464,7 @@ bool engine_sanitize_after_fork_child(pid_t parent_tid, pid_t child_tid) noexcep
               1U, std::memory_order_relaxed);
         }
       }
+#endif
       auto rebind_tx_tid = [&](TxBatchList::Chunk* head) noexcept {
         for (TxBatchList::Chunk* c = head; c != nullptr; c = c->next) {
           for (size_t i = 0U; i != c->count; ++i) {
@@ -3220,6 +3502,7 @@ bool engine_sanitize_after_fork_child(pid_t parent_tid, pid_t child_tid) noexcep
         if (frame.full_sve) inc_a64_full_sve_exits();
 #endif
       }
+#if YUKIIHOOK_ENABLE_LISTENER
       for (uint32_t k = 0U; k < slot.listener_stack.depth && k < 32U; ++k) {
         const ListenerShadowFrame& frame = slot.listener_stack.frames[k];
         if (frame.hub != nullptr) {
@@ -3233,6 +3516,8 @@ bool engine_sanitize_after_fork_child(pid_t parent_tid, pid_t child_tid) noexcep
         if (frame.full_sve) inc_a64_full_sve_exits();
 #endif
       }
+#endif
+#if YUKIIHOOK_ENABLE_LISTENER || YUKIIHOOK_ENABLE_INSTRUMENT
       for (uint32_t k = 0U; k < slot.dispatch_stack.depth && k < ActiveDispatchStack::kCap; ++k) {
         const ActiveDispatchFrame& d = slot.dispatch_stack.frames[k];
         if (d.inst_rec != nullptr) {
@@ -3260,6 +3545,7 @@ bool engine_sanitize_after_fork_child(pid_t parent_tid, pid_t child_tid) noexcep
           }
         }
       }
+#endif
 #endif
       return;
     }
@@ -3294,22 +3580,25 @@ bool engine_sanitize_after_fork_child(pid_t parent_tid, pid_t child_tid) noexcep
 #if defined(__aarch64__) || defined(__arm__)
     // Never call arena::free_bytes() / arena::free_obj() inside atfork_child; detach dead-thread
     // overflow allocations onto deferred lists freed by engine_run_deferred_post_fork_cleanup().
-    for (uint32_t k = 0U; k < slot.listener_stack.depth && k < 32U; ++k) {
-      if (slot.listener_stack.frames[k].overflow_slots != nullptr) {
-        // Reuse first pointer-sized word of the dead listener overflow buffer as intrusive link.
-        auto* raw_buf = slot.listener_stack.frames[k].overflow_slots;
-        slot.listener_stack.frames[k].overflow_slots = nullptr;
-        *reinterpret_cast<void**>(raw_buf) = g_post_fork_dead_listener_overflows;
-        g_post_fork_dead_listener_overflows = raw_buf;
-        need_deferred_tx = true;
-      }
-    }
     auto defer_dead_buf = [&](void* raw_buf) noexcept {
       if (raw_buf == nullptr) return;
       *reinterpret_cast<void**>(raw_buf) = g_post_fork_dead_listener_overflows;
       g_post_fork_dead_listener_overflows = raw_buf;
       need_deferred_tx = true;
     };
+#if YUKIIHOOK_ENABLE_LISTENER
+    for (uint32_t k = 0U; k < slot.listener_stack.depth && k < 32U; ++k) {
+      if (slot.listener_stack.frames[k].overflow_slots != nullptr) {
+        // Reuse first pointer-sized word of the dead listener overflow buffer as intrusive link.
+        auto* raw_buf = slot.listener_stack.frames[k].overflow_slots;
+        slot.listener_stack.frames[k].overflow_slots = nullptr;
+        defer_dead_buf(raw_buf);
+      }
+    }
+    slot.listener_stack.depth = 0U;
+    defer_dead_buf(slot.listener_stack.detach_ext_raw());
+#endif
+#if YUKIIHOOK_ENABLE_LISTENER || YUKIIHOOK_ENABLE_INSTRUMENT
     while (ActiveDispatchOverflowChunk* oc = slot.dispatch_stack.overflow_top) {
       for (uint32_t k = 0U; k < oc->count && k < ActiveDispatchOverflowChunk::kCap; ++k) {
         defer_dispatch_frame_heaps(oc->frames[k], defer_dead_buf);
@@ -3322,20 +3611,21 @@ bool engine_sanitize_after_fork_child(pid_t parent_tid, pid_t child_tid) noexcep
     for (uint32_t k = 0U; k < slot.dispatch_stack.depth && k < ActiveDispatchStack::kCap; ++k) {
       defer_dispatch_frame_heaps(slot.dispatch_stack.frames[k], defer_dead_buf);
     }
-    slot.proxy_stack.depth = 0U;
-    slot.listener_stack.depth = 0U;
-    defer_dead_buf(slot.proxy_stack.detach_ext_raw());
-    defer_dead_buf(slot.listener_stack.detach_ext_raw());
     slot.dispatch_stack.depth = 0U;
     slot.dispatch_stack.pushed_depth = 0U;
     slot.dispatch_stack.failed_push_count = 0U;
 #endif
+    slot.proxy_stack.depth = 0U;
+    defer_dead_buf(slot.proxy_stack.detach_ext_raw());
+#endif
+#if YUKIIHOOK_ENABLE_LISTENER
     while (ActiveInvocationOverflowNode* ov = slot.active_inv_stack.overflow_top) {
       slot.active_inv_stack.overflow_top = ov->prev;
       ov->prev = g_post_fork_dead_inv_overflows;
       g_post_fork_dead_inv_overflows = ov;
       need_deferred_tx = true;
     }
+#endif
     reset_slot_runtime_fields(slot);
     slot.owner_state.store(EngineThreadSlot::pack_owner_state(gen + 1U, 0),
                            std::memory_order_release);
@@ -3363,6 +3653,7 @@ void engine_run_deferred_post_fork_cleanup() noexcept {
       arena::free_bytes(l_list);
       l_list = next;
     }
+#if YUKIIHOOK_ENABLE_LISTENER || YUKIIHOOK_ENABLE_INSTRUMENT
     engine_internal::ActiveDispatchOverflowChunk* d_list =
         engine_internal::g_post_fork_dead_dispatch_chunks;
     engine_internal::g_post_fork_dead_dispatch_chunks = nullptr;
@@ -3371,9 +3662,11 @@ void engine_run_deferred_post_fork_cleanup() noexcept {
       arena::free_obj(d_list);
       d_list = next;
     }
+#endif
   }
 #endif
   {
+#if YUKIIHOOK_ENABLE_LISTENER
     engine_internal::ActiveInvocationOverflowNode* inv_list =
         engine_internal::g_post_fork_dead_inv_overflows;
     engine_internal::g_post_fork_dead_inv_overflows = nullptr;
@@ -3382,6 +3675,7 @@ void engine_run_deferred_post_fork_cleanup() noexcept {
       arena::free_obj(inv_list);
       inv_list = next;
     }
+#endif
     engine_internal::SuspendedTxOverflowNode* stx_list =
         engine_internal::g_post_fork_dead_suspended_tx_overflows;
     engine_internal::g_post_fork_dead_suspended_tx_overflows = nullptr;

@@ -257,7 +257,11 @@ struct PageMappingInfo {
 
 #if defined(__aarch64__)
 struct PreQuiesceBtiCache {
+#if YUKIIHOOK_PROFILE_LITE
+  static constexpr size_t kCap = 16U;
+#else
   static constexpr size_t kCap = 64U;
+#endif
   struct OverflowEntry {
     uintptr_t page = 0U;
     bool has_bti = false;
@@ -297,9 +301,17 @@ inline void cleanup_patch_backend_tls(PatchBackendTlsState& st) noexcept {
 #endif
 }
 
-inline zero_tls::ThreadTable<PatchBackendTlsState, 64U, cleanup_patch_backend_tls>&
-patch_backend_tls_table() noexcept {
-  static zero_tls::ThreadTable<PatchBackendTlsState, 64U, cleanup_patch_backend_tls> table;
+#if YUKIIHOOK_PROFILE_LITE
+constexpr size_t kPatchBackendTlsInlineCap = 16U;
+#else
+constexpr size_t kPatchBackendTlsInlineCap = 64U;
+#endif
+
+inline zero_tls::ThreadTable<PatchBackendTlsState, kPatchBackendTlsInlineCap,
+                             cleanup_patch_backend_tls>& patch_backend_tls_table() noexcept {
+  static zero_tls::ThreadTable<PatchBackendTlsState, kPatchBackendTlsInlineCap,
+                               cleanup_patch_backend_tls>
+      table;
   return table;
 }
 

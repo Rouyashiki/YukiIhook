@@ -3127,7 +3127,9 @@ void drain_retired_state(bool force) noexcept {
   arm32_deflector::drain_retired(force, single_threaded_and_outside_dispatch());
 #endif
   drain_all_retired(force);
+#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
   if (force) sym_cache::flush_all_cached_elfs();
+#endif
   trap_dispatch::drain_trap_tombstones(force || single_threaded_and_outside_dispatch());
 }
 
