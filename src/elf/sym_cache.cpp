@@ -33,15 +33,6 @@ namespace {
   return h == 0U ? 1U : h;
 }
 
-[[nodiscard]] int sym_rank(uint8_t st_info) noexcept {
-  const uint8_t type = ELF32_ST_TYPE(st_info);
-  const uint8_t bind = ELF32_ST_BIND(st_info);
-  const int bind_prio = (bind == STB_GLOBAL) ? 3 : ((bind == STB_WEAK) ? 2 : 1);
-  if (type == STT_FUNC || type == STT_GNU_IFUNC) return 3 + bind_prio;
-  if (type == STT_NOTYPE) return bind_prio;
-  return 0;
-}
-
 [[nodiscard]] bool is_enumerable_sym(uint8_t st_info) noexcept {
   const uint8_t type = ELF32_ST_TYPE(st_info);
   return type == STT_FUNC || type == STT_GNU_IFUNC || type == STT_OBJECT || type == STT_NOTYPE;
@@ -163,13 +154,14 @@ constexpr size_t kMaxCachedStrBytes = size_t{32U} * 1024U * 1024U;
 constexpr size_t kMaxSymNameLen = 1024U;
 
 void append_symtab_entries_raw(const uint8_t* sym_bytes, size_t sym_count, const char* strtab,
-                               size_t str_size, uint8_t source_bit, BuilderState* st) noexcept {
+                               size_t str_size, const uint8_t* sections, size_t section_count,
+                               uint8_t source_bit, BuilderState* st) noexcept {
   for (size_t i = 0U; i != sym_count; ++i) {
     if (st->count() >= kMaxCachedSymsPerElf || st->str_buf.len >= kMaxCachedStrBytes) break;
     ElfW(Sym) sym{};
     memcpy(&sym, sym_bytes + (i * sizeof(ElfW(Sym))), sizeof(sym));
     if (!is_enumerable_sym(sym.st_info) || sym.st_shndx == SHN_UNDEF || sym.st_value == 0 ||
-        sym.st_name >= str_size) {
+        sym.st_name >= str_size || !object_has_runtime_address(sym, sections, section_count)) {
       continue;
     }
     const char* raw_name = strtab + sym.st_name;
@@ -263,10 +255,10 @@ void collect_syms_from_elf_bytes(const uint8_t* base, size_t size, uint8_t sourc
             str_sh.sh_size > size - str_sh.sh_offset) {
           continue;
         }
-        append_symtab_entries_raw(base + sh.sh_offset,
-                                  static_cast<size_t>(sh.sh_size / sizeof(ElfW(Sym))),
-                                  reinterpret_cast<const char*>(base + str_sh.sh_offset),
-                                  static_cast<size_t>(str_sh.sh_size), source_bit, st);
+        append_symtab_entries_raw(
+            base + sh.sh_offset, static_cast<size_t>(sh.sh_size / sizeof(ElfW(Sym))),
+            reinterpret_cast<const char*>(base + str_sh.sh_offset),
+            static_cast<size_t>(str_sh.sh_size), base + shoff, eh.e_shnum, source_bit, st);
       } else if (source_bit == kSourceSymtab && shstrtab != nullptr && sh.sh_name < shstr_len &&
                  sh.sh_offset <= size && sh.sh_size <= size - sh.sh_offset && sh.sh_size >= 24U) {
         if (shstr_len - sh.sh_name >= 15U &&
@@ -406,7 +398,7 @@ void collect_syms_from_elf_fd(int fd, uint64_t slice_off, uint64_t slice_len, bo
         if (!sig_guard::guarded_run([&]() noexcept {
               append_symtab_entries_raw(sym_win.ptr, sym_win.size / sizeof(ElfW(Sym)),
                                         reinterpret_cast<const char*>(str_win.ptr), str_win.size,
-                                        kSourceSymtab, st);
+                                        shdr_win.ptr, eh.e_shnum, kSourceSymtab, st);
             })) {
           st->had_transient_failure = true;
         }
@@ -479,8 +471,8 @@ void collect_syms_from_elf_fd(int fd, uint64_t slice_off, uint64_t slice_len, bo
 
   if (n > 1U) {
     std::sort(raw_syms, raw_syms + n, [&](const CachedSym& a, const CachedSym& b) noexcept {
-      const uint64_t va = strip_code_sym_thumb(a.value, a.info);
-      const uint64_t vb = strip_code_sym_thumb(b.value, b.info);
+      const uint64_t va = symbol_address_key(a.value, a.info);
+      const uint64_t vb = symbol_address_key(b.value, b.info);
       if (va != vb) return va < vb;
       if (a.shndx != b.shndx) return a.shndx < b.shndx;
       if (a.name_hash != b.name_hash) return a.name_hash < b.name_hash;
@@ -497,8 +489,7 @@ void collect_syms_from_elf_fd(int fd, uint64_t slice_off, uint64_t slice_len, bo
       if (out_idx > 0U) {
         CachedSym& prev = raw_syms[out_idx - 1U];
         const CachedSym& cur = raw_syms[i];
-        if (strip_code_sym_thumb(prev.value, prev.info) ==
-                strip_code_sym_thumb(cur.value, cur.info) &&
+        if (symbol_address_key(prev.value, prev.info) == symbol_address_key(cur.value, cur.info) &&
             prev.shndx == cur.shndx && prev.name_hash == cur.name_hash &&
             strcmp(raw_strs + prev.name_off, raw_strs + cur.name_off) == 0) {
           if (is_code_sym(prev.info) && is_code_sym(cur.info)) {
@@ -579,7 +570,7 @@ void collect_syms_from_elf_fd(int fd, uint64_t slice_off, uint64_t slice_len, bo
     uint64_t running_max = 0ULL;
     for (size_t i = 0U; i != n; ++i) {
       if (raw_syms[i].shndx != SHN_ABS && raw_syms[i].size != 0ULL) {
-        const uint64_t raw_v = strip_code_sym_thumb(raw_syms[i].value, raw_syms[i].info);
+        const uint64_t raw_v = symbol_address_key(raw_syms[i].value, raw_syms[i].info);
         const uint64_t end_v =
             raw_syms[i].size <= UINT64_MAX - raw_v ? (raw_v + raw_syms[i].size) : UINT64_MAX;
         if (end_v > running_max) running_max = end_v;
@@ -1056,7 +1047,8 @@ void invalidate_cached_inode(uint32_t dev_major, uint32_t dev_minor, uint64_t in
 void flush_all_cached_elfs() noexcept { detail::g_cache_registry.flush_all(); }
 
 bool lookup_symbol_in_blob(const CacheBlob& blob, const char* sym_name, uint8_t allowed_sources,
-                           bool allow_clone_suffix, ElfW(Sym) * sym_out) noexcept {
+                           bool allow_clone_suffix, ElfW(Sym) * sym_out, bool include_objects,
+                           const LoadSegments* loads) noexcept {
   if (sym_name == nullptr || sym_name[0] == '\0' || blob.sym_count == 0U || allowed_sources == 0U) {
     return false;
   }
@@ -1079,11 +1071,13 @@ bool lookup_symbol_in_blob(const CacheBlob& blob, const char* sym_name, uint8_t 
       if (raw_idx == 0U) break;
       const CachedSym& cand = syms[raw_idx - 1U];
       if (cand.name_hash == h && (cand.source_mask & allowed_sources) != 0U) {
-        const int rank = sym_rank(cand.info);
+        const int rank = sym_rank(cand.info, include_objects);
         const uint8_t src_prio =
             (cand.source_mask & allowed_sources & kSourceSymtab) != 0U ? 2U : 1U;
         if (rank > 0 && (rank > best_rank || (rank == best_rank && src_prio > best_src_prio)) &&
-            strcmp(strs + cand.name_off, sym_name) == 0) {
+            strcmp(strs + cand.name_off, sym_name) == 0 &&
+            (loads == nullptr ||
+             loads->contains_object(cand.info, cand.shndx, cand.value, cand.size))) {
           best = &cand;
           best_rank = rank;
           best_src_prio = src_prio;
@@ -1116,14 +1110,13 @@ bool lookup_symbol_in_blob(const CacheBlob& blob, const char* sym_name, uint8_t 
       if (!is_safe_clone_suffix(cname + want_len)) continue;
       const int rank = sym_rank(cand.info);
       const uint8_t src_prio = (cand.source_mask & allowed_sources & kSourceSymtab) != 0U ? 2U : 1U;
-      const bool better = best == nullptr || rank > best_rank ||
-                          (rank == best_rank && src_prio > best_src_prio) ||
-                          (rank == best_rank && src_prio == best_src_prio &&
-                           (cand.size > 0U && best->size == 0U)) ||
-                          (rank == best_rank && src_prio == best_src_prio &&
-                           (cand.size > 0U) == (best->size > 0U) &&
-                           strip_code_sym_thumb(cand.value, cand.info) <
-                               strip_code_sym_thumb(best->value, best->info));
+      const bool better =
+          best == nullptr || rank > best_rank || (rank == best_rank && src_prio > best_src_prio) ||
+          (rank == best_rank && src_prio == best_src_prio &&
+           (cand.size > 0U && best->size == 0U)) ||
+          (rank == best_rank && src_prio == best_src_prio &&
+           (cand.size > 0U) == (best->size > 0U) &&
+           symbol_address_key(cand.value, cand.info) < symbol_address_key(best->value, best->info));
       if (better) {
         best = &cand;
         best_rank = rank;
@@ -1161,7 +1154,7 @@ void query_bounds_in_blob(const CacheBlob& blob, uintptr_t load_bias, uintptr_t 
   size_t hi = n;
   while (lo < hi) {
     const size_t mid = lo + ((hi - lo) / 2U);
-    if (strip_code_sym_thumb(syms[mid].value, syms[mid].info) <= rel_target)
+    if (symbol_address_key(syms[mid].value, syms[mid].info) <= rel_target)
       lo = mid + 1U;
     else
       hi = mid;
@@ -1170,7 +1163,7 @@ void query_bounds_in_blob(const CacheBlob& blob, uintptr_t load_bias, uintptr_t 
   for (size_t j = lo; j < n; ++j) {
     const CachedSym& s = syms[j];
     if (!is_code_sym(s.info) || s.shndx == SHN_ABS) continue;
-    const uint64_t rv = strip_code_sym_thumb(s.value, s.info);
+    const uint64_t rv = symbol_address_key(s.value, s.info);
     if (rv > rel_target) {
       const uint64_t diff = rv - rel_target;
       if (diff < *next_gap) *next_gap = static_cast<size_t>(diff);
@@ -1181,12 +1174,12 @@ void query_bounds_in_blob(const CacheBlob& blob, uintptr_t load_bias, uintptr_t 
   for (size_t i = lo; i != 0U; --i) {
     const size_t idx = i - 1U;
     if (pmax[idx] <= rel_target &&
-        strip_code_sym_thumb(syms[idx].value, syms[idx].info) < rel_target) {
+        symbol_address_key(syms[idx].value, syms[idx].info) < rel_target) {
       break;
     }
     const CachedSym& s = syms[idx];
     if (!is_code_sym(s.info) || s.shndx == SHN_ABS) continue;
-    const uint64_t rv = strip_code_sym_thumb(s.value, s.info);
+    const uint64_t rv = symbol_address_key(s.value, s.info);
     if (rv == rel_target) {
       if (variant_pcs_out != nullptr && (s.other & STO_AARCH64_VARIANT_PCS) != 0U) {
         *variant_pcs_out = true;

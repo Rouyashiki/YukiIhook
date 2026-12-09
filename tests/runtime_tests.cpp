@@ -9,11 +9,13 @@
 #include <initializer_list>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(__linux__)
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -828,6 +830,7 @@ struct SynthSymSpec {
   uint64_t size;
   uint8_t info;
   uint8_t other;
+  uint16_t section = 4U;
 };
 
 size_t build_synthetic_elf_image(const SynthSymSpec* specs, size_t spec_count,
@@ -852,11 +855,11 @@ size_t build_synthetic_elf_image(const SynthSymSpec* specs, size_t spec_count,
     syms[i + 1U].st_size = static_cast<ElfW(Xword)>(specs[i].size);
     syms[i + 1U].st_info = specs[i].info;
     syms[i + 1U].st_other = specs[i].other;
-    syms[i + 1U].st_shndx = 1U;
+    syms[i + 1U].st_shndx = specs[i].section;
   }
   const size_t sym_bytes = (spec_count + 1U) * sizeof(ElfW(Sym));
   const bool has_dbg = debugdata_xz != nullptr && debugdata_len != 0U;
-  const uint16_t shnum = has_dbg ? 5U : 4U;
+  const uint16_t shnum = has_dbg ? 6U : 5U;
 
   size_t cur = (sizeof(ElfW(Ehdr)) + sizeof(ElfW(Phdr)) + 7U) & ~size_t{7U};
   const size_t shstr_off = cur;
@@ -880,8 +883,9 @@ size_t build_synthetic_elf_image(const SynthSymSpec* specs, size_t spec_count,
   shdrs[2] = {11U, SHT_STRTAB, 0, 0, static_cast<ElfW(Off)>(str_off), str_len, 0, 0, 0, 0};
   shdrs[3] = {19U,       SHT_SYMTAB, 0,  0, static_cast<ElfW(Off)>(sym_off),
               sym_bytes, 2U,         0U, 0, sizeof(ElfW(Sym))};
+  shdrs[4] = {0U, SHT_NOBITS, SHF_ALLOC, 0x100U, 0U, 0x300U, 0U, 0U, 1U, 0U};
   if (has_dbg)
-    shdrs[4] = {27U, SHT_PROGBITS, 0, 0, static_cast<ElfW(Off)>(dbg_off), debugdata_len, 0, 0, 0,
+    shdrs[5] = {27U, SHT_PROGBITS, 0, 0, static_cast<ElfW(Off)>(dbg_off), debugdata_len, 0, 0, 0,
                 0};
   cur += shnum * sizeof(ElfW(Shdr));
 
@@ -1018,21 +1022,31 @@ void test_xz_sym_cache_elf_and_bounds() {
 
 #if YUKIIHOOK_ENABLE_DEBUGDATA_XZ
   const uint8_t fn_info = static_cast<uint8_t>(ELF32_ST_INFO(STB_LOCAL, STT_FUNC));
-  const SynthSymSpec inner_specs[2] = {
+  const SynthSymSpec inner_specs[4] = {
       {"dbg_only_fn", 0x180ULL, 0x48ULL, fn_info, STO_AARCH64_VARIANT_PCS},
-      {"gamma.constprop.0", 0x240ULL, 0x20ULL, fn_info, 0U}};
+      {"gamma.constprop.0", 0x240ULL, 0x20ULL, fn_info, 0U},
+      {"dbg_outside_load", 0x2000U, 4U, ELF32_ST_INFO(STB_LOCAL, STT_OBJECT), 0U},
+      {"dbg_metadata", 0x8ULL, 4U, ELF32_ST_INFO(STB_LOCAL, STT_OBJECT), 0U, 1U}};
   uint8_t inner_elf[4096]{}, inner_xz[4608]{}, outer_elf[8192]{};
   const size_t inner_len =
-      build_synthetic_elf_image(inner_specs, 2U, nullptr, 0U, inner_elf, sizeof(inner_elf));
+      build_synthetic_elf_image(inner_specs, 4U, nullptr, 0U, inner_elf, sizeof(inner_elf));
   const size_t xz_len =
       encode_xz_uncompressed(inner_elf, inner_len, inner_xz, sizeof(inner_xz), 0x04U);
-  const SynthSymSpec outer_specs[2] = {{"alpha.__uniq.42", 0x100ULL, 0x30ULL, fn_info, 0U},
-                                       {"delta.cold", 0x340ULL, 0x18ULL, fn_info, 0U}};
+  const SynthSymSpec outer_specs[] = {
+#if defined(__aarch64__)
+      {"hwasan_data", 0x3300000000000360ULL, 4U, ELF32_ST_INFO(STB_GLOBAL, STT_OBJECT), 0U},
+#endif
+      {"alpha.__uniq.42", 0x100ULL, 0x30ULL, fn_info, 0U},
+      {"delta.cold", 0x340ULL, 0x18ULL, fn_info, 0U},
+      {"data_value", 0x380ULL, 4U, ELF32_ST_INFO(STB_GLOBAL, STT_OBJECT), 0U},
+      {"data_crossing_load_end", 0xfffU, 4U, ELF32_ST_INFO(STB_GLOBAL, STT_OBJECT), 0U},
+      {"metadata", 0x8ULL, 4U, ELF32_ST_INFO(STB_LOCAL, STT_OBJECT), 0U, 1U}};
   const size_t outer_len =
-      build_synthetic_elf_image(outer_specs, 2U, inner_xz, xz_len, outer_elf, sizeof(outer_elf));
+      build_synthetic_elf_image(outer_specs, sizeof(outer_specs) / sizeof(outer_specs[0]), inner_xz,
+                                xz_len, outer_elf, sizeof(outer_elf));
 
   char tmp_path[128]{};
-  std::snprintf(tmp_path, sizeof(tmp_path), "/tmp/yukiihook_rt_%ld.so",
+  std::snprintf(tmp_path, sizeof(tmp_path), "/tmp/yukiihook_linker_rt_%ld.so",
                 static_cast<long>(getpid()));
   FILE* fp = std::fopen(tmp_path, "wb");
   TEST_CHECK(fp != nullptr && std::fwrite(outer_elf, 1U, outer_len, fp) == outer_len &&
@@ -1042,6 +1056,11 @@ void test_xz_sym_cache_elf_and_bounds() {
     TEST_CHECK(static_cast<bool>(lease));
     ElfW(Sym) sym{};
     const uint8_t all_src = kSourceSymtab | kSourceDebugdata;
+    TEST_CHECK(!lookup_symbol_in_blob(*lease.get(), "metadata", all_src, false, &sym, true) &&
+               !lookup_symbol_in_blob(*lease.get(), "dbg_metadata", all_src, false, &sym, true));
+    TEST_CHECK(lookup_symbol_in_blob(*lease.get(), "data_value", all_src, false, &sym, true) &&
+               ELF32_ST_TYPE(sym.st_info) == STT_OBJECT &&
+               !lookup_symbol_in_blob(*lease.get(), "data_value", all_src, false, &sym));
     TEST_CHECK(lookup_symbol_in_blob(*lease.get(), "dbg_only_fn", all_src, false, &sym) &&
                sym.st_value == 0x180U);
     TEST_CHECK(lookup_symbol_in_blob(*lease.get(), "alpha", all_src, true, &sym) &&
@@ -1053,6 +1072,71 @@ void test_xz_sym_cache_elf_and_bounds() {
     query_bounds_in_blob(*lease.get(), 0x400000U, 0x400180U, &exact_sz, &next_gap, &variant_pcs);
     TEST_CHECK(exact_sz == 0x48U && variant_pcs);
   }
+  const int fd = open(tmp_path, O_RDONLY);
+  TEST_CHECK(fd >= 0);
+  void* image = mmap(nullptr, outer_len, PROT_READ, MAP_PRIVATE, fd, 0);
+  TEST_CHECK(image != MAP_FAILED);
+  close(fd);
+  const uintptr_t bias = reinterpret_cast<uintptr_t>(image);
+  const auto* phdr = reinterpret_cast<const ElfW(Phdr)*>(bias + sizeof(ElfW(Ehdr)));
+  auto lookup = [&](const char* name, uint32_t source) {
+    yukiihook::elf_sym::ResolvedSymbol result{};
+    return yukiihook::elf_sym::resolve_in_loaded_image(bias, phdr, 1U, tmp_path, name, nullptr,
+                                                       source, &result, true);
+  };
+  bool expect_plain = true;
+#if defined(__aarch64__) && !YUKIIHOOK_ENABLE_SIG_GUARD
+  if (yukiihook::raw_sys::cpu_supports_mte()) {
+    expect_plain = yukiihook::bounds_detail::readable_mapping_without_mte(bias);
+    // A readable tagged mapping must never cause an unguarded LDG.
+    constexpr int kProtMte = 0x20;
+    void* tagged_image = mmap(nullptr, outer_len, PROT_READ | PROT_WRITE | kProtMte,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_CHECK(tagged_image != MAP_FAILED);
+    std::memcpy(tagged_image, image, outer_len);
+    const uintptr_t tagged_bias = reinterpret_cast<uintptr_t>(tagged_image);
+    yukiihook::elf_sym::ResolvedSymbol data{};
+    TEST_CHECK(!yukiihook::elf_sym::resolve_in_loaded_image(
+        tagged_bias, phdr, 1U, tmp_path, "data_value", nullptr, YUKIIHOOK_C_RESOLVE_SYMTAB, &data,
+        true));
+    TEST_CHECK(munmap(tagged_image, outer_len) == 0);
+  }
+#endif
+  TEST_CHECK(lookup("data_value", YUKIIHOOK_C_RESOLVE_SYMTAB) == expect_plain);
+#if defined(__aarch64__)
+  yukiihook::elf_sym::ResolvedSymbol tagged{};
+  TEST_CHECK(yukiihook::elf_sym::resolve_in_loaded_image(
+      bias, phdr, 1U, tmp_path, "hwasan_data", nullptr, YUKIIHOOK_C_RESOLVE_SYMTAB, &tagged, true));
+  TEST_CHECK(reinterpret_cast<uintptr_t>(tagged.address) == (bias + 0x360U + (0x33ULL << 56U)));
+  yukiihook_c_address_info info{};
+  info.struct_size = sizeof(info);
+  const auto interior = reinterpret_cast<uintptr_t>(tagged.address) + 1U;
+  TEST_CHECK(yukiihook::elf_sym::resolve_address_global(reinterpret_cast<void*>(interior),
+                                                        YUKIIHOOK_C_RESOLVE_SYMTAB,
+                                                        &info) == YUKIIHOOK_C_SUCCESS);
+  TEST_CHECK(info.symbol_address == tagged.address && info.symbol_offset == 1U &&
+             std::strcmp(info.symbol_name, "hwasan_data") == 0);
+#endif
+  TEST_CHECK(lookup("dbg_only_fn", YUKIIHOOK_C_RESOLVE_DEBUGDATA));
+  TEST_CHECK(!lookup("data_crossing_load_end", YUKIIHOOK_C_RESOLVE_SYMTAB));
+  TEST_CHECK(!lookup("dbg_outside_load", YUKIIHOOK_C_RESOLVE_DEBUGDATA));
+  // With no loader registration, the maps fallback must own its headers
+  // across visitor calls. Revoke the source mapping during cached enumeration.
+  struct Visit {
+    void* image;
+    size_t bytes;
+    unsigned count;
+  } visit{image, outer_len, 0U};
+  auto revoke_headers = +[](const yukiihook_c_symbol_info*, const char*, const char*, void* arg) {
+    auto& state = *static_cast<Visit*>(arg);
+    if (state.count++ == 0U) TEST_CHECK(mprotect(state.image, state.bytes, PROT_NONE) == 0);
+    return 0;
+  };
+  TEST_CHECK(yukiihook::elf_sym::enumerate_symbols_global(tmp_path, YUKIIHOOK_C_RESOLVE_SYMTAB,
+                                                          revoke_headers,
+                                                          &visit) == YUKIIHOOK_C_SUCCESS);
+  TEST_CHECK(visit.count >= 2U);
+  TEST_CHECK(munmap(image, outer_len) == 0);
   flush_all_cached_elfs();
   (void)unlink(tmp_path);
 #endif
@@ -1131,6 +1215,31 @@ void test_xz_sym_cache_elf_and_bounds() {
 #endif
 }
 
+#if YUKIIHOOK_ENABLE_RECORDER
+void test_concurrent_recorder() {
+  using namespace yukiihook::recorder;
+  std::atomic<bool> started{false}, done{false};
+  std::thread reader([&] {
+    started.store(true, std::memory_order_release);
+    do {
+      yukiihook_c_flight_record rec{};
+      size_t count = 0U;
+      TEST_CHECK(get_records(&rec, 1U, &count) == YUKIIHOOK_C_SUCCESS);
+      if (count != 0U) TEST_CHECK(rec.trampoline_addr == rec.target_addr + 1U);
+    } while (!done.load(std::memory_order_acquire));
+  });
+  while (!started.load(std::memory_order_acquire)) std::this_thread::yield();
+  TEST_CHECK(set_capacity(1U) == YUKIIHOOK_C_SUCCESS);
+  for (uintptr_t i = 0U; i < 2048U; ++i) {
+    record_event(YUKIIHOOK_C_REC_INSTALL, 0, 0, 0, 4U, i, i + 1U, 0, nullptr, nullptr, nullptr);
+  }
+  done.store(true, std::memory_order_release);
+  reader.join();
+  clear();
+  TEST_CHECK(set_capacity(kDefaultCapacity) == YUKIIHOOK_C_SUCCESS);
+}
+#endif
+
 void test_pattern_scan_xom_insn_and_recorder() {
 #if YUKIIHOOK_ENABLE_PATTERN_SCAN
   const size_t ps = yukiihook::raw_sys::page_size();
@@ -1149,6 +1258,11 @@ void test_pattern_scan_xom_insn_and_recorder() {
   TEST_CHECK(yukiihook_c_scan_masked(bytes + ps - 20U, 64U, sig, mask, sizeof(sig), 0U, hits, 4U,
                                      &total) == YUKIIHOOK_C_SUCCESS &&
              total == 2U);
+
+  TEST_CHECK(mprotect(bytes, ps, PROT_NONE) == 0);
+  TEST_CHECK(yukiihook_c_scan_masked(bytes, ps * 2U, sig, mask, sizeof(sig), 0U, hits, 4U,
+                                     &total) == YUKIIHOOK_C_SUCCESS &&
+             total == 1U && hits[0] == bytes + ps + 32U);
 
   if (mprotect(bytes, ps, PROT_READ | PROT_EXEC) == 0 && mprotect(bytes + ps, ps, PROT_EXEC) == 0) {
     TEST_CHECK(yukiihook::pattern_scan::scan_pattern_range(
@@ -1258,6 +1372,79 @@ __attribute__((noinline)) uint64_t gcs_sim_outer(uint64_t x) {
   return gcs_sim_inner(x * 3ULL) + 5ULL;
 }
 
+#if YUKIIHOOK_ENABLE_SLOT_INTERCEPTOR
+#if YUKIIHOOK_ENABLE_LISTENER
+extern "C" uintptr_t yh_rt_gcs_read_fp();
+__asm__(
+    ".pushsection .text, \"ax\", %progbits\n"
+    ".balign 4\n.type yh_rt_gcs_read_fp, %function\n"
+    "yh_rt_gcs_read_fp:\n  hint #34\n  mov x0, x29\n  ret\n"
+    ".size yh_rt_gcs_read_fp, .-yh_rt_gcs_read_fp\n.popsection\n");
+
+void test_gcs_listener_native_fp() {
+  uintptr_t entry_fp = 0U;
+  auto slot = yukiihook::create_slot_listener();
+  TEST_CHECK(slot.ok());
+  __atomic_store_n(slot.value.original_slot(), reinterpret_cast<void*>(&yh_rt_gcs_read_fp),
+                   __ATOMIC_RELEASE);
+  yukiihook::InvocationListener listener{};
+  listener.user_data = &entry_fp;
+  listener.on_enter = [](yukiihook_c_invocation_context* ctx) {
+    auto& regs = ctx->cpu_context->regs.arm64;
+    *static_cast<uintptr_t*>(ctx->listener_user_data) = regs.fp;
+    ctx->invocation_data[0] = regs.x[20];
+    regs.x[20] = 0x789aU;
+  };
+  listener.on_leave = [](yukiihook_c_invocation_context* ctx) {
+    auto& regs = ctx->cpu_context->regs.arm64;
+    TEST_CHECK(regs.x[20] == 0x789aU);
+    regs.x[20] = ctx->invocation_data[0];
+  };
+  auto handle = slot.value.add_listener(listener);
+  TEST_CHECK(handle.ok());
+  auto call = reinterpret_cast<decltype(&yh_rt_gcs_read_fp)>(slot.value.stub_entry());
+  const uintptr_t actual = call();
+  TEST_CHECK(actual == entry_fp &&
+             actual == reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
+  TEST_CHECK(slot.value.remove_listener(handle.value) == yukiihook::Error::kSuccess);
+}
+#endif
+
+template <size_t... I>
+void test_gcs_stack_arguments(std::index_sequence<I...>) {
+  // Eight register arguments followed by more than 256 bytes of stack arguments.
+  auto check = +[](decltype(uint64_t{I})... args) -> uint64_t {
+    if (((args == 0U) && ...)) throw std::runtime_error("gcs_nested_unwind");
+    return ((args == I + 1U) && ...) ? 17U : 0U;
+  };
+  using Fn = decltype(check);
+  auto closure = yukiihook::create_slot_closure(check);
+  TEST_CHECK(closure.ok());
+  Fn volatile call = reinterpret_cast<Fn>(closure.value.stub_entry());
+  TEST_CHECK(call((I + 1U)...) == 17U);
+#if YUKIIHOOK_ENABLE_LISTENER
+  auto slot = yukiihook::create_slot_listener();
+  TEST_CHECK(slot.ok());
+  __atomic_store_n(slot.value.original_slot(), closure.value.stub_entry(), __ATOMIC_RELEASE);
+  yukiihook::InvocationListener listener{};
+  listener.on_leave = [](yukiihook_c_invocation_context* ctx) {
+    ++ctx->cpu_context->regs.arm64.x[0];
+  };
+  auto handle = slot.value.add_listener(listener);
+  TEST_CHECK(handle.ok());
+  call = reinterpret_cast<Fn>(slot.value.stub_entry());
+  bool caught = false;
+  try {
+    (void)call((I * 0U)...);
+  } catch (const std::runtime_error&) {
+    caught = true;
+  }
+  TEST_CHECK(caught && call((I + 1U)...) == 18U);
+  TEST_CHECK(slot.value.remove_listener(handle.value) == yukiihook::Error::kSuccess);
+#endif
+}
+#endif
+
 void test_gcs_strict_simulation(bool under_qemu) {
   using Sum12Fn = decltype(&gcs_sim_sum12);
   bool qb = false;
@@ -1272,6 +1459,24 @@ void test_gcs_strict_simulation(bool under_qemu) {
 
   yukiihook::set_gcs_override_for_test(1);
   TEST_CHECK(yukiihook::process_gcs_mode() == yukiihook::GcsMode::kEnabledStrict);
+#if YUKIIHOOK_ENABLE_SLOT_INTERCEPTOR
+#if YUKIIHOOK_ENABLE_LISTENER
+  test_gcs_listener_native_fp();
+#endif
+  test_gcs_stack_arguments(std::make_index_sequence<48>{});
+  using Recurse = int (*)(int);
+  Recurse next = nullptr;
+  auto recursive = yukiihook::create_slot_closure(
+      +[](int depth) {
+        auto* entry = yukiihook::current_hook_data<Recurse>();
+        return depth == 0 ? 1 : 1 + (*entry)(depth - 1);
+      },
+      &next);
+  TEST_CHECK(recursive.ok());
+  next = reinterpret_cast<Recurse>(recursive.value.stub_entry());
+  TEST_CHECK(next(12) == 13);
+  TEST_CHECK(recursive.value.destroy() == yukiihook::Error::kSuccess);
+#endif
   {
     static int s_magic = 77;
     auto proxy_repl = +[](uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
@@ -1412,28 +1617,17 @@ using TargetFn = int (*)(int);
 std::atomic<TargetFn> g_orig_fork_target{nullptr}, g_orig_fork_chain{nullptr},
     g_orig_stealth_target{nullptr}, g_orig_stealth_child{nullptr};
 
-RT_NOINLINE_TARGET int fork_target_fn(int x) {
-  asm volatile("" : "+r"(x) : : "memory");
-  volatile int v = x * 3 + 7;
-  return v;
-}
+extern "C" int yukiihook_test_fork_target(int);
+extern "C" int yukiihook_test_fork_chain(int);
+extern "C" int yukiihook_test_fork_isolation(int);
+
 RT_NOINLINE_TARGET int fork_replacement_fn(int x) {
   asm volatile("" : "+r"(x) : : "memory");
   return g_orig_fork_target.load(std::memory_order_acquire)(x) + 100;
 }
-RT_NOINLINE_TARGET int fork_chain_fn(int x) {
-  asm volatile("" : "+r"(x) : : "memory");
-  volatile int v = x + 11;
-  return v;
-}
 RT_NOINLINE_TARGET int fork_chain_repl(int x) {
   asm volatile("" : "+r"(x) : : "memory");
   return g_orig_fork_chain.load(std::memory_order_acquire)(x) + 200;
-}
-RT_NOINLINE_TARGET int fork_stealth_target_fn(int x) {
-  asm volatile("" : "+r"(x) : : "memory");
-  volatile int v = x * 5 + 3;
-  return v;
 }
 RT_NOINLINE_TARGET int fork_stealth_parent_repl(int x) {
   asm volatile("" : "+r"(x) : : "memory");
@@ -1559,7 +1753,7 @@ __attribute__((noinline)) void run_native_atfork_hook_isolation_subtest() {
   stealth_pol.mapping_mode = YUKIIHOOK_C_POOL_MAP_MEMFD_STEALTH;
   stealth_pol.name_vmas = 1U;
   std::snprintf(stealth_pol.vma_name, sizeof(stealth_pol.vma_name), "stealth_memfd");
-  (void)yukiihook_c_set_pool_policy(&stealth_pol);
+  TEST_CHECK(yukiihook_c_set_pool_policy(&stealth_pol) == YUKIIHOOK_C_SUCCESS);
   TEST_CHECK(yukiihook::enable_native_atfork(3000U) == yukiihook::Error::kSuccess);
 
 #if YUKIIHOOK_ARCH_SUPPORTED
@@ -1568,15 +1762,15 @@ __attribute__((noinline)) void run_native_atfork_hook_isolation_subtest() {
   opts.flags |= YUKIIHOOK_C_INSTALL_SAFE_RECLAIM_PROXY;
   yukiihook_c_hook *direct_h = nullptr, *stealth_h = nullptr;
   void *orig_ptr = nullptr, *chain_orig = nullptr, *stealth_orig = nullptr;
-  TEST_CHECK(yukiihook_c_hook_install(reinterpret_cast<void*>(&fork_target_fn),
+  TEST_CHECK(yukiihook_c_hook_install(reinterpret_cast<void*>(&yukiihook_test_fork_target),
                                       reinterpret_cast<void*>(&fork_replacement_fn), &opts,
                                       &orig_ptr, &direct_h) == YUKIIHOOK_C_SUCCESS);
   g_orig_fork_target.store(reinterpret_cast<TargetFn>(orig_ptr), std::memory_order_release);
-  TEST_CHECK(yukiihook_c_chain_hook(reinterpret_cast<void*>(&fork_chain_fn),
+  TEST_CHECK(yukiihook_c_chain_hook(reinterpret_cast<void*>(&yukiihook_test_fork_chain),
                                     reinterpret_cast<void*>(&fork_chain_repl), &opts,
                                     &chain_orig) == YUKIIHOOK_C_SUCCESS);
   g_orig_fork_chain.store(reinterpret_cast<TargetFn>(chain_orig), std::memory_order_release);
-  TEST_CHECK(yukiihook_c_hook_install(reinterpret_cast<void*>(&fork_stealth_target_fn),
+  TEST_CHECK(yukiihook_c_hook_install(reinterpret_cast<void*>(&yukiihook_test_fork_isolation),
                                       reinterpret_cast<void*>(&fork_stealth_parent_repl), nullptr,
                                       &stealth_orig, &stealth_h) == YUKIIHOOK_C_SUCCESS);
   g_orig_stealth_target.store(reinterpret_cast<TargetFn>(stealth_orig), std::memory_order_release);
@@ -1595,7 +1789,7 @@ __attribute__((noinline)) void run_native_atfork_hook_isolation_subtest() {
 #if YUKIIHOOK_ARCH_SUPPORTED
   std::thread hot_worker([&]() {
     while (!stop.load(std::memory_order_relaxed))
-      TEST_CHECK(fork_target_fn(2) == 113 && fork_chain_fn(2) == 213);
+      TEST_CHECK(yukiihook_test_fork_target(2) == 113 && yukiihook_test_fork_chain(2) == 213);
   });
 #endif
   while (iters.load(std::memory_order_relaxed) < 16U) sched_yield();
@@ -1606,10 +1800,10 @@ __attribute__((noinline)) void run_native_atfork_hook_isolation_subtest() {
     auto st = yukiihook::get_fork_status();
     if (!st.ok() || st.value.phase != YUKIIHOOK_C_FORK_READY) _exit(40);
 #if YUKIIHOOK_ARCH_SUPPORTED
-    if (fork_target_fn(4) != 119 || fork_stealth_target_fn(6) != 333) _exit(41);
+    if (yukiihook_test_fork_target(4) != 119 || yukiihook_test_fork_isolation(6) != 333) _exit(41);
     if (yukiihook_c_hook_uninstall(direct_h, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES) !=
             YUKIIHOOK_C_SUCCESS ||
-        yukiihook_c_chain_unhook(reinterpret_cast<void*>(&fork_chain_fn),
+        yukiihook_c_chain_unhook(reinterpret_cast<void*>(&yukiihook_test_fork_chain),
                                  reinterpret_cast<void*>(&fork_chain_repl),
                                  YUKIIHOOK_C_UNHOOK_RESTORE_BYTES) != YUKIIHOOK_C_SUCCESS ||
         yukiihook_c_hook_uninstall(stealth_h, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES) !=
@@ -1619,13 +1813,13 @@ __attribute__((noinline)) void run_native_atfork_hook_isolation_subtest() {
     yukiihook_c_drain_retired(1);
     void* c_orig = nullptr;
     yukiihook_c_hook* c_h = nullptr;
-    if (yukiihook_c_hook_install(reinterpret_cast<void*>(&fork_stealth_target_fn),
+    if (yukiihook_c_hook_install(reinterpret_cast<void*>(&yukiihook_test_fork_isolation),
                                  reinterpret_cast<void*>(&fork_stealth_child_repl), nullptr,
                                  &c_orig, &c_h) != YUKIIHOOK_C_SUCCESS) {
       _exit(43);
     }
     g_orig_stealth_child.store(reinterpret_cast<TargetFn>(c_orig), std::memory_order_release);
-    if (fork_stealth_target_fn(6) != 733) _exit(44);
+    if (yukiihook_test_fork_isolation(6) != 733) _exit(44);
     if (yukiihook_c_hook_uninstall(c_h, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES) != YUKIIHOOK_C_SUCCESS)
       _exit(45);
     yukiihook_c_drain_retired(1);
@@ -1638,12 +1832,12 @@ __attribute__((noinline)) void run_native_atfork_hook_isolation_subtest() {
   mgmt_worker.join();
 #if YUKIIHOOK_ARCH_SUPPORTED
   hot_worker.join();
-  TEST_CHECK(fork_stealth_target_fn(6) == 333);
+  TEST_CHECK(yukiihook_test_fork_isolation(6) == 333);
   TEST_CHECK(yukiihook_c_hook_uninstall(stealth_h, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES) ==
                  YUKIIHOOK_C_SUCCESS &&
              yukiihook_c_hook_uninstall(direct_h, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES) ==
                  YUKIIHOOK_C_SUCCESS &&
-             yukiihook_c_chain_unhook(reinterpret_cast<void*>(&fork_chain_fn),
+             yukiihook_c_chain_unhook(reinterpret_cast<void*>(&yukiihook_test_fork_chain),
                                       reinterpret_cast<void*>(&fork_chain_repl),
                                       YUKIIHOOK_C_UNHOOK_RESTORE_BYTES) == YUKIIHOOK_C_SUCCESS);
   g_orig_fork_target.store(nullptr, std::memory_order_release);
@@ -1779,6 +1973,23 @@ void test_host_embedding_and_trim_idle_contracts() {
       TEST_CHECK(post_sa.sa_sigaction != &yukiihook::sig_guard::detail::probe_signal_handler);
     }
   }
+
+  // Reinstall over an intervening one-shot action. It blocks teardown until it fires,
+  // at which point the disposition to restore is SIG_DFL.
+  TEST_CHECK(sigaction(SIGILL, &foreign_sa, &prev_ill) == 0);
+  TEST_CHECK(yukiihook::sig_guard::ensure_sigill_with_first_chance(nullptr));
+  static volatile sig_atomic_t delivered = 0;
+  struct sigaction once{};
+  once.sa_handler = [](int) { delivered = 1; };
+  sigemptyset(&once.sa_mask);
+  once.sa_flags = SA_RESETHAND;
+  TEST_CHECK(sigaction(SIGILL, &once, nullptr) == 0);
+  TEST_CHECK(yukiihook::sig_guard::ensure_sigill_with_first_chance(nullptr));
+  TEST_CHECK(yukiihook::sig_guard::teardown_if_idle() == YUKIIHOOK_C_CONCURRENT_UNSAFE);
+  TEST_CHECK(raise(SIGILL) == 0 && delivered == 1);
+  TEST_CHECK(yukiihook::sig_guard::teardown_if_idle() == YUKIIHOOK_C_SUCCESS);
+  TEST_CHECK(sigaction(SIGILL, nullptr, &cur_sa) == 0 && cur_sa.sa_handler == SIG_DFL);
+  TEST_CHECK(sigaction(SIGILL, &prev_ill, nullptr) == 0);
 #else
   (void)foreign_dummy_sig_handler;
 #endif
@@ -1914,6 +2125,9 @@ void test_fork_safety_contracts(bool under_qemu) {
 int main() {
 #if defined(__linux__)
   const bool under_qemu = running_under_qemu_linux_user();
+#if YUKIIHOOK_ENABLE_RECORDER
+  test_concurrent_recorder();
+#endif
   test_raw_sys_mutex_and_zero_tls();
   test_arena_and_sig_guard();
   test_quiesce_and_patch_backend(under_qemu);

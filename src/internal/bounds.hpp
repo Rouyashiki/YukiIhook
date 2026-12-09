@@ -185,6 +185,9 @@ void sanitize_after_fork_child() noexcept;
 [[nodiscard]] size_t vma_tail_from(const VmaRange* vmas, size_t count, uintptr_t addr) noexcept;
 [[nodiscard]] size_t gnu_hash_sym_count(const VmaRange* vmas, size_t vma_count,
                                         uintptr_t gnu_hash_addr) noexcept;
+#if defined(__aarch64__) && !YUKIIHOOK_ENABLE_SIG_GUARD
+[[nodiscard]] bool readable_mapping_without_mte(uintptr_t address) noexcept;
+#endif
 [[nodiscard]] bool exec_addr_readable(uintptr_t address, size_t size = 4U) noexcept;
 
 [[nodiscard]] bool read_uleb128(const VmaRange* vmas, size_t vma_count, uintptr_t* cursor,

@@ -178,14 +178,15 @@ struct YukiihookDispatchEnterResult {
 
 __attribute__((visibility("hidden"), used)) YukiihookDispatchEnterResult yukiihook_proxy_enter(
     void* raw_record, uintptr_t caller_lr, uintptr_t entry_sp, uintptr_t caller_fp) noexcept;
-__attribute__((visibility("hidden"), used)) YukiihookDispatchEnterResult
-yukiihook_proxy_enter_gcs(void* raw_record, uintptr_t caller_lr, uintptr_t entry_sp,
-                          uintptr_t caller_fp, uintptr_t gcs_frame_fp) noexcept;
+__attribute__((visibility("hidden"), used)) YukiihookDispatchEnterResult yukiihook_proxy_enter_gcs(
+    void* raw_record, uintptr_t caller_lr, uintptr_t entry_sp, uintptr_t caller_fp,
+    uintptr_t native_header, const uint64_t* saved_callee) noexcept;
 __attribute__((visibility("hidden"), used)) void yukiihook_proxy_exit_gcs(
-    uintptr_t exit_sp) noexcept;
+    uintptr_t exit_sp, uintptr_t gcs_header) noexcept;
 __attribute__((visibility("hidden"))) void yukiihook_proxy_dispatch_a64() noexcept;
 __attribute__((visibility("hidden"))) void yukiihook_proxy_dispatch_a64_end() noexcept;
 __attribute__((visibility("hidden"))) void yukiihook_proxy_dispatch_gcs_a64() noexcept;
+extern const char yukiihook_proxy_gcs_target_return_a64[] __attribute__((visibility("hidden")));
 __attribute__((visibility("hidden"))) void yukiihook_proxy_dispatch_gcs_a64_end() noexcept;
 __attribute__((visibility("hidden"))) void yukiihook_proxy_exit_a64() noexcept;
 #if YUKIIHOOK_ENABLE_INSTRUMENT
@@ -198,14 +199,15 @@ __attribute__((visibility("hidden"), used)) YukiihookDispatchEnterResult yukiiho
     void* raw_hub, yukiihook_c_register_context* ctx, uintptr_t entry_sp) noexcept;
 __attribute__((visibility("hidden"), used)) YukiihookDispatchEnterResult
 yukiihook_listener_enter_gcs(void* raw_hub, yukiihook_c_register_context* ctx, uintptr_t entry_sp,
-                             uintptr_t gcs_frame_fp) noexcept;
+                             uintptr_t native_header) noexcept;
 __attribute__((visibility("hidden"), used)) uintptr_t
-yukiihook_listener_exit(yukiihook_c_register_context* ctx) noexcept;
+yukiihook_listener_exit(yukiihook_c_register_context* ctx, uintptr_t gcs_header) noexcept;
 __attribute__((visibility("hidden"), used)) void yukiihook_listener_exit_gcs(
-    yukiihook_c_register_context* ctx) noexcept;
+    yukiihook_c_register_context* ctx, uintptr_t gcs_header) noexcept;
 __attribute__((visibility("hidden"))) void yukiihook_listener_dispatch_a64() noexcept;
 __attribute__((visibility("hidden"))) void yukiihook_listener_dispatch_a64_end() noexcept;
 __attribute__((visibility("hidden"))) void yukiihook_listener_dispatch_gcs_a64() noexcept;
+extern const char yukiihook_listener_gcs_target_return_a64[] __attribute__((visibility("hidden")));
 __attribute__((visibility("hidden"))) void yukiihook_listener_dispatch_gcs_a64_end() noexcept;
 __attribute__((visibility("hidden"))) void yukiihook_listener_exit_a64() noexcept;
 #endif
@@ -236,7 +238,7 @@ yukiihook_instrument_ehabi_personality(_Unwind_State state, _Unwind_Control_Bloc
 __attribute__((visibility("hidden"), used)) uint64_t yukiihook_listener_enter(
     void* raw_hub, yukiihook_c_register_context* ctx, uintptr_t entry_sp) noexcept;
 __attribute__((visibility("hidden"), used)) uintptr_t
-yukiihook_listener_exit(yukiihook_c_register_context* ctx) noexcept;
+yukiihook_listener_exit(yukiihook_c_register_context* ctx, uintptr_t gcs_header) noexcept;
 __attribute__((visibility("hidden"), target("arm"))) void
 yukiihook_listener_dispatch_a32() noexcept;
 __attribute__((visibility("hidden"))) void yukiihook_listener_dispatch_a32_end() noexcept;
@@ -256,7 +258,8 @@ __attribute__((visibility("hidden"), used)) uintptr_t
 yukiihook_a32_deflector_lookup(uintptr_t return_key) noexcept;
 #endif
 __attribute__((visibility("hidden"),
-               used)) uintptr_t yukiihook_proxy_exit(uintptr_t exit_sp) noexcept;
+               used)) uintptr_t yukiihook_proxy_exit(uintptr_t exit_sp,
+                                                     uintptr_t gcs_header) noexcept;
 #if YUKIIHOOK_ENABLE_INSTRUMENT
 __attribute__((visibility("hidden"), used)) uintptr_t
 yukiihook_instrument_invoke(void* raw_record, yukiihook_c_register_context* ctx) noexcept;
@@ -512,7 +515,15 @@ static_assert(offsetof(InstrumentRecord, address) == 16U,
               "InstrumentRecord::address must stay at offset 16 for ARM32 asm");
 #endif
 
-inline constexpr size_t kGcsMaxStackArgWindow = 256U;
+#if defined(__aarch64__)
+struct EngineThreadSlot;
+struct GcsReturnFrame {
+  a64::GcsFrameHeader header;
+  EngineThreadSlot* owner;
+  uint32_t index;
+};
+static_assert(offsetof(GcsReturnFrame, header) == 0U);
+#endif
 inline constexpr uintptr_t kOverrideLrGcsPushmFlag = uintptr_t{1};
 
 struct ProxyShadowFrame {
@@ -526,7 +537,7 @@ struct ProxyShadowFrame {
   int32_t unwind_slot = 0;
   bool full_sve = false;
   CurrentHookContext prev_ctx{};
-  uintptr_t gcs_frame_fp = 0U;
+  uintptr_t gcs_header = 0U;
 };
 
 struct ProxyShadowExt {
@@ -536,6 +547,9 @@ struct ProxyShadowExt {
   static constexpr uint32_t kExtCap = 56U;
 #endif
   ProxyShadowFrame frames[kExtCap]{};
+#if defined(__aarch64__)
+  GcsReturnFrame gcs_headers[kExtCap];
+#endif
 };
 
 struct ProxyShadowStack {
@@ -549,6 +563,9 @@ struct ProxyShadowStack {
 
   struct FrameArray {
     ProxyShadowFrame inline_buf[kInlineCap]{};
+#if defined(__aarch64__)
+    GcsReturnFrame gcs_headers[kInlineCap];
+#endif
     std::atomic<ProxyShadowExt*> ext{nullptr};
 
     [[nodiscard]] ProxyShadowFrame& operator[](size_t idx) noexcept {
@@ -678,7 +695,10 @@ struct ListenerShadowFrame {
   uint32_t slot_count;
   ListenerCallSlot* overflow_slots;
   ListenerCallSlot slots[kInlineListenerSlots];
-  uintptr_t gcs_frame_fp;
+  uintptr_t gcs_header;
+#if defined(__aarch64__)
+  uintptr_t gcs_leave_x23;
+#endif
 };
 
 inline void free_listener_frame_overflow(ListenerShadowFrame& frame) noexcept {
@@ -691,6 +711,9 @@ inline void free_listener_frame_overflow(ListenerShadowFrame& frame) noexcept {
 struct ListenerShadowExt {
   static constexpr uint32_t kExtCap = 28U;
   ListenerShadowFrame frames[kExtCap];
+#if defined(__aarch64__)
+  GcsReturnFrame gcs_headers[kExtCap];
+#endif
 };
 
 struct ListenerShadowStack {
@@ -699,6 +722,9 @@ struct ListenerShadowStack {
 
   struct FrameArray {
     ListenerShadowFrame inline_buf[kInlineCap];
+#if defined(__aarch64__)
+    GcsReturnFrame gcs_headers[kInlineCap];
+#endif
     std::atomic<ListenerShadowExt*> ext{nullptr};
 
     [[nodiscard]] ListenerShadowFrame& operator[](size_t idx) noexcept {
@@ -894,6 +920,11 @@ struct CommittingTxNode {
 };
 
 struct EngineThreadSlot {
+  // -1 and -2 are transient owners. A detached slot remains searchable by returning
+  // fibers but cannot be mistaken for a new thread with the same numerical TID.
+  static constexpr bool can_hold_return_frames(pid_t tid) noexcept { return tid > 0 || tid < -2; }
+  // The same transform recovers the original TID for abandoned transaction cleanup.
+  static constexpr pid_t detached_tid(pid_t tid) noexcept { return -(tid + 2); }
   static constexpr uint64_t pack_owner_state(uint32_t gen, pid_t tid) noexcept {
     return (static_cast<uint64_t>(gen) << 32U) | static_cast<uint64_t>(static_cast<uint32_t>(tid));
   }
@@ -942,6 +973,8 @@ struct EngineThreadSlot {
   SuspendedTxOverflowNode* suspended_tx_overflow = nullptr;
   CommittingTxNode* committing_tx_head = nullptr;
 #if defined(__aarch64__)
+  uintptr_t pthread_stack_begin = 0U;
+  uintptr_t pthread_stack_end = 0U;
   uint32_t deferred_a64_unwind_slot_plus1 = 0U;
 #endif
 #if defined(__aarch64__) || defined(__arm__)
@@ -960,12 +993,14 @@ static_assert(std::is_trivially_destructible_v<EngineThreadSlot>,
 
 struct ScopedShadowMut {
   EngineThreadSlot* slot = nullptr;
+  pid_t reservation = 0;
   bool acquired = false;
 
-  ScopedShadowMut(EngineThreadSlot* s, pid_t self_tid) noexcept : slot(s) {
+  ScopedShadowMut(EngineThreadSlot* s, pid_t self_tid, bool wait_for_owner = false) noexcept
+      : slot(s) {
     if (s == nullptr || self_tid <= 0) return;
     if (s->shadow_mut_tid.load(std::memory_order_acquire) == self_tid) return;
-    for (uint32_t spin = 0U; spin != 4096U; ++spin) {
+    for (uint32_t spin = 0U;; ++spin) {
       pid_t expected = 0;
       if (s->shadow_mut_tid.compare_exchange_weak(expected, self_tid, std::memory_order_acquire,
                                                   std::memory_order_relaxed)) {
@@ -973,6 +1008,24 @@ struct ScopedShadowMut {
         return;
       }
       if (expected == self_tid) return;
+      if (expected == -self_tid &&
+          s->shadow_mut_tid.compare_exchange_strong(expected, self_tid, std::memory_order_acquire,
+                                                    std::memory_order_relaxed)) {
+        // Other atfork callbacks on this thread can invoke hooks before the snapshot.
+        reservation = -self_tid;
+        acquired = true;
+        return;
+      }
+      if (spin == 4095U) {
+        if (!wait_for_owner && expected >= 0) return;
+        // A fork without atfork handlers can leave a vanished lock holder.
+        const pid_t holder = expected < 0 ? -expected : expected;
+        if (holder > 0 && raw_sys::sys_tgkill(raw_sys::sys_getpid(), holder, 0) == -ESRCH &&
+            s->shadow_mut_tid.load(std::memory_order_acquire) == expected)
+          return;
+        raw_sys::sys_sched_yield();
+        spin = 0U;
+      }
 #if defined(__aarch64__) || defined(__arm__)
       asm volatile("yield" ::: "memory");
 #elif defined(__x86_64__)
@@ -984,7 +1037,7 @@ struct ScopedShadowMut {
   ScopedShadowMut& operator=(const ScopedShadowMut&) = delete;
   ~ScopedShadowMut() noexcept {
     if (acquired && slot != nullptr) {
-      slot->shadow_mut_tid.store(0, std::memory_order_release);
+      slot->shadow_mut_tid.store(reservation, std::memory_order_release);
     }
   }
 };
@@ -1014,6 +1067,41 @@ static_assert(std::is_trivially_destructible_v<EngineThreadTable>,
               "EngineThreadTable must remain trivially destructible");
 
 extern EngineThreadTable g_thread_table;
+
+template <typename TryPop>
+[[nodiscard]] bool pop_from_shadow_owner(EngineThreadSlot* cur_slot, uintptr_t exit_sp,
+                                         [[maybe_unused]] uintptr_t gcs_header,
+                                         TryPop&& try_pop_from_slot) noexcept {
+#if defined(__aarch64__)
+  // The live return frame pins its owner and its storage until this pop.
+  if (gcs_header != 0U) {
+    auto* owner = reinterpret_cast<const GcsReturnFrame*>(gcs_header)->owner;
+    return try_pop_from_slot(*owner, false);
+  }
+#endif
+  if (cur_slot != nullptr && try_pop_from_slot(*cur_slot, true)) {
+    return true;
+  }
+  if (exit_sp == 0U) return false;
+
+  g_thread_table.active_walkers.fetch_add(1U, std::memory_order_seq_cst);
+  bool found = false;
+  for (size_t i = 0U; i != EngineThreadTable::kInlineCap && !found; ++i) {
+    EngineThreadSlot& s = g_thread_table.inline_slots[i];
+    if (&s == cur_slot || !EngineThreadSlot::can_hold_return_frames(s.load_owner_tid())) continue;
+    found = try_pop_from_slot(s, false);
+  }
+  for (EngineThreadSegment* seg = g_thread_table.overflow_head.load(std::memory_order_acquire);
+       seg != nullptr && !found; seg = seg->next.load(std::memory_order_acquire)) {
+    for (size_t i = 0U; i != EngineThreadSegment::kCap && !found; ++i) {
+      EngineThreadSlot& s = seg->slots[i];
+      if (&s == cur_slot || !EngineThreadSlot::can_hold_return_frames(s.load_owner_tid())) continue;
+      found = try_pop_from_slot(s, false);
+    }
+  }
+  g_thread_table.active_walkers.fetch_sub(1U, std::memory_order_release);
+  return found;
+}
 
 struct ParsedOptions {
   bool prefer_relative = true;
@@ -1057,8 +1145,39 @@ void dispatch_vec_and_unwind_sanitize_after_fork_child() noexcept;
 
 void reclaim_dead_and_empty_thread_segments() noexcept;
 [[nodiscard]] int32_t trim_thread_table_if_idle(bool single_threaded) noexcept;
-[[nodiscard]] size_t compute_gcs_stack_copy_bytes(EngineThreadSlot* tslot,
-                                                  uintptr_t caller_sp) noexcept;
+#if defined(__aarch64__)
+void remember_pthread_stack(EngineThreadSlot& slot) noexcept;
+void prune_a64_frames_from_registers(EngineThreadSlot& slot, uintptr_t fp, uintptr_t sp,
+                                     uintptr_t lr, uintptr_t pc, const uint64_t* saved_callee,
+                                     bool exact_pc) noexcept;
+
+template <typename Stack>
+[[nodiscard]] uintptr_t save_gcs_frame(EngineThreadSlot& owner, Stack& stack,
+                                       uintptr_t native_header, uintptr_t entry_sp,
+                                       uintptr_t x23 = 0U) noexcept {
+  // Frames can be removed out of order. A surviving invocation keeps its header
+  // address even if the corresponding shadow frame moves down a slot.
+  static_assert(Stack::kMaxCap <= 64U);
+  uint64_t used = 0U;
+  for (uint32_t i = 0U; i < stack.depth; ++i) {
+    const auto* hdr = reinterpret_cast<const GcsReturnFrame*>(stack.frames[i].gcs_header);
+    if (hdr != nullptr) used |= uint64_t{1} << hdr->index;
+  }
+  const uint32_t i = static_cast<uint32_t>(__builtin_ctzll(~used));
+  GcsReturnFrame& frame =
+      i < Stack::kInlineCap
+          ? stack.frames.gcs_headers[i]
+          : stack.frames.ext.load(std::memory_order_relaxed)->gcs_headers[i - Stack::kInlineCap];
+  auto& hdr = frame.header;
+  raw_sys::raw_copy_bytes(&hdr, reinterpret_cast<const void*>(native_header),
+                          offsetof(a64::GcsFrameHeader, entry_sp));
+  hdr.entry_sp = entry_sp;
+  hdr.x23 = x23;
+  frame.owner = &owner;
+  frame.index = i;
+  return reinterpret_cast<uintptr_t>(&hdr);
+}
+#endif
 [[nodiscard]] EngineThreadSlot* find_current_thread_slot(bool non_blocking = false) noexcept;
 [[nodiscard]] EngineThreadSlot* get_or_alloc_thread_slot() noexcept;
 [[nodiscard]] bool single_threaded_and_outside_dispatch() noexcept;
@@ -1111,6 +1230,7 @@ struct ScopedErrno {
 };
 
 [[nodiscard]] bool pop_matching_listener_shadow_frame(EngineThreadSlot* cur_slot, uintptr_t exit_sp,
+                                                      uintptr_t gcs_header,
                                                       ListenerShadowFrame* out_frame,
                                                       EngineThreadSlot** out_owner_slot) noexcept;
 
@@ -1201,11 +1321,9 @@ void disarm_abandoned_tx_listener_pre_slots(yukiihook_c_listener* listener) noex
 }
 #endif
 void rollback_tx_chunk_list(TxBatchList::Chunk* head) noexcept;
-void defer_abandoned_tx_chunks(TxBatchList::Chunk* head, pid_t owner_tid = 0) noexcept;
 void defer_abandoned_tx_chunks_unlocked(TxBatchList::Chunk* head, pid_t owner_tid = 0) noexcept;
 void drain_abandoned_tx_rollbacks() noexcept;
 void core_hook_sanitize_after_fork_child() noexcept;
-void engine_lock_for_fork_prepare() noexcept;
 [[nodiscard]] bool engine_try_lock_for_fork_prepare_until(uint64_t deadline_ns) noexcept;
 void engine_unlock_after_fork_parent() noexcept;
 extern std::atomic<pid_t> g_tx_mutex_owner_tid;

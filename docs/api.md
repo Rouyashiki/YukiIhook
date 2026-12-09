@@ -4,6 +4,11 @@ Public entry points are declared in `include/yukiihook.h` (C11 ABI v1, binary
 backward-compatible) and wrapped in `include/yukiihook.hpp` (header-only C++17
 under `namespace yukiihook`).
 
+The C option initializers in the current header pass the caller's structure size.
+The original binary entry points initialize the complete published v1 layouts,
+including `diagnostics`, `sym_version` and `resolve_flags`. Callers that allocate only
+the shorter supported prefixes can pass their byte counts to the `_init_sized` functions.
+
 ## Patch Backends & Batch Transactions
 
 YukiIhook separates instruction relocation from target code-page writes through
@@ -155,7 +160,10 @@ multiplexing a single 8-byte cave across `±16 MiB`), `A32_FAR_ABS`,
   `yukiihook_c_invocation_is_original_skipped` /
   `yukiihook::is_original_skipped`) and ARM64 GCS / SVE / ARM32 VFP invariants.
   Attaching `on_enter` without `on_leave` never rewrites `LR` and remains
-  compatible with ARM64 hardware GCS.
+  compatible with ARM64 hardware GCS. In strict GCS mode, a listener with an
+  active `on_leave` keeps the native `x29` frame chain and passes the `x20` value selected
+  by `on_enter` to the target. It uses `x23` for its return record while the target
+  runs and restores the selected `x23` in the context passed to `on_leave`.
 - **Thread Ignore**: `yukiihook_c_ignore_current_thread()` /
   `yukiihook_c_unignore_current_thread()` (`yukiihook::ThreadIgnoreGuard`)
   suppresses proxy, closure, non-`UNIGNORABLE` listener, and instrumentation

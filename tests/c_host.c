@@ -227,7 +227,38 @@ static void test_patch_and_quiesce(void) {
 }
 #endif
 
+// Use the link names an application compiled with the original v1 headers imports.
+extern void legacy_install_init(void*) __asm__("yukiihook_c_install_options_init");
+extern void legacy_symbol_init(void*) __asm__("yukiihook_c_symbol_hook_options_init");
+
 static void test_abi_and_policies(void) {
+  yukiihook_c_install_options install_init;
+  yukiihook_c_symbol_hook_options symbol_init;
+  memset(&install_init, 0xa5, sizeof(install_init));
+  memset(&symbol_init, 0xa5, sizeof(symbol_init));
+  legacy_install_init(&install_init);
+  legacy_symbol_init(&symbol_init);
+  TEST_CHECK(install_init.struct_size == sizeof(install_init) && install_init.diagnostics == NULL);
+  TEST_CHECK(symbol_init.struct_size == sizeof(symbol_init) && symbol_init.sym_version == NULL &&
+             symbol_init.resolve_flags == 0U && symbol_init.reserved == 0U);
+  memset(&install_init, 0xa5, sizeof(install_init));
+  memset(&symbol_init, 0xa5, sizeof(symbol_init));
+  yukiihook_c_install_options_init_sized(&install_init,
+                                         offsetof(yukiihook_c_install_options, diagnostics));
+  yukiihook_c_symbol_hook_options_init_sized(
+      &symbol_init, offsetof(yukiihook_c_symbol_hook_options, sym_version));
+  TEST_CHECK(install_init.struct_size == offsetof(yukiihook_c_install_options, diagnostics));
+  TEST_CHECK(symbol_init.struct_size == offsetof(yukiihook_c_symbol_hook_options, sym_version));
+  for (size_t i = install_init.struct_size; i < sizeof(install_init); ++i)
+    TEST_CHECK(((unsigned char*)&install_init)[i] == 0xa5);
+  for (size_t i = symbol_init.struct_size; i < sizeof(symbol_init); ++i)
+    TEST_CHECK(((unsigned char*)&symbol_init)[i] == 0xa5);
+  yukiihook_c_install_options_init(&install_init);
+  yukiihook_c_symbol_hook_options_init(&symbol_init);
+  TEST_CHECK(install_init.struct_size == sizeof(install_init) && install_init.diagnostics == NULL);
+  TEST_CHECK(symbol_init.struct_size == sizeof(symbol_init) && symbol_init.sym_version == NULL &&
+             symbol_init.resolve_flags == 0U && symbol_init.reserved == 0U);
+
   TEST_CHECK(yukiihook_c_get_abi_version() == YUKIIHOOK_C_ABI_VERSION &&
              yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_USERSPACE_BACKEND) == 1 &&
              yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_ARM64_ENGINE) == YUKIIHOOK_ARCH_ARM64 &&

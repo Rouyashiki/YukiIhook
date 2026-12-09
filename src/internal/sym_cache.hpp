@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
 
 #include "internal/arena.hpp"
@@ -43,18 +44,67 @@ struct CachedSym {
 };
 static_assert(sizeof(CachedSym) == 32U, "CachedSym layout must remain 32 bytes");
 
+[[nodiscard]] inline int sym_rank(uint8_t st_info, bool include_objects = false) noexcept {
+  const uint8_t type = ELF32_ST_TYPE(st_info);
+  const uint8_t bind = ELF32_ST_BIND(st_info);
+  const int bind_prio = (bind == STB_GLOBAL) ? 3 : ((bind == STB_WEAK) ? 2 : 1);
+  if (type == STT_FUNC || type == STT_GNU_IFUNC) return 3 + bind_prio;
+  if (type == STT_NOTYPE || (include_objects && type == STT_OBJECT)) return bind_prio;
+  return 0;
+}
+
 [[nodiscard]] inline bool is_code_sym(uint8_t st_info) noexcept {
   const uint8_t type = ELF32_ST_TYPE(st_info);
   return type == STT_FUNC || type == STT_GNU_IFUNC;
 }
 
-[[nodiscard]] inline uint64_t strip_code_sym_thumb(uint64_t val, uint8_t st_info) noexcept {
+[[nodiscard]] inline uint64_t symbol_address_key(uint64_t val, uint8_t st_info) noexcept {
 #if defined(__arm__)
   if (is_code_sym(st_info)) return val & ~uint64_t{1};
+#elif defined(__aarch64__)
+  // HWASan stores its software tag in the top byte of data symbol values.
+  if (ELF32_ST_TYPE(st_info) == STT_OBJECT) return val & UINT64_C(0x00ffffffffffffff);
 #else
   (void)st_info;
 #endif
   return val;
+}
+
+struct LoadSegments {
+  const ElfW(Phdr) * phdrs;
+  size_t count;
+
+  [[nodiscard]] bool contains_object(uint8_t info, uint16_t shndx, uint64_t value, uint64_t size,
+                                     bool exclude_elf_header = false) const noexcept {
+    if (ELF32_ST_TYPE(info) != STT_OBJECT || shndx == SHN_ABS) return true;
+    if (shndx == SHN_UNDEF || shndx >= SHN_LORESERVE) return false;
+    value = symbol_address_key(value, info);
+    for (size_t i = 0U; i < count; ++i) {
+      const auto& ph = phdrs[i];
+      if (ph.p_type != PT_LOAD || value < ph.p_vaddr) continue;
+      const uint64_t delta = value - ph.p_vaddr;
+      if (delta >= ph.p_memsz || size > ph.p_memsz - delta) continue;
+      if (exclude_elf_header && ph.p_offset == 0U && delta < sizeof(ElfW(Ehdr))) continue;
+      return true;
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool contains_object(const ElfW(Sym) & sym,
+                                     bool exclude_elf_header = false) const noexcept {
+    return contains_object(sym.st_info, sym.st_shndx, sym.st_value, sym.st_size,
+                           exclude_elf_header);
+  }
+};
+
+// File section headers can be unaligned, including inside .gnu_debugdata.
+[[nodiscard]] inline bool object_has_runtime_address(const ElfW(Sym) & sym, const uint8_t* sections,
+                                                     size_t section_count) noexcept {
+  if (ELF32_ST_TYPE(sym.st_info) != STT_OBJECT || sym.st_shndx == SHN_ABS) return true;
+  if (sym.st_shndx == SHN_UNDEF || sym.st_shndx >= section_count) return false;
+  ElfW(Shdr) section{};
+  std::memcpy(&section, sections + size_t{sym.st_shndx} * sizeof(section), sizeof(section));
+  return (section.sh_flags & SHF_ALLOC) != 0U;
 }
 
 [[nodiscard]] bool is_safe_clone_suffix(const char* suffix) noexcept;
@@ -206,7 +256,8 @@ inline void enumerate_cached_mappings(EmitFn&& emit) noexcept {
 
 [[nodiscard]] bool lookup_symbol_in_blob(const CacheBlob& blob, const char* sym_name,
                                          uint8_t allowed_sources, bool allow_clone_suffix,
-                                         ElfW(Sym) * sym_out) noexcept;
+                                         ElfW(Sym) * sym_out, bool include_objects = false,
+                                         const LoadSegments* loads = nullptr) noexcept;
 void query_bounds_in_blob(const CacheBlob& blob, uintptr_t load_bias, uintptr_t target_addr,
                           size_t* exact_size, size_t* next_gap, bool* variant_pcs_out,
                           uintptr_t* containing_start_out = nullptr) noexcept;

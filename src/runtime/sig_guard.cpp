@@ -1694,16 +1694,16 @@ int32_t teardown_if_idle() noexcept {
         return YUKIIHOOK_C_CONCURRENT_UNSAFE;
       }
       if (ill_is_ours) {
-        struct sigaction dfl_check{};
-        dfl_check.sa_handler = SIG_DFL;
         const uint32_t active_idx = st.old_ill_active_idx.load(std::memory_order_acquire) & 1U;
-        const struct sigaction& effective_old_ill =
-            st.ill_reset_done.load(std::memory_order_acquire) ? dfl_check
-                                                              : st.old_ill_slots[active_idx];
+        const struct sigaction& chained = st.old_ill_slots[active_idx];
         if (st.old_ill_valid.load(std::memory_order_acquire) &&
-            st.initial_old_ill_valid.load(std::memory_order_acquire) &&
-            !detail::same_sigaction_target(effective_old_ill, st.initial_old_ill)) {
-          return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+            st.initial_old_ill_valid.load(std::memory_order_acquire)) {
+          // A delivered one-shot action has reverted to SIG_DFL. A reset inside a
+          // nested handler does not disarm a persistent handler above it.
+          const bool can_restore = st.ill_reset_done.load(std::memory_order_acquire)
+                                       ? (chained.sa_flags & SA_RESETHAND) != 0
+                                       : detail::same_sigaction_target(chained, st.initial_old_ill);
+          if (!can_restore) return YUKIIHOOK_C_CONCURRENT_UNSAFE;
         }
         restore_ill = true;
       }

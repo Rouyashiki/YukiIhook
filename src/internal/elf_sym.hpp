@@ -87,10 +87,12 @@ inline constexpr uint32_t kAllKnownResolveFlags =
 [[nodiscard]] bool resolve_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs,
                                            size_t phnum, const char* image_name,
                                            const char* sym_name, const char* sym_version,
-                                           uint32_t flags, ResolvedSymbol* out) noexcept;
+                                           uint32_t flags, ResolvedSymbol* out,
+                                           bool include_objects = false) noexcept;
 [[nodiscard]] int32_t resolve_symbol_global(const char* lib_name, const char* sym_name,
                                             const char* sym_version, uint32_t flags,
-                                            ResolvedSymbol* out) noexcept;
+                                            ResolvedSymbol* out,
+                                            bool include_objects = false) noexcept;
 [[nodiscard]] int32_t enumerate_symbols_global(const char* lib_name, uint32_t flags,
                                                yukiihook_c_symbol_visit_fn visitor,
                                                void* user_data) noexcept;

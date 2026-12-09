@@ -38,7 +38,7 @@ namespace yukiihook::detail::engine_internal {
 
 #if YUKIIHOOK_ENABLE_LISTENER
 bool pop_matching_listener_shadow_frame(EngineThreadSlot* cur_slot, uintptr_t raw_exit_sp,
-                                        ListenerShadowFrame* out_frame,
+                                        uintptr_t gcs_header, ListenerShadowFrame* out_frame,
                                         EngineThreadSlot** out_owner_slot) noexcept {
   if (out_owner_slot != nullptr) *out_owner_slot = nullptr;
   if (out_frame == nullptr) return false;
@@ -49,8 +49,10 @@ bool pop_matching_listener_shadow_frame(EngineThreadSlot* cur_slot, uintptr_t ra
     void* free_ext = nullptr;
     bool matched = false;
     {
-      ScopedShadowMut mut(&slot, self_tid);
-      if (!mut.acquired || slot.listener_stack.depth == 0U) return false;
+      ScopedShadowMut mut(&slot, self_tid, gcs_header != 0U);
+      if (!mut.acquired || !EngineThreadSlot::can_hold_return_frames(slot.load_owner_tid()) ||
+          slot.listener_stack.depth == 0U)
+        return false;
       const uint32_t cur_depth = slot.listener_stack.depth;
       uint32_t match_idx = cur_depth;
       if (allow_any_top && exit_sp == 0U) {
@@ -58,8 +60,9 @@ bool pop_matching_listener_shadow_frame(EngineThreadSlot* cur_slot, uintptr_t ra
       } else if (exit_sp != 0U) {
         for (uint32_t rem = cur_depth; rem != 0U; --rem) {
           const uint32_t idx = rem - 1U;
-          if (sig_guard::detail::strip_tbi_addr(slot.listener_stack.frames[idx].entry_sp) ==
-              exit_sp) {
+          const auto& candidate = slot.listener_stack.frames[idx];
+          if (candidate.gcs_header == gcs_header &&
+              sig_guard::detail::strip_tbi_addr(candidate.entry_sp) == exit_sp) {
             match_idx = idx;
             break;
           }
@@ -83,7 +86,7 @@ bool pop_matching_listener_shadow_frame(EngineThreadSlot* cur_slot, uintptr_t ra
         tail_ref.target_address = nullptr;
         tail_ref.slot_count = 0U;
         tail_ref.overflow_slots = nullptr;
-        tail_ref.gcs_frame_fp = 0U;
+        tail_ref.gcs_header = 0U;
         std::atomic_signal_fence(std::memory_order_acq_rel);
         slot.listener_stack.depth = next_depth;
         if (next_depth == 0U) {
@@ -97,28 +100,7 @@ bool pop_matching_listener_shadow_frame(EngineThreadSlot* cur_slot, uintptr_t ra
     return matched;
   };
 
-  if (cur_slot != nullptr && try_pop_from_slot(*cur_slot, true)) {
-    return true;
-  }
-  if (exit_sp == 0U) return false;
-
-  g_thread_table.active_walkers.fetch_add(1U, std::memory_order_seq_cst);
-  bool found = false;
-  for (size_t i = 0U; i != EngineThreadTable::kInlineCap && !found; ++i) {
-    EngineThreadSlot& s = g_thread_table.inline_slots[i];
-    if (&s == cur_slot || s.load_owner_tid(std::memory_order_acquire) <= 0) continue;
-    found = try_pop_from_slot(s, false);
-  }
-  for (EngineThreadSegment* seg = g_thread_table.overflow_head.load(std::memory_order_acquire);
-       seg != nullptr && !found; seg = seg->next.load(std::memory_order_acquire)) {
-    for (size_t i = 0U; i != EngineThreadSegment::kCap && !found; ++i) {
-      EngineThreadSlot& s = seg->slots[i];
-      if (&s == cur_slot || s.load_owner_tid(std::memory_order_acquire) <= 0) continue;
-      found = try_pop_from_slot(s, false);
-    }
-  }
-  g_thread_table.active_walkers.fetch_sub(1U, std::memory_order_release);
-  return found;
+  return pop_from_shadow_owner(cur_slot, exit_sp, gcs_header, try_pop_from_slot);
 }
 
 class ListenerManager {
@@ -1494,7 +1476,7 @@ extern "C" {
 #if defined(__aarch64__)
 __attribute__((always_inline)) static inline YukiihookDispatchEnterResult listener_enter_a64_impl(
     void* raw_hub, yukiihook_c_register_context* ctx, uintptr_t entry_sp, bool balanced_gcs,
-    uintptr_t gcs_frame_fp) noexcept {
+    uintptr_t native_header) noexcept {
   auto* hub = static_cast<ListenerTargetHub*>(raw_hub);
   if (hub == nullptr || ctx == nullptr) return {nullptr, 0U};
   if (in_internal_errno_access()) {
@@ -1514,6 +1496,7 @@ __attribute__((always_inline)) static inline YukiihookDispatchEnterResult listen
   };
   const uintptr_t init_caller_lr = static_cast<uintptr_t>(ctx->regs.arm64.lr);
   const uintptr_t init_caller_fp = static_cast<uintptr_t>(ctx->regs.arm64.fp);
+  const uintptr_t init_x23 = ctx->regs.arm64.x[23];
   const uint32_t saved_full_simd =
       raw_sys::raw_load_unaligned<uint32_t>(reinterpret_cast<const uint8_t*>(ctx) + 800U);
   if (saved_full_simd == 0U) {
@@ -1521,6 +1504,7 @@ __attribute__((always_inline)) static inline YukiihookDispatchEnterResult listen
   }
   EngineThreadSlot* tslot = get_or_alloc_thread_slot();
   if (tslot != nullptr) {
+    if (balanced_gcs && tslot->pthread_stack_end == 0U) remember_pthread_stack(*tslot);
     ctx->arch = YUKIIHOOK_C_ARCH_ARM64;
     prune_unwound_dispatch_frames(*tslot, entry_sp, init_caller_lr, init_caller_fp, 0U, false, ctx);
     prune_unwound_proxy_frames(*tslot, entry_sp, init_caller_lr, init_caller_fp, 0U, false, ctx);
@@ -1706,8 +1690,8 @@ __attribute__((always_inline)) static inline YukiihookDispatchEnterResult listen
         uintptr_t override_lr = 0U;
         uintptr_t second_out = 0U;
         if (balanced_gcs) {
-          const size_t copy_bytes = compute_gcs_stack_copy_bytes(tslot, entry_sp);
-          second_out = static_cast<uintptr_t>(copy_bytes & ~size_t{15U}) | uintptr_t{1U};
+          second_out =
+              save_gcs_frame(*tslot, tslot->listener_stack, native_header, entry_sp, init_x23);
         } else {
           override_lr = alloc_a64_unwind_exit(tslot, true, caller_lr, &slot);
           second_out = (process_gcs_mode() == GcsMode::kEnabledWithPush)
@@ -1722,7 +1706,7 @@ __attribute__((always_inline)) static inline YukiihookDispatchEnterResult listen
         frame->full_sve = false;
         frame->slot_count = 0U;
         frame->overflow_slots = nullptr;
-        frame->gcs_frame_fp = 0U;
+        frame->gcs_header = 0U;
         std::atomic_signal_fence(std::memory_order_release);
         tslot->listener_stack.depth = frame_idx + 1U;
         std::atomic_signal_fence(std::memory_order_acq_rel);
@@ -1738,7 +1722,8 @@ __attribute__((always_inline)) static inline YukiihookDispatchEnterResult listen
         frame->full_sve = full_sve;
         frame->target_address = hub->target;
         frame->slot_count = static_cast<uint32_t>(leave_count);
-        frame->gcs_frame_fp = balanced_gcs ? gcs_frame_fp : 0U;
+        frame->gcs_header = balanced_gcs ? second_out : 0U;
+        frame->gcs_leave_x23 = ctx->regs.arm64.x[23];
         if (leave_heap.ptr != nullptr) {
           frame->overflow_slots = leave_heap.ptr;
           leave_heap.release();
@@ -1766,8 +1751,8 @@ yukiihook_listener_enter(void* raw_hub, yukiihook_c_register_context* ctx,
 
 __attribute__((visibility("hidden"), used, noinline)) YukiihookDispatchEnterResult
 yukiihook_listener_enter_gcs(void* raw_hub, yukiihook_c_register_context* ctx, uintptr_t entry_sp,
-                             uintptr_t gcs_frame_fp) noexcept {
-  return listener_enter_a64_impl(raw_hub, ctx, entry_sp, true, gcs_frame_fp);
+                             uintptr_t native_header) noexcept {
+  return listener_enter_a64_impl(raw_hub, ctx, entry_sp, true, native_header);
 }
 #elif defined(__arm__)
 __attribute__((visibility("hidden"), used, noinline)) uint64_t yukiihook_listener_enter(
@@ -1983,7 +1968,7 @@ __attribute__((visibility("hidden"), used, noinline)) uint64_t yukiihook_listene
         frame->full_sve = false;
         frame->slot_count = 0U;
         frame->overflow_slots = nullptr;
-        frame->gcs_frame_fp = 0U;
+        frame->gcs_header = 0U;
         std::atomic_signal_fence(std::memory_order_release);
         tslot->listener_stack.depth = frame_idx + 1U;
         std::atomic_signal_fence(std::memory_order_acq_rel);
@@ -1999,7 +1984,7 @@ __attribute__((visibility("hidden"), used, noinline)) uint64_t yukiihook_listene
         frame->full_sve = false;
         frame->target_address = hub->target;
         frame->slot_count = static_cast<uint32_t>(leave_count);
-        frame->gcs_frame_fp = 0U;
+        frame->gcs_header = 0U;
         if (leave_heap.ptr != nullptr) {
           frame->overflow_slots = leave_heap.ptr;
           leave_heap.release();
@@ -2022,8 +2007,9 @@ __attribute__((visibility("hidden"), used, noinline)) uint64_t yukiihook_listene
 }
 #endif
 
-__attribute__((visibility("hidden"), used, noinline)) uintptr_t
-yukiihook_listener_exit(yukiihook_c_register_context* ctx) noexcept {
+__attribute__((visibility("hidden"), used,
+               noinline)) uintptr_t yukiihook_listener_exit(yukiihook_c_register_context* ctx,
+                                                            uintptr_t gcs_header) noexcept {
   uintptr_t exit_sp = 0U;
 #if defined(__aarch64__)
   if (ctx != nullptr) exit_sp = static_cast<uintptr_t>(ctx->regs.arm64.sp);
@@ -2033,7 +2019,7 @@ yukiihook_listener_exit(yukiihook_c_register_context* ctx) noexcept {
   EngineThreadSlot* tslot = find_current_thread_slot();
   EngineThreadSlot* owner_slot = nullptr;
   ListenerShadowFrame popped;
-  if (!pop_matching_listener_shadow_frame(tslot, exit_sp, &popped, &owner_slot)) {
+  if (!pop_matching_listener_shadow_frame(tslot, exit_sp, gcs_header, &popped, &owner_slot)) {
     return 0U;
   }
   if (tslot == nullptr) {
@@ -2046,7 +2032,10 @@ yukiihook_listener_exit(yukiihook_c_register_context* ctx) noexcept {
   const uintptr_t frame_entry_sp = popped.entry_sp;
   void* const frame_target_addr = popped.target_address;
 #if defined(__aarch64__)
-  if (ctx != nullptr && popped.gcs_frame_fp == 0U) {
+  if (ctx != nullptr && popped.gcs_header != 0U) {
+    ctx->regs.arm64.x[23] = popped.gcs_leave_x23;
+  }
+  if (ctx != nullptr && popped.gcs_header == 0U) {
     const uint64_t u64_lr = static_cast<uint64_t>(caller_lr);
     raw_sys::raw_store_unaligned(reinterpret_cast<uint8_t*>(ctx) + 800U, u64_lr);
   }
@@ -2147,9 +2136,10 @@ yukiihook_listener_exit(yukiihook_c_register_context* ctx) noexcept {
 }
 
 #if defined(__aarch64__)
-__attribute__((visibility("hidden"), used, noinline)) void yukiihook_listener_exit_gcs(
-    yukiihook_c_register_context* ctx) noexcept {
-  (void)yukiihook_listener_exit(ctx);
+__attribute__((visibility("hidden"), used,
+               noinline)) void yukiihook_listener_exit_gcs(yukiihook_c_register_context* ctx,
+                                                           uintptr_t gcs_header) noexcept {
+  (void)yukiihook_listener_exit(ctx, gcs_header);
 }
 #endif
 

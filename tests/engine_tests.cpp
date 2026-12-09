@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +33,11 @@
 #include <unistd.h>
 #endif
 
+#if defined(YUKIIHOOK_TEST_STRICT_GCS_FIBERS)
+#include <unwind.h>
+
+#include "engine/internal_state.hpp"
+#endif
 #include "yukiihook.hpp"
 
 extern "C" {
@@ -258,6 +264,16 @@ void* fn_to_void(Fn fn) noexcept {
 }
 
 #if defined(__linux__)
+
+bool object_tag_may_be_unavailable() {
+#if defined(__aarch64__)
+  constexpr unsigned long kHwcap2Mte = 1UL << 18U;
+  return (getauxval(AT_HWCAP2) & kHwcap2Mte) != 0U &&
+         !yukiihook::has_feature(yukiihook::Feature::kSignalGuard);
+#else
+  return false;
+#endif
+}
 
 bool running_under_qemu_linux_user() {
   if (std::getenv("YUKIIHOOK_UNDER_QEMU") != nullptr) return true;
@@ -1587,6 +1603,13 @@ struct FiberTask {
   int id = 0;
   int out = 0;
   bool done = false;
+#if defined(YUKIIHOOK_TEST_STRICT_GCS_FIBERS)
+  std::atomic<bool>* returning = nullptr;
+#endif
+#if defined(YUKIIHOOK_TEST_STRICT_GCS_FIBERS) && YUKIIHOOK_ENABLE_RAW_ATFORK
+  bool fork_on_resume = false;
+  pid_t fork_result = -1;
+#endif
 };
 
 thread_local FiberTask* g_tls_active_fiber = nullptr;
@@ -1616,12 +1639,50 @@ void init_fiber(FiberCtx* ctx, void* stack_mem, size_t stack_bytes, void (*fn)(v
 #define FIBER_MIGRATABLE_FN
 #endif
 
+#if defined(YUKIIHOOK_TEST_STRICT_GCS_FIBERS) && YUKIIHOOK_ENABLE_RAW_ATFORK
+// Keep the stack-protected fork status query entirely on the resuming thread.
+TEST_NOINLINE_TARGET void fork_in_fiber(FiberTask& task) {
+  task.fork_result = fork();
+  TEST_CHECK(task.fork_result >= 0);
+  if (task.fork_result == 0) {
+    const auto status = yukiihook::get_fork_status();
+    TEST_CHECK(status.ok() && status.value.phase == YUKIIHOOK_C_FORK_READY);
+    yukiihook::drain_retired(true);
+  }
+}
+#endif
+
+#if defined(YUKIIHOOK_TEST_STRICT_GCS_FIBERS) && YUKIIHOOK_ENABLE_BACKTRACER
+extern "C" const char yh_fiber_call_begin[], yh_fiber_call_end[];
+TEST_NOINLINE_TARGET void check_migrated_fiber_backtrace() {
+  yukiihook::BacktraceFrame frames[32]{};
+  size_t count = 0U;
+  TEST_CHECK(yukiihook::backtrace(frames, 32U, &count) == yukiihook::Error::kSuccess);
+  const auto begin = reinterpret_cast<uintptr_t>(yh_fiber_call_begin);
+  const auto end = reinterpret_cast<uintptr_t>(yh_fiber_call_end);
+  for (size_t i = 0U; i < std::min<size_t>(count, 32U); ++i) {
+    const auto pc = reinterpret_cast<uintptr_t>(frames[i].pc);
+    if (pc > begin && pc <= end) return;
+  }
+  TEST_CHECK(false && "missing caller of migrated hooked target");
+}
+#endif
+
 FIBER_MIGRATABLE_FN TEST_NOINLINE_TARGET int fiber_hooked_target(int x) {
   __asm__ volatile("" : "+r"(x) : : "memory");
   FiberTask* t = g_tls_active_fiber;
   TEST_CHECK(t != nullptr && t->sched != nullptr);
   yh_engine_fiber_switch(&t->ctx, t->sched);
+#if defined(YUKIIHOOK_TEST_STRICT_GCS_FIBERS) && YUKIIHOOK_ENABLE_BACKTRACER
+  if (t->id == 33 || t->id == 60) check_migrated_fiber_backtrace();
+#endif
+#if defined(YUKIIHOOK_TEST_STRICT_GCS_FIBERS) && YUKIIHOOK_ENABLE_RAW_ATFORK
+  if (t->fork_on_resume) fork_in_fiber(*t);
+#endif
   __asm__ volatile("" : "+r"(x) : : "memory");
+#if defined(YUKIIHOOK_TEST_STRICT_GCS_FIBERS)
+  if (t->returning != nullptr) t->returning->store(true);
+#endif
   return x * 10 + 3;
 }
 
@@ -1633,10 +1694,247 @@ FIBER_MIGRATABLE_FN TEST_NOINLINE_TARGET int fiber_closure_repl(int x) {
 
 FIBER_MIGRATABLE_FN TEST_NOINLINE_TARGET void fiber_body_fn(void* raw) {
   auto* t = static_cast<FiberTask*>(raw);
+#if defined(YUKIIHOOK_TEST_STRICT_GCS_FIBERS) && YUKIIHOOK_ENABLE_BACKTRACER
+  asm volatile(".globl yh_fiber_call_begin\nyh_fiber_call_begin:" ::: "memory");
+#endif
   t->out = fiber_hooked_target(t->id);
+#if defined(YUKIIHOOK_TEST_STRICT_GCS_FIBERS) && YUKIIHOOK_ENABLE_BACKTRACER
+  asm volatile(".globl yh_fiber_call_end\nyh_fiber_call_end:" ::: "memory");
+#endif
   t->done = true;
   yh_engine_fiber_switch(&t->ctx, t->sched);
 }
+
+#if defined(YUKIIHOOK_TEST_STRICT_GCS_FIBERS) && defined(__clang__) && YUKIIHOOK_ENABLE_LISTENER
+__attribute__((swiftcall)) TEST_NOINLINE_TARGET void* swift_context_target(
+    void* __attribute__((swift_context)) self) {
+  asm volatile("nop\n nop\n nop\n nop" : "+r"(self) : : "memory");
+  return self;
+}
+
+void test_strict_listener_swift_context() {
+  struct Context {
+    bool replace = false;
+    int original, replacement;
+  } state{};
+  yukiihook::InvocationListener spec{};
+  spec.user_data = &state;
+  spec.on_enter = [](yukiihook_c_invocation_context* ctx) {
+    auto& s = *static_cast<Context*>(ctx->listener_user_data);
+    TEST_CHECK(ctx->cpu_context->regs.arm64.x[20] == reinterpret_cast<uintptr_t>(&s.original));
+    if (s.replace) ctx->cpu_context->regs.arm64.x[20] = reinterpret_cast<uintptr_t>(&s.replacement);
+  };
+  spec.on_leave = [](yukiihook_c_invocation_context* ctx) {
+    auto& s = *static_cast<Context*>(ctx->listener_user_data);
+    TEST_CHECK(ctx->cpu_context->regs.arm64.x[20] ==
+               reinterpret_cast<uintptr_t>(s.replace ? &s.replacement : &s.original));
+    ctx->cpu_context->regs.arm64.x[20] = reinterpret_cast<uintptr_t>(&s.original);
+  };
+  auto listener = yukiihook::attach(fn_to_void(swift_context_target), spec);
+  TEST_CHECK(listener.ok());
+  TEST_CHECK(swift_context_target(&state.original) == &state.original);
+  state.replace = true;
+  TEST_CHECK(swift_context_target(&state.original) == &state.replacement);
+  TEST_CHECK(listener.value.detach() == yukiihook::Error::kSuccess);
+}
+#endif
+
+#if defined(YUKIIHOOK_TEST_STRICT_GCS_FIBERS)
+sigjmp_buf g_abandon_call;
+TEST_NOINLINE_TARGET int abandon_native_call(int x) {
+  asm volatile("" : "+r"(x) : : "memory");
+  if (x < 0) throw std::runtime_error("fiber unwind");
+  if (x != 0) siglongjmp(g_abandon_call, 1);
+  return x;
+}
+
+TEST_NOINLINE_TARGET int abandon_from_deeper_caller(UnaryFn invoke) {
+  uint8_t padding[256];
+  asm volatile("" : : "r"(padding) : "memory");
+  const int result = invoke(1);
+  asm volatile("" : : "r"(padding) : "memory");
+  return result;
+}
+
+#if YUKIIHOOK_ENABLE_LISTENER
+extern "C" const char yh_x23_call_begin[], yh_x23_call_end[];
+void test_listener_leave_unwind_x23() {
+  constexpr uintptr_t sentinel = 0x2345U;
+  bool reached = false;
+  yukiihook::InvocationListener spec{};
+  spec.user_data = &reached;
+  spec.on_enter = [](yukiihook_c_invocation_context* ctx) {
+    TEST_CHECK(ctx->cpu_context->regs.arm64.x[23] == sentinel);
+    ctx->cpu_context->regs.arm64.x[23] = 0x5678U;
+  };
+  spec.on_leave = [](yukiihook_c_invocation_context* ctx) {
+    TEST_CHECK(ctx->cpu_context->regs.arm64.x[23] == 0x5678U);
+    _Unwind_Backtrace(
+        +[](_Unwind_Context* frame, void* arg) {
+          const uintptr_t pc = _Unwind_GetIP(frame);
+          if (pc <= reinterpret_cast<uintptr_t>(yh_x23_call_begin) ||
+              pc > reinterpret_cast<uintptr_t>(yh_x23_call_end))
+            return _URC_NO_REASON;
+          TEST_CHECK(_Unwind_GetGR(frame, 23) == sentinel);
+          *static_cast<bool*>(arg) = true;
+          return _URC_END_OF_STACK;
+        },
+        ctx->listener_user_data);
+    ctx->cpu_context->regs.arm64.x[23] = sentinel;
+  };
+  auto listener = yukiihook::attach(fn_to_void(abandon_native_call), spec);
+  TEST_CHECK(listener.ok());
+  register uintptr_t saved asm("x23") = sentinel;
+  asm volatile(".globl yh_x23_call_begin\nyh_x23_call_begin:" : "+r"(saved) : : "memory");
+  int result = abandon_native_call(0);
+  asm volatile(".globl yh_x23_call_end\nyh_x23_call_end:" : "+r"(saved), "+r"(result) : : "memory");
+  TEST_CHECK(result == 0 && saved == sentinel && reached);
+  TEST_CHECK(listener.value.detach() == yukiihook::Error::kSuccess);
+}
+#endif
+
+void test_fiber_longjmp_reentry() {
+  using namespace yukiihook::detail::engine_internal;
+  yukiihook::InstallOptions options{};
+  options.no_reentrant = true;
+  auto hook = yukiihook::chain_hook_closure(
+      abandon_native_call, +[](int x) { return yukiihook::current_original<UnaryFn>()(x) + 1; },
+      nullptr, options);
+  TEST_CHECK(hook.ok());
+#if YUKIIHOOK_ENABLE_LISTENER
+  unsigned leaves = 0U;
+  yukiihook::InvocationListener spec{};
+  spec.user_data = &leaves;
+  spec.on_leave = [](yukiihook_c_invocation_context* ctx) {
+    ++*static_cast<unsigned*>(ctx->listener_user_data);
+  };
+  auto listener = yukiihook::attach(fn_to_void(abandon_native_call), spec);
+  TEST_CHECK(listener.ok());
+#endif
+  std::vector<uint8_t> stack(128U * 1024U);
+  FiberCtx scheduler{};
+  FiberTask task{};
+  task.sched = &scheduler;
+  init_fiber(
+      &task.ctx, stack.data(), stack.size(),
+      +[](void* raw) {
+        auto* t = static_cast<FiberTask*>(raw);
+        volatile UnaryFn invoke = abandon_native_call;
+        for (unsigned i = 0U; i < ProxyShadowStack::kMaxCap + 1U; ++i) {
+          if (sigsetjmp(g_abandon_call, 1) == 0) (void)invoke(1);
+        }
+        TEST_CHECK(invoke(0) == 1);
+        if (sigsetjmp(g_abandon_call, 1) == 0) (void)abandon_from_deeper_caller(invoke);
+        TEST_CHECK(invoke(0) == 1);
+        try {
+          (void)invoke(-1);
+          TEST_CHECK(false);
+        } catch (const std::runtime_error&) {
+          TEST_CHECK(invoke(0) == 1);
+        }
+        auto* slot = find_current_thread_slot();
+        TEST_CHECK(slot != nullptr && slot->proxy_stack.depth == 0U);
+#if YUKIIHOOK_ENABLE_LISTENER
+        TEST_CHECK(slot->listener_stack.depth == 0U);
+#endif
+        yh_engine_fiber_switch(&t->ctx, t->sched);
+      },
+      &task);
+  yh_engine_fiber_switch(&scheduler, &task.ctx);
+#if YUKIIHOOK_ENABLE_LISTENER
+  TEST_CHECK(leaves == 3U && listener.value.detach() == yukiihook::Error::kSuccess);
+#endif
+  TEST_CHECK(hook.value.unhook() == yukiihook::Error::kSuccess);
+  TEST_CHECK(drain_and_wait_idle());
+}
+
+void test_deferred_pthread_stack_bounds() {
+  using namespace yukiihook::detail::engine_internal;
+  struct sigaction action{}, previous{};
+  action.sa_handler = +[](int) { TEST_CHECK(get_or_alloc_thread_slot() != nullptr); };
+  action.sa_flags = SA_ONSTACK;
+  sigemptyset(&action.sa_mask);
+  TEST_CHECK(sigaction(SIGUSR1, &action, &previous) == 0);
+
+  auto abandon = [&](bool bind_on_altstack) {
+    EngineThreadSlot* slot = nullptr;
+    std::thread([&] {
+      if (bind_on_altstack) {
+        std::vector<uint8_t> mem(64U * 1024U);
+        stack_t alt{}, previous_alt{};
+        alt.ss_sp = mem.data();
+        alt.ss_size = mem.size();
+        TEST_CHECK(sigaltstack(&alt, &previous_alt) == 0 && raise(SIGUSR1) == 0);
+        TEST_CHECK(sigaltstack(&previous_alt, nullptr) == 0);
+      } else {
+        yukiihook::set_gcs_override_for_test(0);
+        TEST_CHECK(get_or_alloc_thread_slot() != nullptr);
+        yukiihook::set_gcs_override_for_test(1);
+      }
+      slot = find_current_thread_slot(true);
+      TEST_CHECK(slot && !slot->is_overflow && slot->pthread_stack_end == 0U);
+      if (sigsetjmp(g_abandon_call, 1) == 0) (void)abandon_native_call(1);
+      const auto native_sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+      TEST_CHECK(slot->pthread_stack_begin <= native_sp && native_sp < slot->pthread_stack_end);
+    }).join();
+    for (int i = 0; i < 500 && slot->load_owner_tid() != 0; ++i) {
+      yukiihook::drain_retired(true);
+      usleep(200);
+    }
+    TEST_CHECK(slot->load_owner_tid() == 0);
+  };
+
+  auto hook = yukiihook::chain_hook_closure(
+      abandon_native_call, +[](int x) { return yukiihook::current_original<UnaryFn>()(x); },
+      nullptr);
+  TEST_CHECK(hook.ok());
+  abandon(true);
+  TEST_CHECK(hook.value.unhook() == yukiihook::Error::kSuccess);
+#if YUKIIHOOK_ENABLE_LISTENER
+  yukiihook::InvocationListener spec{};
+  spec.on_leave = +[](yukiihook_c_invocation_context*) {};
+  auto listener = yukiihook::attach(fn_to_void(abandon_native_call), spec);
+  TEST_CHECK(listener.ok());
+  abandon(false);
+  TEST_CHECK(listener.value.detach() == yukiihook::Error::kSuccess);
+#endif
+  TEST_CHECK(sigaction(SIGUSR1, &previous, nullptr) == 0);
+  TEST_CHECK(drain_and_wait_idle());
+}
+
+void test_overflow_slot_pthread_stack() {
+  using namespace yukiihook::detail::engine_internal;
+  constexpr size_t workers = EngineThreadTable::kInlineCap + 2U;
+  std::atomic<size_t> ready{0U}, overflow{0U};
+  std::atomic<bool> release{false};
+  std::vector<std::thread> threads;
+  for (size_t i = 0; i < workers; ++i) {
+    threads.emplace_back([&, i] {
+      auto* slot = get_or_alloc_thread_slot();
+      TEST_CHECK(slot != nullptr);
+      const auto sp = reinterpret_cast<uintptr_t>(&slot);
+      TEST_CHECK(slot->pthread_stack_begin <= sp && sp < slot->pthread_stack_end);
+      if (slot->is_overflow) ++overflow;
+      // Hold the last overflow slot across prepare's deadline.
+      ScopedShadowMut mut(i + 1U == workers ? slot : nullptr, yukiihook::raw_sys::sys_gettid());
+      TEST_CHECK(i + 1U != workers || (slot->is_overflow && mut.acquired));
+      ++ready;
+      while (!release.load()) usleep(1000);
+    });
+    while (ready.load() <= i) usleep(200);
+  }
+  TEST_CHECK(overflow.load() >= 2U);
+  TEST_CHECK(!engine_try_lock_for_fork_prepare_until(yukiihook::raw_sys::sys_clock_monotonic_ns() +
+                                                     2000000U));
+  for (const auto& slot : g_thread_table.inline_slots) TEST_CHECK(slot.shadow_mut_tid.load() == 0);
+  release.store(true);
+  for (auto& t : threads) t.join();
+  TEST_CHECK(engine_try_lock_for_fork_prepare_until(yukiihook::raw_sys::sys_clock_monotonic_ns() +
+                                                    1000000000U));
+  engine_unlock_after_fork_parent();
+  yukiihook::drain_retired(true);
+}
+#endif
 
 void test_fibers_bidirectional_and_cross_thread_migration(bool under_qemu) {
   const auto qemu_be = make_qemu_quiesced_backend();
@@ -1649,7 +1947,7 @@ void test_fibers_bidirectional_and_cross_thread_migration(bool under_qemu) {
   TEST_CHECK(cn.ok());
 
   struct LeaveOrder {
-    std::atomic<uint32_t> ids[6]{{0U}, {0U}, {0U}, {0U}, {0U}, {0U}};
+    std::atomic<uint32_t> ids[16]{};
     std::atomic<uint32_t> count{0U};
   } tracker{};
   yukiihook::InvocationListener cspec{};
@@ -1664,7 +1962,7 @@ void test_fibers_bidirectional_and_cross_thread_migration(bool under_qemu) {
   cspec.on_leave = [](yukiihook_c_invocation_context* ctx) {
     auto* tr = static_cast<LeaveOrder*>(ctx->listener_user_data);
     const uint32_t slot = tr->count.fetch_add(1U, std::memory_order_acq_rel);
-    if (slot < 6U)
+    if (slot < sizeof(tr->ids) / sizeof(tr->ids[0]))
       tr->ids[slot].store(static_cast<uint32_t>(ctx->invocation_data[0]),
                           std::memory_order_release);
   };
@@ -1679,9 +1977,20 @@ void test_fibers_bidirectional_and_cross_thread_migration(bool under_qemu) {
   }
 
   constexpr size_t kStackBytes = 64U * 1024U;
-  void* slab =
-      mmap(nullptr, 3U * kStackBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  int stack_fd = -1;
+#if defined(YUKIIHOOK_TEST_STRICT_GCS_FIBERS) && defined(__NR_memfd_create)
+  // Give the shared VMA a stack-like name even on kernels without PR_SET_VMA.
+  stack_fd = static_cast<int>(syscall(__NR_memfd_create, "fiber-stack", 1U));
+  if (stack_fd >= 0) TEST_CHECK(ftruncate(stack_fd, 3U * kStackBytes) == 0);
+#endif
+  void* slab = mmap(nullptr, 3U * kStackBytes, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | (stack_fd < 0 ? MAP_ANONYMOUS : 0), stack_fd, 0);
   TEST_CHECK(slab != MAP_FAILED);
+  if (stack_fd >= 0) close(stack_fd);
+#if defined(YUKIIHOOK_TEST_STRICT_GCS_FIBERS)
+  if (stack_fd < 0)
+    yukiihook::raw_sys::sys_set_vma_anon_name(slab, 3U * kStackBytes, "fiber-stack");
+#endif
   void* stack_a = static_cast<uint8_t*>(slab);
   void* stack_b = static_cast<uint8_t*>(slab) + kStackBytes;
   void* stack_c = static_cast<uint8_t*>(slab) + 2U * kStackBytes;
@@ -1703,6 +2012,12 @@ void test_fibers_bidirectional_and_cross_thread_migration(bool under_qemu) {
     for (FiberTask* step : {&ta, &tb, &ta, &tb}) {
       g_tls_active_fiber = step;
       yh_engine_fiber_switch(&sched, &step->ctx);
+#if defined(YUKIIHOOK_TEST_STRICT_GCS_FIBERS) && YUKIIHOOK_ENABLE_LISTENER
+      if (step == &tb && !ta.done)
+        TEST_CHECK(
+            yukiihook::detail::engine_internal::find_current_thread_slot()->listener_stack.depth ==
+            2U);
+#endif
     }
     g_tls_active_fiber = nullptr;
     TEST_CHECK(ta.done && ta.out == 613 && tb.done && tb.out == 723);
@@ -1779,6 +2094,163 @@ void test_fibers_bidirectional_and_cross_thread_migration(bool under_qemu) {
   if (has_fiber_listener) {
     TEST_CHECK(tracker.count.load() == expected_tracker_count + 1U &&
                tracker.ids[expected_tracker_count].load() == 33U);
+  }
+#if defined(YUKIIHOOK_TEST_STRICT_GCS_FIBERS)
+  // Exceed both inline capacities and exercise partial reclamation, migrated
+  // returns and fork while the exited worker's extension storage is still live.
+  constexpr size_t kFibers = 11U;
+  auto* stacks = static_cast<uint8_t*>(mmap(nullptr, kFibers * kStackBytes, PROT_READ | PROT_WRITE,
+                                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  TEST_CHECK(stacks != MAP_FAILED);
+  FiberTask tasks[kFibers]{};
+  using namespace yukiihook::detail::engine_internal;
+  EngineThreadSlot* origin = nullptr;
+  yukiihook::Hook pending_hook;
+  auto switch_task = [](FiberTask& task) {
+    FiberCtx worker_sched{};
+    task.sched = &worker_sched;
+    g_tls_active_fiber = &task;
+    yh_engine_fiber_switch(&worker_sched, &task.ctx);
+    g_tls_active_fiber = nullptr;
+  };
+#if YUKIIHOOK_ENABLE_LISTENER
+  yukiihook::InvocationListener native_spec{};
+  constexpr unsigned native_depth = ActiveInvocationStack::kCap + 2U;
+  native_spec.on_enter = +[](yukiihook_c_invocation_context* ctx) {
+    const auto remaining = static_cast<unsigned>(ctx->cpu_context->regs.arm64.x[0]);
+    if (remaining == 0U) siglongjmp(g_abandon_call, 1);
+    (void)abandon_native_call(static_cast<int>(remaining - 1U));
+  };
+  auto native_listener = yukiihook::attach(fn_to_void(abandon_native_call), native_spec, lopts);
+  TEST_CHECK(native_listener.ok());
+#endif
+  std::thread([&] {
+    for (size_t i = kFibers; i-- > 0;) {
+      tasks[i].id = 60 + static_cast<int>(i);
+      init_fiber(&tasks[i].ctx, stacks + i * kStackBytes, kStackBytes, fiber_body, &tasks[i]);
+      switch_task(tasks[i]);
+      TEST_CHECK(!tasks[i].done);
+    }
+    origin = find_current_thread_slot();
+    TEST_CHECK(yukiihook_c_begin_transaction() == YUKIIHOOK_C_SUCCESS);
+    auto pending = yukiihook::install(fn_to_void(target_calc), fn_to_void(repl_add_1000), copts);
+    TEST_CHECK(pending.ok());
+    pending_hook = std::move(pending.value);
+#if YUKIIHOOK_ENABLE_LISTENER
+    if (sigsetjmp(g_abandon_call, 1) == 0) (void)abandon_native_call(native_depth - 1U);
+    TEST_CHECK(native_listener.value.native_handle()->active_callbacks.load() == native_depth);
+#endif
+  }).join();
+  TEST_CHECK(origin != nullptr);
+  const uint32_t proxy_depth = origin->proxy_stack.depth;
+  TEST_CHECK(proxy_depth >= kFibers && proxy_depth % kFibers == 0U);
+#if YUKIIHOOK_ENABLE_LISTENER
+  const uint32_t listener_depth = origin->listener_stack.depth;
+  TEST_CHECK(listener_depth == kFibers);
+#endif
+  // join() observes CLONE_CHILD_CLEARTID before the kernel removes the TID.
+  for (int attempt = 0; attempt < 500 && origin->load_owner_tid() > 0; ++attempt) {
+    yukiihook::drain_retired(true);
+    if (origin->load_owner_tid() > 0) usleep(200);
+  }
+  TEST_CHECK(origin->load_owner_tid() < -2);
+#if YUKIIHOOK_ENABLE_LISTENER
+  TEST_CHECK(native_listener.value.native_handle()->active_callbacks.load() == 0U);
+  TEST_CHECK(origin->active_inv_stack.depth == 0U && origin->active_dispatch_depth == 0U);
+  TEST_CHECK(native_listener.value.detach(yukiihook::UnhookMode::kRestoreBytes |
+                                          yukiihook::UnhookMode::kWaitCallbacks) ==
+             yukiihook::Error::kSuccess);
+#endif
+  yukiihook::drain_retired(true);
+  auto retry = yukiihook::install(fn_to_void(target_calc), fn_to_void(repl_add_1000), copts);
+  TEST_CHECK(retry.ok() && retry.value.uninstall() == yukiihook::Error::kSuccess);
+  pending_hook.abandon();
+  // Discard a middle stack while other calls from the same owner remain live.
+  constexpr size_t kDiscard = 3U;
+  TEST_CHECK(munmap(stacks + kDiscard * kStackBytes, kStackBytes) == 0);
+  yukiihook::drain_retired(true);
+  TEST_CHECK(origin->proxy_stack.depth == proxy_depth - proxy_depth / kFibers);
+#if YUKIIHOOK_ENABLE_LISTENER
+  TEST_CHECK(origin->listener_stack.depth == listener_depth - 1U);
+#endif
+#if YUKIIHOOK_ENABLE_RAW_ATFORK
+  TEST_CHECK(yukiihook::enable_native_atfork() == yukiihook::Error::kSuccess);
+  tasks[0].fork_on_resume = true;  // This call uses the original worker's extension storage.
+#endif
+  std::thread([&] {
+    size_t idx = expected_tracker_count + 1U;
+    for (size_t i = kFibers - 1U; i-- > 0;) {
+      if (i == kDiscard) continue;
+      if (i == kFibers - 2U) {
+        std::atomic<bool> locked{false}, returning{false};
+        tasks[i].returning = &returning;
+        std::thread holder([&] {
+          ScopedShadowMut mut(origin, yukiihook::raw_sys::sys_gettid());
+          TEST_CHECK(mut.acquired);
+          locked.store(true);
+          while (!returning.load()) usleep(100);
+          usleep(100000);  // Exceed the bounded probe used for unrelated slots.
+        });
+        while (!locked.load()) usleep(100);
+        switch_task(tasks[i]);
+        holder.join();
+        TEST_CHECK(origin->proxy_stack.depth == proxy_depth - 2U * (proxy_depth / kFibers));
+#if YUKIIHOOK_ENABLE_LISTENER
+        TEST_CHECK(origin->listener_stack.depth == listener_depth - 2U);
+#endif
+      } else {
+        switch_task(tasks[i]);
+      }
+      TEST_CHECK(tasks[i].done && tasks[i].out == tasks[i].id * 10 + 503);
+      if (has_fiber_listener) {
+        TEST_CHECK(tracker.count.load() == idx + 1U &&
+                   tracker.ids[idx].load() == static_cast<uint32_t>(tasks[i].id));
+        ++idx;
+      }
+#if YUKIIHOOK_ENABLE_RAW_ATFORK
+      if (tasks[i].fork_on_resume) {
+        if (tasks[i].fork_result == 0) _exit(0);
+        int status = 0;
+        TEST_CHECK(waitpid(tasks[i].fork_result, &status, 0) == tasks[i].fork_result &&
+                   WIFEXITED(status) && WEXITSTATUS(status) == 0);
+      }
+#endif
+    }
+  }).join();
+#if YUKIIHOOK_ENABLE_RAW_ATFORK
+  TEST_CHECK(yukiihook::disable_atfork() == yukiihook::Error::kSuccess);
+#endif
+  TEST_CHECK(munmap(stacks, kDiscard * kStackBytes) == 0);
+  TEST_CHECK(
+      munmap(stacks + (kDiscard + 1U) * kStackBytes, (kFibers - kDiscard - 1U) * kStackBytes) == 0);
+  yukiihook::drain_retired(true);
+
+  // Reuse an abandoned stack, then resume on the thread with the stale matching SP.
+  FiberTask cancelled{}, replacement{};
+  const auto before_reuse = tracker.count.load();
+  std::thread([&] {
+    cancelled.id = 80;
+    init_fiber(&cancelled.ctx, stack_c, kStackBytes, fiber_body, &cancelled);
+    switch_task(cancelled);
+    std::thread([&] {
+      replacement.id = 81;
+      init_fiber(&replacement.ctx, stack_c, kStackBytes, fiber_body, &replacement);
+      switch_task(replacement);
+    }).join();
+    yukiihook::drain_retired(true);
+    const auto* stale_owner = find_current_thread_slot();
+    TEST_CHECK(stale_owner != nullptr && stale_owner->proxy_stack.depth != 0U);
+    const uint32_t stale_depth = stale_owner->proxy_stack.depth;
+    switch_task(replacement);
+    TEST_CHECK(replacement.done && replacement.out == 1313);
+    TEST_CHECK(stale_owner->proxy_stack.depth == stale_depth);
+    if (has_fiber_listener) {
+      TEST_CHECK(tracker.count.load() == before_reuse + 1U &&
+                 tracker.ids[before_reuse].load() == 81U);
+    }
+  }).join();
+#endif
+  if (has_fiber_listener) {
     TEST_CHECK(lh.detach() == yukiihook::Error::kSuccess);
   }
   TEST_CHECK(cn.value.unhook() == yukiihook::Error::kSuccess);
@@ -1909,13 +2381,16 @@ void test_unwind_idle_peer_reclaim_and_backtracer(bool under_qemu) {
   // 2. Idle-peer unwound shadow-frame reclamation (drain_retired(true) -> is_idle() == true).
   if (!under_qemu) {
     static yukiihook::OriginalSlot<UnaryFn> s_peer_orig;
+    auto peer_opts = popts;
+    // The worker has left the hook and waits for the uninstall before it can exit.
+    peer_opts.allow_tango_multithread = true;
     auto ph = yukiihook::install(
         peer_longjmp_target,
         +[](int x) -> int {
           if (x == 7) siglongjmp(g_peer_unwind_jmp, 1);
           return s_peer_orig.load()(x);
         },
-        &s_peer_orig, popts);
+        &s_peer_orig, peer_opts);
     TEST_CHECK(ph.ok());
 
     pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -2191,6 +2666,14 @@ void test_symbol_hook_lifecycle_and_caller_lr() {
 
     void* dh1 = open_dlopen_dso();
     TEST_CHECK(dh1 != nullptr);
+    void* const tagged_global = dlsym(dh1, "yukiihook_dlopen_tagged_global");
+    for (uint32_t source : {YUKIIHOOK_C_RESOLVE_DYNSYM, YUKIIHOOK_C_RESOLVE_SYMTAB}) {
+      const auto object = yukiihook::resolve_symbol(
+          "libyukiihook_dlopen_target.so", "yukiihook_dlopen_tagged_global", nullptr, source);
+      if (object.error == yukiihook::Error::kNotFound && object_tag_may_be_unavailable()) continue;
+      TEST_CHECK(object.ok() && object.value.address == tagged_global &&
+                 *static_cast<const int*>(object.value.address) == 5150);
+    }
 #if defined(__ANDROID__)
     auto get_ctor_res = reinterpret_cast<int (*)()>(
         reinterpret_cast<uintptr_t>(dlsym(dh1, "yukiihook_dlopen_get_ctor_result")));
@@ -2309,10 +2792,60 @@ void test_standalone_provider_and_observer_contract() {
 }  // namespace
 
 int main() {
+#if defined(YUKIIHOOK_TEST_STRICT_GCS_FIBERS)
+  const bool simulate_under_qemu = running_under_qemu_linux_user();
+  if (simulate_under_qemu) {
+    TEST_CHECK(yukiihook::set_backend(make_qemu_quiesced_backend()) == yukiihook::Error::kSuccess);
+  }
+  yukiihook::set_gcs_override_for_test(1);
+#if defined(__clang__) && YUKIIHOOK_ENABLE_LISTENER
+  test_strict_listener_swift_context();
+#endif
+  test_fibers_bidirectional_and_cross_thread_migration(simulate_under_qemu);
+  test_overflow_slot_pthread_stack();
+  test_deferred_pthread_stack_bounds();
+  test_fiber_longjmp_reentry();
+#if YUKIIHOOK_ENABLE_LISTENER
+  test_listener_leave_unwind_x23();
+#endif
+  return 0;
+#endif
   TEST_CHECK(yukiihook::abi_version() == YUKIIHOOK_C_ABI_VERSION);
   TEST_CHECK(yukiihook_test_file_backed_add(3, 4) == 7);
 
 #if defined(__linux__)
+  if (yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_SYMBOL_HOOK)) {
+    auto resolve_data = +[](void*) -> void* {
+      yukiihook_c_symbol_info data{};
+      data.struct_size = sizeof(data);
+      const auto rc =
+          yukiihook_c_resolve_symbol("libyukiihook_test_target.so", "yukiihook_test_exported_data",
+                                     nullptr, YUKIIHOOK_C_RESOLVE_DYNSYM, &data);
+      if (rc == YUKIIHOOK_C_NOT_FOUND && object_tag_may_be_unavailable()) {
+        data.struct_size = sizeof(data);
+        TEST_CHECK(yukiihook_c_resolve_symbol(
+                       "libyukiihook_test_target.so", "yukiihook_test_file_backed_add", nullptr,
+                       YUKIIHOOK_C_RESOLVE_DYNSYM, &data) == YUKIIHOOK_C_SUCCESS &&
+                   data.sym_type == STT_FUNC);
+      } else {
+        TEST_CHECK(rc == YUKIIHOOK_C_SUCCESS && data.sym_type == STT_OBJECT &&
+                   data.symbol_size == sizeof(uint32_t) &&
+                   *static_cast<const uint32_t*>(data.address) == 73U);
+      }
+      TEST_CHECK(yukiihook_c_resolve_symbol(
+                     "libyukiihook_test_target.so", "yukiihook_test_file_metadata", nullptr,
+                     YUKIIHOOK_C_RESOLVE_DYNSYM, &data) == YUKIIHOOK_C_NOT_FOUND);
+      return nullptr;
+    };
+    pthread_attr_t attr;
+    pthread_t worker;
+    TEST_CHECK(pthread_attr_init(&attr) == 0);
+    const size_t stack_size = std::max<size_t>(64U * 1024U, PTHREAD_STACK_MIN);
+    TEST_CHECK(pthread_attr_setstacksize(&attr, stack_size) == 0);
+    TEST_CHECK(pthread_create(&worker, &attr, resolve_data, nullptr) == 0);
+    TEST_CHECK(pthread_attr_destroy(&attr) == 0);
+    TEST_CHECK(pthread_join(worker, nullptr) == 0);
+  }
   const bool under_qemu = running_under_qemu_linux_user();
   test_embedded_host_dso_unmap_retirement(under_qemu);
 #endif

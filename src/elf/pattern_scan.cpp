@@ -220,6 +220,7 @@ void scan_range_impl(uintptr_t start, size_t size, const CompiledPattern& pat, u
 
   raw_sys::ScopedMteTagCheckOverride mte_tco;
 
+#if YUKIIHOOK_ENABLE_SIG_GUARD
   // Fast direct scan under SigGuard when pages are directly readable.
   const size_t saved_total = *io_total;
   if (sig_guard::guarded_run([&]() noexcept {
@@ -229,6 +230,7 @@ void scan_range_impl(uintptr_t start, size_t size, const CompiledPattern& pat, u
     return;
   }
   *io_total = saved_total;
+#endif
 
   // Fallback window-by-window scan across XOM or partially unmapped ranges.
   const size_t page_size = raw_sys::page_size();

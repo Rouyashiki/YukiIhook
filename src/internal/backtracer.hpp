@@ -18,8 +18,9 @@ struct ShadowFrameEntry {
   uintptr_t override_lr = 0U;
   uintptr_t caller_lr = 0U;
   uintptr_t entry_sp = 0U;
-  uintptr_t gcs_frame_fp = 0U;
+  uintptr_t gcs_header = 0U;
   bool consumed = false;
+  uint8_t gcs_register = 0U;
 };
 
 struct UnwindHooks {
@@ -27,6 +28,10 @@ struct UnwindHooks {
   size_t shadow_count = 0U;
   bool (*translate_trampoline)(uintptr_t pc, uintptr_t* out_orig_pc, void* ctx) = nullptr;
   bool (*is_internal_pc)(uintptr_t pc, void* ctx) = nullptr;
+#if defined(__aarch64__)
+  uintptr_t proxy_gcs_return = 0U;
+  uintptr_t listener_gcs_return = 0U;
+#endif
 #if defined(__arm__)
   bool (*step_custom_arm32)(uintptr_t lookup_pc, uint32_t regs[16], const UnwindHooks& hooks,
                             uintptr_t* next_pc_out) = nullptr;

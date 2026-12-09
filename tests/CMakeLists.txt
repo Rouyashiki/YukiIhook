@@ -154,7 +154,7 @@ set_target_properties(runtime_tests PROPERTIES
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON
     CXX_EXTENSIONS OFF)
-target_link_libraries(runtime_tests PRIVATE yukiihook_internal)
+target_link_libraries(runtime_tests PRIVATE yukiihook_internal yukiihook_test_target)
 target_compile_options(runtime_tests PRIVATE ${_yh_test_cxx_flags} -fexceptions)
 add_test(NAME runtime_tests COMMAND runtime_tests)
 
@@ -173,3 +173,15 @@ endif()
 add_dependencies(engine_tests
     yukiihook_dlopen_target yukiihook_embed_host_default yukiihook_embed_host_stealth)
 add_test(NAME engine_tests COMMAND engine_tests)
+
+# Exercise the same fiber scheduling cases with the test-only strict GCS override.
+if(_yh_is_arm64)
+    add_executable(gcs_fiber_tests engine_tests.cpp)
+    set_target_properties(gcs_fiber_tests PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF)
+    target_link_libraries(gcs_fiber_tests PRIVATE yukiihook_internal yukiihook_test_target
+        Threads::Threads ${CMAKE_DL_LIBS})
+    target_compile_definitions(gcs_fiber_tests PRIVATE YUKIIHOOK_TEST_STRICT_GCS_FIBERS=1)
+    target_compile_options(gcs_fiber_tests PRIVATE ${_yh_test_cxx_flags} -fexceptions)
+    add_test(NAME gcs_fiber_tests COMMAND gcs_fiber_tests)
+endif()

@@ -520,16 +520,22 @@ YUKIIHOOK_API const char* yukiihook_c_error_name(int32_t error) YUKIIHOOK_C_NOEX
   }
 }
 
-YUKIIHOOK_API void yukiihook_c_install_options_init(yukiihook_c_install_options* options)
-    YUKIIHOOK_C_NOEXCEPT {
-  if (options == nullptr) return;
-  options->struct_size = sizeof(*options);
-  options->flags = YUKIIHOOK_C_INSTALL_PREFER_RELATIVE;
-  options->max_patch_size = 0;
-  options->backend_override = nullptr;
-  options->pre_publish_trampoline_slot = nullptr;
-  options->pre_publish_entry_slot = nullptr;
-  options->diagnostics = nullptr;
+YUKIIHOOK_API void yukiihook_c_install_options_init_sized(yukiihook_c_install_options* options,
+                                                          size_t size) YUKIIHOOK_C_NOEXCEPT {
+  constexpr size_t prefix = offsetof(yukiihook_c_install_options, diagnostics);
+  if (options == nullptr || (size != prefix && size != sizeof(*options))) return;
+  yukiihook_c_install_options defaults{};
+  defaults.struct_size = static_cast<uint32_t>(size);
+  defaults.flags = YUKIIHOOK_C_INSTALL_PREFER_RELATIVE;
+  std::memcpy(options, &defaults, size);
+}
+
+// The unsized symbol is bound to the layout in the first published header.
+#undef yukiihook_c_install_options_init
+YUKIIHOOK_API void yukiihook_c_install_options_init(yukiihook_c_install_options* options) noexcept {
+  constexpr size_t v1_size = offsetof(yukiihook_c_install_options, diagnostics) +
+                             sizeof(yukiihook_c_install_options::diagnostics);
+  yukiihook_c_install_options_init_sized(options, v1_size);
 }
 
 static inline void ensure_public_userspace_patch_registered() noexcept {
@@ -787,17 +793,23 @@ YUKIIHOOK_API int32_t yukiihook_c_instrument_install(
 #endif
 }
 
-YUKIIHOOK_API void yukiihook_c_symbol_hook_options_init(yukiihook_c_symbol_hook_options* options)
-    YUKIIHOOK_C_NOEXCEPT {
-  if (options == nullptr) return;
-  options->struct_size = sizeof(*options);
-  options->flags = YUKIIHOOK_C_SYM_HOOK_AUTO_REHOOK;
-  options->install_options = nullptr;
-  options->callback = nullptr;
-  options->user_data = nullptr;
-  options->sym_version = nullptr;
-  options->resolve_flags = 0U;
-  options->reserved = 0U;
+YUKIIHOOK_API void yukiihook_c_symbol_hook_options_init_sized(
+    yukiihook_c_symbol_hook_options* options, size_t size) YUKIIHOOK_C_NOEXCEPT {
+  constexpr size_t prefix = offsetof(yukiihook_c_symbol_hook_options, sym_version);
+  if (options == nullptr || (size != prefix && size != sizeof(*options))) return;
+  yukiihook_c_symbol_hook_options defaults{};
+  defaults.struct_size = static_cast<uint32_t>(size);
+  defaults.flags = YUKIIHOOK_C_SYM_HOOK_AUTO_REHOOK;
+  std::memcpy(options, &defaults, size);
+}
+
+// The unsized symbol is bound to the layout in the first published header.
+#undef yukiihook_c_symbol_hook_options_init
+YUKIIHOOK_API void yukiihook_c_symbol_hook_options_init(
+    yukiihook_c_symbol_hook_options* options) noexcept {
+  constexpr size_t v1_size = offsetof(yukiihook_c_symbol_hook_options, reserved) +
+                             sizeof(yukiihook_c_symbol_hook_options::reserved);
+  yukiihook_c_symbol_hook_options_init_sized(options, v1_size);
 }
 
 static bool has_valid_symbol_options(const yukiihook_c_symbol_hook_options* options) noexcept {
@@ -993,7 +1005,7 @@ yukiihook_c_resolve_symbol(const char* lib_name, const char* sym_name, const cha
   if (!fork_guard.ok()) return fork_guard.error();
   yukiihook::elf_sym::ResolvedSymbol sym{};
   const int32_t rc =
-      yukiihook::elf_sym::resolve_symbol_global(lib_name, sym_name, sym_version, flags, &sym);
+      yukiihook::elf_sym::resolve_symbol_global(lib_name, sym_name, sym_version, flags, &sym, true);
   if (rc != YUKIIHOOK_C_SUCCESS) return rc;
   const uint32_t sz = out_info->struct_size;
   memset(out_info, 0, sizeof(*out_info));

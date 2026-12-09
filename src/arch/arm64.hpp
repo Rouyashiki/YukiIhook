@@ -16,6 +16,18 @@ namespace yukiihook::a64 {
 inline constexpr size_t kMaxStolen = 5;
 inline constexpr size_t kMaxWholeFuncInsns = 64;
 
+#if defined(__aarch64__)
+// The callee may use everything below its incoming SP. Keep its caller's unwind
+// record separate from both the native stack and the movable shadow frames.
+struct GcsFrameHeader {
+  uintptr_t fp, lr, x19, x20;
+  uintptr_t entry_sp;
+  uintptr_t x23;
+};
+static_assert(offsetof(GcsFrameHeader, entry_sp) == 32U);
+static_assert(offsetof(GcsFrameHeader, x23) == 40U);
+#endif
+
 enum class Error : uint8_t {
   None,
   InvalidInput,

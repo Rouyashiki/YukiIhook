@@ -20,7 +20,6 @@ namespace yukiihook::detail {
 // Subsystem post-fork child sanitization hooks (called in child() while single-threaded,
 // async-signal-safe: must not allocate or free memory).
 [[nodiscard]] bool engine_sanitize_after_fork_child(pid_t parent_tid, pid_t child_tid) noexcept;
-void engine_lock_for_fork_prepare() noexcept;
 [[nodiscard]] bool engine_try_lock_for_fork_prepare_until(uint64_t deadline_ns) noexcept;
 void engine_unlock_after_fork_parent() noexcept;
 void engine_notify_parent_forked() noexcept;

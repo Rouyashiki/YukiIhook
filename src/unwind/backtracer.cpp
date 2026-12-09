@@ -15,6 +15,9 @@
 
 #include <cstring>
 
+#if defined(__aarch64__)
+#include "arch/arm64.hpp"
+#endif
 #include "internal/raw_sys.hpp"
 #include "internal/sig_guard.hpp"
 #include "internal/system_phdr.hpp"
@@ -296,6 +299,17 @@ namespace {
 #endif
 
 #if YUKIIHOOK_ENABLE_BACKTRACER
+#if defined(__aarch64__)
+void restore_gcs_registers(uint64_t* regs, const a64::GcsFrameHeader& header,
+                           bool listener) noexcept {
+  regs[29] = header.fp;
+  regs[30] = header.lr;
+  regs[19] = header.x19;
+  regs[20] = header.x20;
+  if (listener) regs[23] = header.x23;
+}
+#endif
+
 uintptr_t normalize_and_restore_pc(uintptr_t raw_pc, uintptr_t approx_sp, const UnwindHooks& hooks,
                                    uint32_t* frame_flags_out,
                                    uint64_t* a64_regs = nullptr) noexcept {
@@ -307,28 +321,49 @@ uintptr_t normalize_and_restore_pc(uintptr_t raw_pc, uintptr_t approx_sp, const 
     const uintptr_t pc_untagged = pc & ~uintptr_t{1};
     const bool pc_is_internal =
         hooks.is_internal_pc != nullptr && hooks.is_internal_pc(pc_untagged, hooks.ctx);
+#if defined(__aarch64__)
+    // At the target's BLR return address the carrier belongs to this invocation,
+    // including when the fiber resumes on a different pthread.
+    if (a64_regs != nullptr && pc != 0U &&
+        (pc == hooks.proxy_gcs_return || pc == hooks.listener_gcs_return)) {
+      const bool listener = pc == hooks.listener_gcs_return;
+      const uintptr_t carrier = a64_regs[listener ? 23U : 19U];
+      a64::GcsFrameHeader header{};
+      if (sig_guard::safe_read_bytes(carrier, &header, sizeof(header)) &&
+          header.entry_sp == approx_sp && header.lr != 0U) {
+        for (size_t i = 0U; i < hooks.shadow_count; ++i) {
+          if (hooks.shadow_frames[i].gcs_header == carrier) hooks.shadow_frames[i].consumed = true;
+        }
+        restore_gcs_registers(a64_regs, header, listener);
+        pc = strip_pac_insn_ptr(header.lr);
+        fflags |= YUKIIHOOK_C_BT_FRAME_SHADOW_RESTORED;
+        continue;
+      }
+    }
+#endif
     size_t best_idx = SIZE_MAX;
     uintptr_t best_dist = UINTPTR_MAX;
     for (size_t i = 0U; i < hooks.shadow_count; ++i) {
       ShadowFrameEntry& sf = hooks.shadow_frames[i];
       if (sf.consumed) continue;
-      const bool gcs_fp_entry = (sf.override_lr == 0U && sf.gcs_frame_fp != 0U);
+      const bool gcs_fp_entry = (sf.override_lr == 0U && sf.gcs_header != 0U);
       if (gcs_fp_entry) {
         if (!pc_is_internal || approx_sp == 0U) continue;
-        const bool gcs_sp_match =
-            (approx_sp == sf.gcs_frame_fp || approx_sp == sf.gcs_frame_fp + 16U ||
-             (approx_sp < sf.gcs_frame_fp && (sf.gcs_frame_fp - approx_sp) <= 4096U));
+#if defined(__aarch64__)
+        // Stacked proxies and listeners can all forward with the same SP.
+        if (a64_regs != nullptr && a64_regs[sf.gcs_register] == sf.gcs_header) {
+          best_idx = i;
+          break;
+        }
+#endif
+        const bool gcs_sp_match = approx_sp <= sf.entry_sp && sf.entry_sp - approx_sp <= 4096U;
         if (!gcs_sp_match) continue;
       } else if ((sf.override_lr & ~uintptr_t{1}) != pc_untagged) {
         continue;
       }
       uintptr_t dist = 0U;
       if (approx_sp != 0U && sf.entry_sp != 0U) {
-        if (sf.gcs_frame_fp != 0U &&
-            (approx_sp == sf.gcs_frame_fp || approx_sp == sf.gcs_frame_fp + 16U ||
-             (approx_sp < sf.gcs_frame_fp && (sf.gcs_frame_fp - approx_sp) <= 4096U))) {
-          dist = approx_sp <= sf.gcs_frame_fp ? (sf.gcs_frame_fp - approx_sp) : 0U;
-        } else if (approx_sp <= sf.entry_sp) {
+        if (approx_sp <= sf.entry_sp) {
           dist = sf.entry_sp - approx_sp;
           if (dist > 65536U) continue;
         } else {
@@ -339,19 +374,17 @@ uintptr_t normalize_and_restore_pc(uintptr_t raw_pc, uintptr_t approx_sp, const 
       if (best_idx == SIZE_MAX || dist < best_dist) {
         best_idx = i;
         best_dist = dist;
-        if (dist == 0U) break;
+        if (dist == 0U && !gcs_fp_entry) break;
       }
     }
     if (best_idx == SIZE_MAX) break;
     ShadowFrameEntry& matched_sf = hooks.shadow_frames[best_idx];
     matched_sf.consumed = true;
 #if defined(__aarch64__)
-    if (a64_regs != nullptr && matched_sf.override_lr == 0U && matched_sf.gcs_frame_fp != 0U) {
-      uint64_t saved_hdr[4]{};
-      if (sig_guard::safe_read_bytes(matched_sf.gcs_frame_fp, saved_hdr, sizeof(saved_hdr))) {
-        a64_regs[29] = saved_hdr[0];
-        a64_regs[19] = saved_hdr[2];
-        a64_regs[20] = saved_hdr[3];
+    if (a64_regs != nullptr && matched_sf.override_lr == 0U && matched_sf.gcs_header != 0U) {
+      a64::GcsFrameHeader header{};
+      if (sig_guard::safe_read_bytes(matched_sf.gcs_header, &header, sizeof(header))) {
+        restore_gcs_registers(a64_regs, header, matched_sf.gcs_register == 23U);
       }
       if (matched_sf.entry_sp != 0U) {
         a64_regs[31] = static_cast<uint64_t>(matched_sf.entry_sp);

@@ -5,6 +5,18 @@
 
 #define TEST_EXPORT __attribute__((visibility("default"), noinline))
 
+__attribute__((visibility("default"))) uint32_t yukiihook_test_exported_data = 73U;
+#if defined(__ELF__)
+__asm__(
+    ".pushsection .yh_metadata,\"\",%progbits\n"
+    ".byte 0,0\n"
+    ".global yukiihook_test_file_metadata\n"
+    ".type yukiihook_test_file_metadata,%object\n"
+    "yukiihook_test_file_metadata: .byte 1\n"
+    ".size yukiihook_test_file_metadata,1\n"
+    ".popsection\n");
+#endif
+
 TEST_EXPORT int yukiihook_test_file_backed_add(int a, int b) {
   volatile int x = a;
   volatile int y = b;
@@ -14,6 +26,22 @@ TEST_EXPORT int yukiihook_test_file_backed_add(int a, int b) {
 TEST_EXPORT int yukiihook_test_concurrent_fn(int x) {
   volatile int acc = x + 1;
   return acc;
+}
+
+// Tango requires hook targets to live outside the instruction synchronizer's executable mapping.
+TEST_EXPORT int yukiihook_test_fork_target(int x) {
+  volatile int v = x * 3 + 7;
+  return v;
+}
+
+TEST_EXPORT int yukiihook_test_fork_chain(int x) {
+  volatile int v = x + 11;
+  return v;
+}
+
+TEST_EXPORT int yukiihook_test_fork_isolation(int x) {
+  volatile int v = x * 5 + 3;
+  return v;
 }
 
 static __attribute__((noinline)) int hidden_stripped_fn(int x) {

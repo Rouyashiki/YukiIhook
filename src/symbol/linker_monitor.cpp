@@ -434,7 +434,7 @@ void resolve_pending_batch(PendingResolveItem* items, size_t count, bool allow_p
         bool copied_phdrs = false;
         char name[1024]{};
       };
-      constexpr size_t kInlineSnaps = 16U;
+      constexpr size_t kInlineSnaps = 1U;
       ProvViewSnap inline_snaps[kInlineSnaps]{};
       ProvViewSnap* snaps = inline_snaps;
       size_t snap_count = 0U;
@@ -470,7 +470,7 @@ void resolve_pending_batch(PendingResolveItem* items, size_t count, bool allow_p
             }
             if (!matches_any) return 0;
             if (*c->count == *c->cap) {
-              const size_t new_cap = *c->cap * 2U;
+              const size_t new_cap = *c->cap == 1U ? 16U : *c->cap * 2U;
               if (new_cap > 4096U) return 1;
               auto* grown =
                   static_cast<ProvViewSnap*>(arena::alloc_bytes(new_cap * sizeof(ProvViewSnap)));

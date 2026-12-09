@@ -51,15 +51,6 @@ namespace {
   return h;
 }
 
-[[nodiscard]] int sym_rank(uint8_t st_info) noexcept {
-  const uint8_t type = ELF32_ST_TYPE(st_info);
-  const uint8_t bind = ELF32_ST_BIND(st_info);
-  const int bind_prio = (bind == STB_GLOBAL) ? 3 : ((bind == STB_WEAK) ? 2 : 1);
-  if (type == STT_FUNC || type == STT_GNU_IFUNC) return 3 + bind_prio;
-  if (type == STT_NOTYPE) return bind_prio;
-  return 0;
-}
-
 [[nodiscard]] bool is_mapping_symbol_name(const char* name) noexcept {
   if (name == nullptr || name[0] != '$') return false;
   const char c = name[1];
@@ -146,13 +137,22 @@ void extract_sym_version(const bounds_detail::VmaRange* segs, size_t seg_count,
   }
 }
 
-[[nodiscard]] uintptr_t strip_code_sym_thumb_addr(uintptr_t addr, uint8_t st_info) noexcept {
-#if defined(__arm__)
-  if (sym_cache::is_code_sym(st_info)) return addr & ~uintptr_t{1};
+[[nodiscard]] void* object_address_with_tag(uintptr_t address) noexcept {
+#if defined(__aarch64__)
+  if (address != 0U && address == sig_guard::detail::strip_tbi_addr(address) &&
+      raw_sys::cpu_supports_mte()) {
+#if YUKIIHOOK_ENABLE_SIG_GUARD
+    const bool ok = sig_guard::guarded_run([&]() noexcept {
+      asm volatile(".arch_extension memtag\n ldg %0, [%0]" : "+r"(address) : : "memory");
+    });
+    if (!ok) return nullptr;
 #else
-  (void)st_info;
+    // Mapping metadata can establish a zero allocation tag without touching the object.
+    if (!bounds_detail::readable_mapping_without_mte(address)) return nullptr;
 #endif
-  return addr;
+  }
+#endif
+  return reinterpret_cast<void*>(address);
 }
 
 [[nodiscard]] void* materialize_symbol_address(uintptr_t load_bias, const ElfW(Sym) & sym,
@@ -162,6 +162,10 @@ void extract_sym_version(const bounds_detail::VmaRange* segs, size_t seg_count,
   const uintptr_t raw = sym.st_shndx == SHN_ABS
                             ? static_cast<uintptr_t>(sym.st_value)
                             : (load_bias + static_cast<uintptr_t>(sym.st_value));
+  if (ELF32_ST_TYPE(sym.st_info) == STT_OBJECT && sym.st_shndx != SHN_ABS) {
+    if (raw < load_bias) return nullptr;
+    return object_address_with_tag(raw);
+  }
   if (ELF32_ST_TYPE(sym.st_info) != STT_GNU_IFUNC || !eval_ifunc) {
     return reinterpret_cast<void*>(raw);
   }
@@ -410,11 +414,103 @@ struct MappedElfSlice {
   return true;
 }
 
+// Section headers are optional at runtime. Consult the matching ELF file or
+// mapped section table when available, without requiring either for stripped images.
+struct DynObjectDefinitions {
+  const ElfW(Phdr) * phdrs;
+  size_t phnum;
+  uintptr_t bias;
+  const char* path;
+  uintptr_t min_addr;
+  uint64_t min_offset;
+  MappedElfSlice file{};
+  const uint8_t* sections = nullptr;
+  size_t section_count = 0U;
+  bool opened = false;
+  bool invalid = false;
+
+  const uint8_t* file_bytes(uint64_t offset, uint64_t bytes) const noexcept {
+    if (file.elf_ptr != nullptr) {
+      if (offset > file.elf_len || bytes > file.elf_len - offset) return nullptr;
+      return file.elf_ptr + offset;
+    }
+    for (size_t i = 0; i < phnum; ++i) {
+      const auto& ph = phdrs[i];
+      if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_R) || offset < ph.p_offset) continue;
+      const uint64_t delta = offset - ph.p_offset;
+      if (delta > ph.p_filesz || bytes > ph.p_filesz - delta || delta > ph.p_memsz ||
+          bytes > ph.p_memsz - delta || ph.p_vaddr > UINTPTR_MAX - bias ||
+          delta > UINTPTR_MAX - bias - ph.p_vaddr)
+        continue;
+      const uintptr_t addr = bias + ph.p_vaddr + delta;
+      if (bytes <= UINTPTR_MAX - addr) return reinterpret_cast<const uint8_t*>(addr);
+    }
+    return nullptr;
+  }
+
+  bool read_sections() noexcept {
+    ElfW(Ehdr) eh{};
+    const auto* header = file_bytes(0U, sizeof(eh));
+    if (header == nullptr ||
+        !sig_guard::safe_read_bytes(reinterpret_cast<uintptr_t>(header), &eh, sizeof(eh)) ||
+        memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
+        eh.e_ident[EI_CLASS] != (sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32))
+      return false;
+    if (eh.e_shoff == 0U) return eh.e_shnum == 0U;
+    if (eh.e_shentsize != sizeof(ElfW(Shdr))) return false;
+
+    uint64_t count = eh.e_shnum;
+    if (count == 0U) {
+      // Extended section numbering stores the count in section zero.
+      ElfW(Shdr) zero{};
+      const auto* first = file_bytes(eh.e_shoff, sizeof(zero));
+      if (first == nullptr ||
+          !sig_guard::safe_read_bytes(reinterpret_cast<uintptr_t>(first), &zero, sizeof(zero)))
+        return false;
+      count = zero.sh_size;
+    }
+    if (count == 0U || count > SIZE_MAX / sizeof(ElfW(Shdr))) return false;
+    const size_t size = static_cast<size_t>(count) * sizeof(ElfW(Shdr));
+    const auto* table = file_bytes(eh.e_shoff, size);
+    if (table == nullptr) return false;
+#if !YUKIIHOOK_ENABLE_SIG_GUARD
+    if (file.elf_ptr == nullptr &&
+        !raw_sys::sys_addr_range_readable(reinterpret_cast<uintptr_t>(table), size))
+      return false;
+#endif
+    sections = table;
+    section_count = static_cast<size_t>(count);
+    return true;
+  }
+
+  void open_sections() noexcept {
+    opened = true;
+    if (read_sections()) return;
+    bounds_detail::ParsedVma vma;
+    const char* filename = path;
+    if (filename == nullptr || filename[0] != '/') {
+      if (!bounds_detail::query_covering_vma(min_addr, &vma) || vma.is_deleted) return;
+      filename = vma.path;
+    }
+    if (open_elf_file_slice(filename, min_addr, &file, min_offset)) invalid = !read_sections();
+  }
+
+  bool accepts(const ElfW(Sym) & sym) noexcept {
+    if (ELF32_ST_TYPE(sym.st_info) != STT_OBJECT || sym.st_shndx == SHN_ABS) return true;
+    if (sym.st_shndx == SHN_UNDEF || sym.st_shndx >= SHN_LORESERVE) return false;
+    if (!opened) open_sections();
+    if (invalid ||
+        (sections && !sym_cache::object_has_runtime_address(sym, sections, section_count)))
+      return false;
+    return sym_cache::LoadSegments{phdrs, phnum}.contains_object(sym, sections == nullptr);
+  }
+};
+
 [[nodiscard]] bool scan_elf_image_symtab(const uint8_t* base, size_t size, uintptr_t load_bias,
-                                         const char* sym_name, bool allow_symtab,
-                                         bool allow_debugdata, bool eval_ifunc,
+                                         const sym_cache::LoadSegments& loads, const char* sym_name,
+                                         bool allow_symtab, bool allow_debugdata, bool eval_ifunc,
                                          ElfW(Sym) * best_sym_out, void** addr_out,
-                                         bool allow_clone_suffix = false) noexcept {
+                                         bool allow_clone_suffix, bool include_objects) noexcept {
   if (base == nullptr || size < sizeof(ElfW(Ehdr)) || sym_name == nullptr) return false;
   constexpr uint8_t kWantClass = sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32;
   bool found = false;
@@ -470,9 +566,11 @@ struct MappedElfSlice {
         for (size_t i = 0; i != sym_count; ++i) {
           ElfW(Sym) sym{};
           memcpy(&sym, sym_bytes + (i * sizeof(ElfW(Sym))), sizeof(sym));
-          const int rank = sym_rank(sym.st_info);
+          const int rank = sym_cache::sym_rank(sym.st_info, include_objects);
           if (rank == 0 || sym.st_shndx == SHN_UNDEF || sym.st_value == 0 ||
-              sym.st_name >= str_size) {
+              sym.st_name >= str_size ||
+              !sym_cache::object_has_runtime_address(sym, base + shoff, eh.e_shnum) ||
+              !loads.contains_object(sym)) {
             continue;
           }
           if (want_len < (str_size - sym.st_name) &&
@@ -531,9 +629,9 @@ struct MappedElfSlice {
       decompressed = xz_minidec::decompress_xz_preallocated(debugdata_ptr, debugdata_len,
                                                             &inner_elf, &xz_scratch);
     });
-    if (decompressed &&
-        scan_elf_image_symtab(inner_elf.data, inner_elf.size, load_bias, sym_name, true, false,
-                              eval_ifunc, best_sym_out, addr_out, allow_clone_suffix)) {
+    if (decompressed && scan_elf_image_symtab(inner_elf.data, inner_elf.size, load_bias, loads,
+                                              sym_name, true, false, eval_ifunc, best_sym_out,
+                                              addr_out, allow_clone_suffix, include_objects)) {
       return true;
     }
   }
@@ -550,6 +648,7 @@ struct MappedElfSlice {
 }
 
 [[nodiscard]] bool enumerate_elf_file_symtab(const uint8_t* base, size_t size, uintptr_t load_bias,
+                                             const sym_cache::LoadSegments& loads,
                                              uint64_t instance_token, const char* object_name,
                                              bool allow_symtab, bool allow_debugdata,
                                              bool eval_ifunc, SymDedupTable* dedup,
@@ -566,6 +665,8 @@ struct MappedElfSlice {
   };
 
   bool have_symtab = false;
+  const uint8_t* sections = nullptr;
+  size_t section_count = 0U;
   ElfW(Shdr) sym_shdr_val{};
   ElfW(Shdr) str_shdr_val{};
   (void)sig_guard::guarded_run([&]() noexcept {
@@ -600,6 +701,8 @@ struct MappedElfSlice {
                sizeof(cand_str));
         if (sh.sh_offset <= size && sh.sh_size <= size - sh.sh_offset &&
             cand_str.sh_offset <= size && cand_str.sh_size <= size - cand_str.sh_offset) {
+          sections = base + shoff;
+          section_count = eh.e_shnum;
           sym_shdr_val = sh;
           str_shdr_val = cand_str;
           have_symtab = true;
@@ -630,7 +733,9 @@ struct MappedElfSlice {
           ElfW(Sym) sym{};
           memcpy(&sym, sym_bytes + ((next_cursor++) * sizeof(ElfW(Sym))), sizeof(sym));
           if (!is_enumerable_sym_type(sym.st_info) || sym.st_shndx == SHN_UNDEF ||
-              sym.st_value == 0) {
+              sym.st_value == 0 ||
+              !sym_cache::object_has_runtime_address(sym, sections, section_count) ||
+              !loads.contains_object(sym)) {
             continue;
           }
           char nbuf[1024]{};
@@ -651,7 +756,7 @@ struct MappedElfSlice {
                 ? static_cast<uintptr_t>(batch[i].sym.st_value)
                 : (load_bias + static_cast<uintptr_t>(batch[i].sym.st_value));
         if (dedup != nullptr &&
-            !dedup->insert(strip_code_sym_thumb_addr(raw_addr, batch[i].sym.st_info),
+            !dedup->insert(sym_cache::symbol_address_key(raw_addr, batch[i].sym.st_info),
                            batch[i].name)) {
           continue;
         }
@@ -692,9 +797,9 @@ struct MappedElfSlice {
                                                             &inner_elf, &xz_scratch);
     });
     if (decompressed) {
-      return enumerate_elf_file_symtab(inner_elf.data, inner_elf.size, load_bias, instance_token,
-                                       object_name, true, false, eval_ifunc, dedup, visitor,
-                                       user_data, stopped_out);
+      return enumerate_elf_file_symtab(inner_elf.data, inner_elf.size, load_bias, loads,
+                                       instance_token, object_name, true, false, eval_ifunc, dedup,
+                                       visitor, user_data, stopped_out);
     }
   }
   return have_symtab;
@@ -706,6 +811,7 @@ void enumerate_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, si
                                bool* stopped_out) noexcept {
   if (phdrs == nullptr || phnum == 0U || phnum > 64U || visitor == nullptr || *stopped_out) return;
 
+  const sym_cache::LoadSegments loads{phdrs, phnum};
   constexpr size_t kMaxSegs = 32U;
   bounds_detail::VmaRange segs[kMaxSegs]{};
   size_t seg_count = 0U;
@@ -755,6 +861,8 @@ void enumerate_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, si
   SymDedupTable dedup;
 
   if (want_dynsym && dyn_phdr != nullptr && dyn_phdr->p_memsz != 0U) {
+    DynObjectDefinitions definitions{phdrs,          phnum,    load_bias,
+                                     effective_name, min_addr, min_p_offset};
     uintptr_t symtab_addr = 0U;
     uintptr_t strtab_addr = 0U;
     size_t str_limit = 0U;
@@ -870,7 +978,7 @@ void enumerate_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, si
             const size_t idx = next_cursor++;
             const ElfW(Sym) & sym = syms[idx];
             if (!is_enumerable_sym_type(sym.st_info) || sym.st_shndx == SHN_UNDEF ||
-                sym.st_value == 0) {
+                sym.st_value == 0 || !definitions.accepts(sym)) {
               continue;
             }
             bool is_local = false;
@@ -896,7 +1004,7 @@ void enumerate_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, si
               batch[i].sym.st_shndx == SHN_ABS
                   ? static_cast<uintptr_t>(batch[i].sym.st_value)
                   : (load_bias + static_cast<uintptr_t>(batch[i].sym.st_value));
-          (void)dedup.insert(strip_code_sym_thumb_addr(raw_addr, batch[i].sym.st_info),
+          (void)dedup.insert(sym_cache::symbol_address_key(raw_addr, batch[i].sym.st_info),
                              batch[i].name);
           bool ifunc_ok = true;
           void* addr = materialize_symbol_address(load_bias, batch[i].sym, eval_ifunc, &ifunc_ok);
@@ -974,12 +1082,14 @@ void enumerate_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, si
         const char* cstrs = cached->strs();
         for (size_t i = 0U; i != cached->sym_count; ++i) {
           const sym_cache::CachedSym& cs = csyms[i];
-          if ((cs.source_mask & allowed_sources) == 0U) continue;
+          if ((cs.source_mask & allowed_sources) == 0U ||
+              !loads.contains_object(cs.info, cs.shndx, cs.value, cs.size))
+            continue;
           const char* cname = cstrs + cs.name_off;
           const uintptr_t raw_addr = cs.shndx == SHN_ABS
                                          ? static_cast<uintptr_t>(cs.value)
                                          : (load_bias + static_cast<uintptr_t>(cs.value));
-          if (!dedup.insert(strip_code_sym_thumb_addr(raw_addr, cs.info), cname)) continue;
+          if (!dedup.insert(sym_cache::symbol_address_key(raw_addr, cs.info), cname)) continue;
           ElfW(Sym) esym{};
           esym.st_value = static_cast<ElfW(Addr)>(cs.value);
           esym.st_size = static_cast<ElfW(Xword)>(cs.size);
@@ -1013,9 +1123,9 @@ void enumerate_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, si
       } else {
         MappedElfSlice slice;
         if (open_elf_file_slice(file_path, min_addr, &slice, min_p_offset)) {
-          (void)enumerate_elf_file_symtab(slice.elf_ptr, slice.elf_len, load_bias, instance_token,
-                                          obj_label, want_symtab, want_debugdata, eval_ifunc,
-                                          &dedup, visitor, user_data, stopped_out);
+          (void)enumerate_elf_file_symtab(slice.elf_ptr, slice.elf_len, load_bias, loads,
+                                          instance_token, obj_label, want_symtab, want_debugdata,
+                                          eval_ifunc, &dedup, visitor, user_data, stopped_out);
         }
       }
     }
@@ -1049,13 +1159,11 @@ struct BestAddressMatch {
     const uintptr_t raw = strip_thumb ? (full & ~uintptr_t{1}) : full;
     const uintptr_t addr_eff = strip_thumb ? (queried_addr & ~uintptr_t{1}) : queried_addr;
 #elif defined(__aarch64__)
-    const uintptr_t raw =
-        strip_code_sym_thumb_addr(full, sym.st_info) & UINT64_C(0x00ffffffffffffff);
-    const uintptr_t addr_eff =
-        strip_code_sym_thumb_addr(queried_addr, sym.st_info) & UINT64_C(0x00ffffffffffffff);
+    const uintptr_t raw = sig_guard::detail::strip_tbi_addr(full);
+    const uintptr_t addr_eff = sig_guard::detail::strip_tbi_addr(queried_addr);
 #else
-    const uintptr_t raw = strip_code_sym_thumb_addr(full, sym.st_info);
-    const uintptr_t addr_eff = strip_code_sym_thumb_addr(queried_addr, sym.st_info);
+    const uintptr_t raw = full;
+    const uintptr_t addr_eff = queried_addr;
 #endif
     const size_t sz = static_cast<size_t>(sym.st_size);
     const int tprio = (stype == STT_FUNC || stype == STT_GNU_IFUNC) ? 3
@@ -1137,6 +1245,7 @@ struct BestAddressMatch {
 
 void scan_elf_file_for_address(const uint8_t* base, size_t size, uintptr_t load_bias,
                                uintptr_t addr_raw, bool allow_symtab, bool allow_debugdata,
+                               const sym_cache::LoadSegments& loads,
                                BestAddressMatch* match) noexcept {
   if (base == nullptr || size < sizeof(ElfW(Ehdr)) || match == nullptr) return;
   constexpr uint8_t kWantClass = sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32;
@@ -1186,7 +1295,9 @@ void scan_elf_file_for_address(const uint8_t* base, size_t size, uintptr_t load_
           memcpy(&sym, sym_bytes + (i * sizeof(ElfW(Sym))), sizeof(sym));
           char nbuf[1024]{};
           if (!cstr_bounded_ok(strtab, str_size, sym.st_name, sizeof(nbuf), nbuf)) continue;
-          match->consider(addr_raw, load_bias, sym, nbuf);
+          if (sym_cache::object_has_runtime_address(sym, base + shoff, eh.e_shnum) &&
+              loads.contains_object(sym))
+            match->consider(addr_raw, load_bias, sym, nbuf);
         }
       } else if (allow_debugdata && shstrtab != nullptr && sh.sh_name < shstr_len &&
                  sh.sh_offset <= size && sh.sh_size <= size - sh.sh_offset && sh.sh_size >= 24U) {
@@ -1209,7 +1320,7 @@ void scan_elf_file_for_address(const uint8_t* base, size_t size, uintptr_t load_
     });
     if (decompressed) {
       scan_elf_file_for_address(inner_elf.data, inner_elf.size, load_bias, addr_raw, true, false,
-                                match);
+                                loads, match);
     }
   }
 }
@@ -1218,6 +1329,7 @@ void resolve_address_in_phdrs(uintptr_t addr_raw, uintptr_t load_bias, const Elf
                               size_t phnum, const char* image_path, uint32_t flags,
                               BestAddressMatch* match) noexcept {
   if (phdrs == nullptr || phnum == 0U || phnum > 64U || match == nullptr) return;
+  const sym_cache::LoadSegments loads{phdrs, phnum};
   constexpr size_t kMaxSegs = 32U;
   bounds_detail::VmaRange segs[kMaxSegs]{};
   size_t seg_count = 0U;
@@ -1246,6 +1358,7 @@ void resolve_address_in_phdrs(uintptr_t addr_raw, uintptr_t load_bias, const Elf
 
   if ((flags & YUKIIHOOK_C_RESOLVE_DYNSYM) != 0U && dyn_phdr != nullptr &&
       dyn_phdr->p_memsz != 0U) {
+    DynObjectDefinitions definitions{phdrs, phnum, load_bias, image_path, min_addr, min_p_offset};
     (void)sig_guard::guarded_run([&]() noexcept {
       const uintptr_t dyn_addr = load_bias + static_cast<uintptr_t>(dyn_phdr->p_vaddr);
       const size_t dyn_bytes = static_cast<size_t>(dyn_phdr->p_memsz);
@@ -1314,7 +1427,7 @@ void resolve_address_in_phdrs(uintptr_t addr_raw, uintptr_t load_bias, const Elf
       for (size_t i = 0U; i != sym_count; ++i) {
         char nbuf[1024]{};
         if (!cstr_bounded_ok(strtab, str_limit, syms[i].st_name, sizeof(nbuf), nbuf)) continue;
-        match->consider(addr_raw, load_bias, syms[i], nbuf);
+        if (definitions.accepts(syms[i])) match->consider(addr_raw, load_bias, syms[i], nbuf);
       }
     });
   }
@@ -1382,7 +1495,7 @@ void resolve_address_in_phdrs(uintptr_t addr_raw, uintptr_t load_bias, const Elf
           size_t hi = n;
           while (lo < hi) {
             const size_t mid = lo + ((hi - lo) / 2U);
-            if (sym_cache::strip_code_sym_thumb(csyms[mid].value, csyms[mid].info) <= rel_addr)
+            if (sym_cache::symbol_address_key(csyms[mid].value, csyms[mid].info) <= rel_addr)
               lo = mid + 1U;
             else
               hi = mid;
@@ -1390,8 +1503,10 @@ void resolve_address_in_phdrs(uintptr_t addr_raw, uintptr_t load_bias, const Elf
           bool saw_greater = false;
           for (size_t j = lo; j < n; ++j) {
             const sym_cache::CachedSym& cs = csyms[j];
-            if ((cs.source_mask & allowed_sources) == 0U || cs.shndx == SHN_ABS) continue;
-            const uint64_t cv = sym_cache::strip_code_sym_thumb(cs.value, cs.info);
+            if ((cs.source_mask & allowed_sources) == 0U || cs.shndx == SHN_ABS ||
+                !loads.contains_object(cs.info, cs.shndx, cs.value, cs.size))
+              continue;
+            const uint64_t cv = sym_cache::symbol_address_key(cs.value, cs.info);
             ElfW(Sym) esym{};
             esym.st_value = static_cast<ElfW(Addr)>(cs.value);
             esym.st_size = static_cast<ElfW(Xword)>(cs.size);
@@ -1407,7 +1522,7 @@ void resolve_address_in_phdrs(uintptr_t addr_raw, uintptr_t load_bias, const Elf
           const bool all_cached_sources_allowed = want_symtab && want_debugdata;
           for (size_t i = lo; i != 0U; --i) {
             const size_t idx = i - 1U;
-            const uint64_t rv = sym_cache::strip_code_sym_thumb(csyms[idx].value, csyms[idx].info);
+            const uint64_t rv = sym_cache::symbol_address_key(csyms[idx].value, csyms[idx].info);
             if (rel_addr_lo > rv && rel_addr_lo - rv > 65536ULL && pmax[idx] <= rel_addr_lo) {
               if (all_cached_sources_allowed) {
                 if (pmax[idx] != 0ULL) {
@@ -1423,7 +1538,9 @@ void resolve_address_in_phdrs(uintptr_t addr_raw, uintptr_t load_bias, const Elf
               }
             }
             const sym_cache::CachedSym& cs = csyms[idx];
-            if ((cs.source_mask & allowed_sources) == 0U || cs.shndx == SHN_ABS) continue;
+            if ((cs.source_mask & allowed_sources) == 0U || cs.shndx == SHN_ABS ||
+                !loads.contains_object(cs.info, cs.shndx, cs.value, cs.size))
+              continue;
             ElfW(Sym) esym{};
             esym.st_value = static_cast<ElfW(Addr)>(cs.value);
             esym.st_size = static_cast<ElfW(Xword)>(cs.size);
@@ -1438,7 +1555,7 @@ void resolve_address_in_phdrs(uintptr_t addr_raw, uintptr_t load_bias, const Elf
         if (open_elf_file_slice(fpath, min_addr != UINTPTR_MAX ? min_addr : load_bias, &slice,
                                 min_addr != UINTPTR_MAX ? min_p_offset : 0ULL)) {
           scan_elf_file_for_address(slice.elf_ptr, slice.elf_len, load_bias, addr_raw, want_symtab,
-                                    want_debugdata, match);
+                                    want_debugdata, loads, match);
         }
       }
     }
@@ -1503,6 +1620,33 @@ bool SymDedupTable::rehash(size_t new_cap) noexcept {
   return true;
 }
 
+#if defined(__linux__)
+// Mappings discovered through /proc/self/maps have no loader lifetime pin.
+bool snapshot_mapped_headers(const bounds_detail::ParsedVma& vma, DlImageSnapshot& snap) noexcept {
+  ElfW(Ehdr) eh{};
+  const size_t len = vma.end - vma.begin;
+  constexpr uint8_t kWantClass = sizeof(void*) == 8U ? ELFCLASS64 : ELFCLASS32;
+  if (len < sizeof(eh) || !sig_guard::safe_read_bytes(vma.begin, &eh, sizeof(eh)) ||
+      memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_ident[EI_CLASS] != kWantClass ||
+      eh.e_phentsize != sizeof(ElfW(Phdr)) || eh.e_phnum == 0U ||
+      eh.e_phnum > sizeof(snap.phdrs) / sizeof(snap.phdrs[0]) || eh.e_phoff > len)
+    return false;
+  const size_t bytes = size_t{eh.e_phnum} * sizeof(ElfW(Phdr));
+  if (bytes > len - eh.e_phoff ||
+      !sig_guard::safe_read_bytes(vma.begin + eh.e_phoff, snap.phdrs, bytes))
+    return false;
+  uintptr_t min_vaddr = UINTPTR_MAX;
+  for (size_t i = 0; i < eh.e_phnum; ++i) {
+    const auto& ph = snap.phdrs[i];
+    if (ph.p_type == PT_LOAD) min_vaddr = std::min(min_vaddr, static_cast<uintptr_t>(ph.p_vaddr));
+  }
+  if (min_vaddr == UINTPTR_MAX) return false;
+  snap.phnum = eh.e_phnum;
+  snap.load_bias = vma.begin - (min_vaddr & ~(raw_sys::page_size() - 1U));
+  return true;
+}
+#endif
+
 uintptr_t first_load_addr(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size_t phnum) noexcept {
   if (phdrs == nullptr || phnum == 0U || phnum > 64U) return load_bias;
   uintptr_t min_addr = UINTPTR_MAX;
@@ -1563,10 +1707,11 @@ bool match_dso_name(const char* actual_name, const char* want) noexcept {
 
 bool resolve_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size_t phnum,
                              const char* image_name, const char* sym_name, const char* sym_version,
-                             uint32_t flags, ResolvedSymbol* out) noexcept {
+                             uint32_t flags, ResolvedSymbol* out, bool include_objects) noexcept {
   if (phdrs == nullptr || phnum == 0U || phnum > 64U || sym_name == nullptr || out == nullptr)
     return false;
 
+  const sym_cache::LoadSegments loads{phdrs, phnum};
   constexpr size_t kMaxSegs = 32U;
   bounds_detail::VmaRange segs[kMaxSegs]{};
   size_t seg_count = 0U;
@@ -1618,6 +1763,8 @@ bool resolve_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size
   bool found_dyn_clone = false;
 
   if (want_dynsym && dyn_phdr != nullptr && dyn_phdr->p_memsz != 0U) {
+    detail::DynObjectDefinitions definitions{phdrs,      phnum,    load_bias,
+                                             image_name, min_addr, min_p_offset};
     ElfW(Sym) matched_sym{};
     bool found_dyn = false;
     (void)sig_guard::guarded_run([&]() noexcept {
@@ -1711,7 +1858,7 @@ bool resolve_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size
       auto check_idx = [&](size_t idx) noexcept {
         if (idx >= max_syms) return;
         const ElfW(Sym) & sym = syms[idx];
-        const int rank = detail::sym_rank(sym.st_info);
+        const int rank = sym_cache::sym_rank(sym.st_info, include_objects);
         if (rank <= best_rank || sym.st_shndx == SHN_UNDEF || sym.st_value == 0 ||
             sym.st_name >= str_limit) {
           return;
@@ -1724,6 +1871,7 @@ bool resolve_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size
                                      str_limit, idx, sym_version)) {
           return;
         }
+        if (!definitions.accepts(sym)) return;
         matched_sym = sym;
         best_rank = rank;
         found_dyn = true;
@@ -1844,7 +1992,7 @@ bool resolve_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size
                                        strtab, str_limit, idx, sym_version)) {
             continue;
           }
-          const int crank = detail::sym_rank(sym.st_info);
+          const int crank = sym_cache::sym_rank(sym.st_info);
           if (!found_dyn_clone || crank > best_clone_rank ||
               (crank == best_clone_rank && sym.st_size > 0 && dyn_clone_sym.st_size == 0) ||
               (crank == best_clone_rank && (sym.st_size > 0) == (dyn_clone_sym.st_size > 0) &&
@@ -1958,14 +2106,15 @@ bool resolve_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size
           }
           return false;
         };
-        if (sym_cache::lookup_symbol_in_blob(*cached, sym_name, allowed_sources, false,
-                                             &file_sym) &&
+        if (sym_cache::lookup_symbol_in_blob(*cached, sym_name, allowed_sources, false, &file_sym,
+                                             include_objects, &loads) &&
             commit_file_sym(file_sym)) {
           return true;
         }
         if (try_return_dyn_clone()) return true;
         if (allow_clone &&
-            sym_cache::lookup_symbol_in_blob(*cached, sym_name, allowed_sources, true, &file_sym) &&
+            sym_cache::lookup_symbol_in_blob(*cached, sym_name, allowed_sources, true, &file_sym,
+                                             include_objects, &loads) &&
             commit_file_sym(file_sym)) {
           return true;
         }
@@ -1974,9 +2123,9 @@ bool resolve_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size
         if (detail::open_elf_file_slice(effective_path, min_addr, &slice, min_p_offset)) {
           ElfW(Sym) file_sym{};
           void* addr = nullptr;
-          if (detail::scan_elf_image_symtab(slice.elf_ptr, slice.elf_len, load_bias, sym_name,
-                                            want_symtab, want_debugdata, eval_ifunc, &file_sym,
-                                            &addr, false)) {
+          if (detail::scan_elf_image_symtab(slice.elf_ptr, slice.elf_len, load_bias, loads,
+                                            sym_name, want_symtab, want_debugdata, eval_ifunc,
+                                            &file_sym, &addr, false, include_objects)) {
             candidate.address = addr;
             candidate.sym_type = ELF32_ST_TYPE(file_sym.st_info);
             candidate.is_ifunc = candidate.sym_type == STT_GNU_IFUNC;
@@ -1987,9 +2136,10 @@ bool resolve_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size
             return true;
           }
           if (try_return_dyn_clone()) return true;
-          if (allow_clone && detail::scan_elf_image_symtab(slice.elf_ptr, slice.elf_len, load_bias,
-                                                           sym_name, want_symtab, want_debugdata,
-                                                           eval_ifunc, &file_sym, &addr, true)) {
+          if (allow_clone &&
+              detail::scan_elf_image_symtab(slice.elf_ptr, slice.elf_len, load_bias, loads,
+                                            sym_name, want_symtab, want_debugdata, eval_ifunc,
+                                            &file_sym, &addr, true, include_objects)) {
             candidate.address = addr;
             candidate.sym_type = ELF32_ST_TYPE(file_sym.st_info);
             candidate.is_ifunc = candidate.sym_type == STT_GNU_IFUNC;
@@ -2008,7 +2158,7 @@ bool resolve_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size
 }
 
 int32_t resolve_symbol_global(const char* lib_name, const char* sym_name, const char* sym_version,
-                              uint32_t flags, ResolvedSymbol* out) noexcept {
+                              uint32_t flags, ResolvedSymbol* out, bool include_objects) noexcept {
   if (sym_name == nullptr || out == nullptr) return YUKIIHOOK_C_NULL_POINTER;
   if (sym_name[0] == '\0' || (flags & ~kAllKnownResolveFlags) != 0U)
     return YUKIIHOOK_C_INVALID_ARGUMENT;
@@ -2032,7 +2182,7 @@ int32_t resolve_symbol_global(const char* lib_name, const char* sym_name, const 
         size_t phnum = 0U;
         char name[1024]{};
       };
-      constexpr size_t kInlineViews = 16U;
+      constexpr size_t kInlineViews = 1U;
       ProvViewSnapshot inline_views[kInlineViews]{};
       ProvViewSnapshot* views = inline_views;
       size_t view_count = 0U;
@@ -2060,7 +2210,7 @@ int32_t resolve_symbol_global(const char* lib_name, const char* sym_name, const 
               return 0;
             }
             if (*c->count == *c->cap) {
-              const size_t new_cap = *c->cap * 2U;
+              const size_t new_cap = *c->cap == 1U ? 16U : *c->cap * 2U;
               if (new_cap > 4096U) return 1;
               auto* grown = static_cast<ProvViewSnapshot*>(
                   arena::alloc_bytes(new_cap * sizeof(ProvViewSnapshot)));
@@ -2100,7 +2250,9 @@ int32_t resolve_symbol_global(const char* lib_name, const char* sym_name, const 
 
       auto assign_owner_for_addr = [&](const ProvViewSnapshot& snap, void* addr) noexcept {
         const uintptr_t addr_raw =
-            strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(addr)) & ~uintptr_t{1};
+            out->sym_type == STT_OBJECT
+                ? sig_guard::detail::strip_tbi_addr(reinterpret_cast<uintptr_t>(addr))
+                : strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(addr)) & ~uintptr_t{1};
         const uintptr_t view_end = snap.mapping_size <= UINTPTR_MAX - snap.mapping_start
                                        ? snap.mapping_start + snap.mapping_size
                                        : UINTPTR_MAX;
@@ -2159,7 +2311,7 @@ int32_t resolve_symbol_global(const char* lib_name, const char* sym_name, const 
         if ((flags & kElfTableResolveFlags) != 0U && snap.phnum != 0U) {
           if (resolve_in_loaded_image(snap.load_bias, snap.phdrs, snap.phnum,
                                       snap.name[0] != '\0' ? snap.name : nullptr, sym_name,
-                                      sym_version, flags, out)) {
+                                      sym_version, flags, out, include_objects)) {
             assign_owner_for_addr(snap, out->address);
             found = true;
             break;
@@ -2189,7 +2341,9 @@ int32_t resolve_symbol_global(const char* lib_name, const char* sym_name, const 
 #if defined(__linux__)
   if (found && need_dl_owner_fixup && out->address != nullptr) {
     const uintptr_t addr_raw =
-        strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(out->address)) & ~uintptr_t{1};
+        out->sym_type == STT_OBJECT
+            ? sig_guard::detail::strip_tbi_addr(reinterpret_cast<uintptr_t>(out->address))
+            : strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(out->address)) & ~uintptr_t{1};
     struct DlOwnerFixupCtx {
       uintptr_t addr_raw;
       ResolvedSymbol* out;
@@ -2336,7 +2490,8 @@ int32_t resolve_symbol_global(const char* lib_name, const char* sym_name, const 
           seen_full = true;
         }
         if (resolve_in_loaded_image(snaps[i].load_bias, snaps[i].phdrs, snaps[i].phnum,
-                                    snaps[i].name, sym_name, sym_version, flags, out)) {
+                                    snaps[i].name, sym_name, sym_version, flags, out,
+                                    include_objects)) {
           found = true;
           break;
         }
@@ -2361,38 +2516,10 @@ int32_t resolve_symbol_global(const char* lib_name, const char* sym_name, const 
         if (!bounds_detail::parse_maps_full_line(line, &cur)) continue;
         if (cur.offset != 0ULL || (cur.prot & PROT_READ) == 0 || cur.path[0] != '/') continue;
         if (!match_dso_name(cur.path, lib_name)) continue;
-        bool valid_eh = false;
-        uintptr_t load_bias = 0;
-        const ElfW(Phdr)* phdrs = nullptr;
-        size_t phnum = 0;
-        (void)sig_guard::guarded_run([&]() noexcept {
-          const uint64_t vma_len = static_cast<uint64_t>(cur.end - cur.begin);
-          if (vma_len < sizeof(ElfW(Ehdr))) return;
-          const auto* eh = reinterpret_cast<const ElfW(Ehdr)*>(cur.begin);
-          constexpr uint8_t kWantClass = sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32;
-          if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != kWantClass ||
-              eh->e_phentsize != sizeof(ElfW(Phdr)) || eh->e_phnum == 0 || eh->e_phnum > 64U ||
-              static_cast<uint64_t>(eh->e_phoff) > vma_len ||
-              static_cast<uint64_t>(eh->e_phnum) * sizeof(ElfW(Phdr)) >
-                  vma_len - static_cast<uint64_t>(eh->e_phoff)) {
-            return;
-          }
-          phdrs = reinterpret_cast<const ElfW(Phdr)*>(cur.begin + eh->e_phoff);
-          phnum = eh->e_phnum;
-          uintptr_t min_v = UINTPTR_MAX;
-          for (size_t i = 0; i != phnum; ++i) {
-            if (phdrs[i].p_type == PT_LOAD && phdrs[i].p_vaddr < min_v)
-              min_v = static_cast<uintptr_t>(phdrs[i].p_vaddr);
-          }
-          if (min_v != UINTPTR_MAX) {
-            const uintptr_t aligned_min =
-                min_v & ~static_cast<uintptr_t>(raw_sys::page_size() - 1U);
-            load_bias = cur.begin - aligned_min;
-            valid_eh = true;
-          }
-        });
-        if (valid_eh && resolve_in_loaded_image(load_bias, phdrs, phnum, cur.path, sym_name,
-                                                sym_version, flags, out)) {
+        detail::DlImageSnapshot snap{};
+        if (detail::snapshot_mapped_headers(cur, snap) &&
+            resolve_in_loaded_image(snap.load_bias, snap.phdrs, snap.phnum, cur.path, sym_name,
+                                    sym_version, flags, out, include_objects)) {
           found = true;
           break;
         }
@@ -2530,40 +2657,11 @@ int32_t enumerate_symbols_global(const char* lib_name, uint32_t flags,
         if (!bounds_detail::parse_maps_full_line(line, &cur)) continue;
         if (cur.offset != 0ULL || (cur.prot & PROT_READ) == 0 || cur.path[0] != '/') continue;
         if (!match_dso_name(cur.path, lib_name)) continue;
-        bool valid_eh = false;
-        uintptr_t load_bias = 0U;
-        const ElfW(Phdr)* phdrs = nullptr;
-        size_t phnum = 0U;
-        (void)sig_guard::guarded_run([&]() noexcept {
-          const uint64_t vma_len = static_cast<uint64_t>(cur.end - cur.begin);
-          if (vma_len < sizeof(ElfW(Ehdr))) return;
-          const auto* eh = reinterpret_cast<const ElfW(Ehdr)*>(cur.begin);
-          constexpr uint8_t kWantClass = sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32;
-          if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != kWantClass ||
-              eh->e_phentsize != sizeof(ElfW(Phdr)) || eh->e_phnum == 0 || eh->e_phnum > 64U ||
-              static_cast<uint64_t>(eh->e_phoff) > vma_len ||
-              static_cast<uint64_t>(eh->e_phnum) * sizeof(ElfW(Phdr)) >
-                  vma_len - static_cast<uint64_t>(eh->e_phoff)) {
-            return;
-          }
-          phdrs = reinterpret_cast<const ElfW(Phdr)*>(cur.begin + eh->e_phoff);
-          phnum = eh->e_phnum;
-          uintptr_t min_v = UINTPTR_MAX;
-          for (size_t i = 0U; i != phnum; ++i) {
-            if (phdrs[i].p_type == PT_LOAD && phdrs[i].p_vaddr < min_v)
-              min_v = static_cast<uintptr_t>(phdrs[i].p_vaddr);
-          }
-          if (min_v != UINTPTR_MAX) {
-            const uintptr_t aligned_min =
-                min_v & ~static_cast<uintptr_t>(raw_sys::page_size() - 1U);
-            load_bias = cur.begin - aligned_min;
-            valid_eh = true;
-          }
-        });
-        if (valid_eh) {
+        detail::DlImageSnapshot snap{};
+        if (detail::snapshot_mapped_headers(cur, snap)) {
           matched_image = true;
-          detail::enumerate_in_loaded_image(load_bias, phdrs, phnum, 0U, cur.path, flags, visitor,
-                                            user_data, &stopped);
+          detail::enumerate_in_loaded_image(snap.load_bias, snap.phdrs, snap.phnum, 0U, cur.path,
+                                            flags, visitor, user_data, &stopped);
           break;
         }
       }
@@ -2600,6 +2698,7 @@ int32_t resolve_address_global(const void* address, uint32_t flags,
   const uintptr_t addr_probe = queried;
 #endif
 
+  detail::DlImageSnapshot snap{};
   detail::BestAddressMatch match{};
   bool found_image = false;
 
@@ -2619,10 +2718,14 @@ int32_t resolve_address_global(const void* address, uint32_t flags,
         memcpy(out->object_path, prov_view.name, nlen);
         out->object_path[nlen] = '\0';
       }
-      if (prov_view.program_headers != nullptr && prov_view.program_header_count != 0U) {
-        detail::resolve_address_in_phdrs(
-            queried, prov_view.load_bias, static_cast<const ElfW(Phdr)*>(prov_view.program_headers),
-            prov_view.program_header_count, prov_view.name, flags, &match);
+      if (prov_view.program_header_count != 0U &&
+          prov_view.program_header_count <= sizeof(snap.phdrs) / sizeof(snap.phdrs[0]) &&
+          sig_guard::safe_read_bytes(reinterpret_cast<uintptr_t>(prov_view.program_headers),
+                                     snap.phdrs,
+                                     prov_view.program_header_count * sizeof(snap.phdrs[0]))) {
+        detail::resolve_address_in_phdrs(queried, prov_view.load_bias, snap.phdrs,
+                                         prov_view.program_header_count, prov_view.name, flags,
+                                         &match);
       }
     }
   }
@@ -2634,7 +2737,6 @@ int32_t resolve_address_global(const void* address, uint32_t flags,
       detail::DlImageSnapshot* snap;
       bool found;
     };
-    detail::DlImageSnapshot snap{};
     DlAddrSnapCtx dctx{addr_probe, &snap, false};
 
     (void)system_phdr::iterate(
@@ -2706,10 +2808,6 @@ int32_t resolve_address_global(const void* address, uint32_t flags,
         out->object_path[nlen] = '\0';
       }
       if (target_vma.inode != 0ULL && target_vma.path[0] == '/') {
-        uintptr_t elf_base = 0U;
-        uintptr_t load_bias = 0U;
-        const ElfW(Phdr)* phdrs = nullptr;
-        size_t phnum = 0U;
         bounds_detail::RawProcReader reader("/proc/self/maps");
         if (reader.valid()) {
           char line[1536];
@@ -2721,59 +2819,25 @@ int32_t resolve_address_global(const void* address, uint32_t flags,
                 cur.dev_major != target_vma.dev_major || cur.dev_minor != target_vma.dev_minor) {
               continue;
             }
-            uintptr_t cand_bias = 0U;
-            const ElfW(Phdr)* cand_phdrs = nullptr;
-            size_t cand_phnum = 0U;
-            bool valid_eh = false;
-            (void)sig_guard::guarded_run([&]() noexcept {
-              const uint64_t vma_len = static_cast<uint64_t>(cur.end - cur.begin);
-              if (vma_len < sizeof(ElfW(Ehdr))) return;
-              const auto* eh = reinterpret_cast<const ElfW(Ehdr)*>(cur.begin);
-              constexpr uint8_t kWantClass = sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32;
-              if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 ||
-                  eh->e_ident[EI_CLASS] != kWantClass || eh->e_phentsize != sizeof(ElfW(Phdr)) ||
-                  eh->e_phnum == 0 || eh->e_phnum > 64U ||
-                  static_cast<uint64_t>(eh->e_phoff) > vma_len ||
-                  static_cast<uint64_t>(eh->e_phnum) * sizeof(ElfW(Phdr)) >
-                      vma_len - static_cast<uint64_t>(eh->e_phoff)) {
-                return;
+            if (!detail::snapshot_mapped_headers(cur, snap)) continue;
+            bool contains_address = false;
+            for (size_t i = 0U; i < snap.phnum; ++i) {
+              const auto& ph = snap.phdrs[i];
+              if (ph.p_type != PT_LOAD || ph.p_vaddr > UINTPTR_MAX - snap.load_bias) continue;
+              const uintptr_t begin = snap.load_bias + ph.p_vaddr;
+              if (addr_probe >= begin && addr_probe - begin < ph.p_memsz) {
+                contains_address = true;
+                break;
               }
-              cand_phdrs = reinterpret_cast<const ElfW(Phdr)*>(cur.begin + eh->e_phoff);
-              cand_phnum = eh->e_phnum;
-              uintptr_t min_v = UINTPTR_MAX;
-              for (size_t i = 0U; i != cand_phnum; ++i) {
-                if (cand_phdrs[i].p_type == PT_LOAD && cand_phdrs[i].p_vaddr < min_v) {
-                  min_v = static_cast<uintptr_t>(cand_phdrs[i].p_vaddr);
-                }
-              }
-              if (min_v == UINTPTR_MAX) return;
-              const uintptr_t aligned_min =
-                  min_v & ~static_cast<uintptr_t>(raw_sys::page_size() - 1U);
-              cand_bias = cur.begin - aligned_min;
-              for (size_t i = 0U; i != cand_phnum; ++i) {
-                if (cand_phdrs[i].p_type != PT_LOAD || cand_phdrs[i].p_memsz == 0U) continue;
-                const uintptr_t b = cand_bias + static_cast<uintptr_t>(cand_phdrs[i].p_vaddr);
-                const uintptr_t e = b + static_cast<uintptr_t>(cand_phdrs[i].p_memsz);
-                if (b < e && addr_probe >= b && addr_probe < e) {
-                  valid_eh = true;
-                  break;
-                }
-              }
-            });
-            if (valid_eh) {
-              elf_base = cur.begin;
-              load_bias = cand_bias;
-              phdrs = cand_phdrs;
-              phnum = cand_phnum;
-              if (cur.offset == 0ULL) break;
             }
+            if (!contains_address) continue;
+            out->image_base = cur.begin;
+            out->load_bias = snap.load_bias;
+            match = {};
+            detail::resolve_address_in_phdrs(queried, snap.load_bias, snap.phdrs, snap.phnum,
+                                             target_vma.path, flags, &match);
+            if (cur.offset == 0ULL) break;
           }
-        }
-        if (elf_base != 0U) {
-          out->image_base = elf_base;
-          out->load_bias = load_bias;
-          detail::resolve_address_in_phdrs(queried, load_bias, phdrs, phnum, target_vma.path, flags,
-                                           &match);
         }
       }
     }
@@ -2783,7 +2847,11 @@ int32_t resolve_address_global(const void* address, uint32_t flags,
   if (!found_image) return YUKIIHOOK_C_NOT_FOUND;
 
   if (match.tier > 0) {
-    out->symbol_address = match.sym_addr;
+    out->symbol_address =
+        match.sym_type == STT_OBJECT
+            ? detail::object_address_with_tag(reinterpret_cast<uintptr_t>(match.sym_addr))
+            : match.sym_addr;
+    if (out->symbol_address == nullptr) return YUKIIHOOK_C_SUCCESS;
     out->symbol_size = match.sym_size;
     out->symbol_offset = match.sym_offset;
     out->sym_type = match.sym_type;

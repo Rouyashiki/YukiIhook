@@ -373,8 +373,13 @@ YUKIIHOOK_API uint32_t yukiihook_c_get_abi_version(void) YUKIIHOOK_C_NOEXCEPT;
 YUKIIHOOK_API int yukiihook_c_has_feature(uint32_t feature) YUKIIHOOK_C_NOEXCEPT;
 YUKIIHOOK_API const char* yukiihook_c_error_name(int32_t error) YUKIIHOOK_C_NOEXCEPT;
 
-YUKIIHOOK_API void yukiihook_c_install_options_init(yukiihook_c_install_options* options)
-    YUKIIHOOK_C_NOEXCEPT;
+YUKIIHOOK_API void yukiihook_c_install_options_init_sized(yukiihook_c_install_options* options,
+                                                          size_t size) YUKIIHOOK_C_NOEXCEPT;
+#define yukiihook_c_install_options_init yukiihook_c_install_options_init_current
+static inline void yukiihook_c_install_options_init_current(yukiihook_c_install_options* options)
+    YUKIIHOOK_C_NOEXCEPT {
+  yukiihook_c_install_options_init_sized(options, sizeof(*options));
+}
 
 YUKIIHOOK_API int32_t yukiihook_c_set_backend(const yukiihook_c_patch_backend* backend)
     YUKIIHOOK_C_NOEXCEPT;
@@ -413,8 +418,13 @@ YUKIIHOOK_API int32_t yukiihook_c_instrument_install(
     void* address, yukiihook_c_instrument_fn callback, void* user_data,
     const yukiihook_c_install_options* options, yukiihook_c_hook** out_hook) YUKIIHOOK_C_NOEXCEPT;
 
-YUKIIHOOK_API void yukiihook_c_symbol_hook_options_init(yukiihook_c_symbol_hook_options* options)
-    YUKIIHOOK_C_NOEXCEPT;
+YUKIIHOOK_API void yukiihook_c_symbol_hook_options_init_sized(
+    yukiihook_c_symbol_hook_options* options, size_t size) YUKIIHOOK_C_NOEXCEPT;
+#define yukiihook_c_symbol_hook_options_init yukiihook_c_symbol_hook_options_init_current
+static inline void yukiihook_c_symbol_hook_options_init_current(
+    yukiihook_c_symbol_hook_options* options) YUKIIHOOK_C_NOEXCEPT {
+  yukiihook_c_symbol_hook_options_init_sized(options, sizeof(*options));
+}
 YUKIIHOOK_API int32_t
 yukiihook_c_symbol_hook_install(const char* lib_name, const char* sym_name, void* replacement,
                                 const yukiihook_c_symbol_hook_options* options, void** out_original,
@@ -615,6 +625,8 @@ YUKIIHOOK_API int32_t yukiihook_c_set_image_provider(const yukiihook_c_image_pro
 YUKIIHOOK_API int32_t yukiihook_c_notify_image_event(
     uint32_t event, const yukiihook_c_image_view* view) YUKIIHOOK_C_NOEXCEPT;
 
+// On AArch64 without signal guards, an object is omitted if its allocation tag
+// cannot be determined safely. Software tags already present in the ELF are preserved.
 YUKIIHOOK_API int32_t
 yukiihook_c_resolve_symbol(const char* lib_name, const char* sym_name, const char* sym_version,
                            uint32_t flags, yukiihook_c_symbol_info* out_info) YUKIIHOOK_C_NOEXCEPT;

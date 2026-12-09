@@ -286,25 +286,28 @@ capture_engine_backtrace(const yukiihook_c_register_context* optional_context, u
     }
   }
   if (const EngineThreadSlot* tslot = find_current_thread_slot(non_blocking)) {
-    for (uint32_t i = tslot->proxy_stack.depth; i != 0U && shadow_count < 96U; --i) {
-      const ProxyShadowFrame& pf = tslot->proxy_stack.frames[i - 1U];
-#if defined(__aarch64__)
-      shadow_entries[shadow_count++] = {pf.override_lr, pf.caller_lr, pf.entry_sp, pf.gcs_frame_fp,
-                                        false};
-#else
-      shadow_entries[shadow_count++] = {pf.override_lr, pf.caller_lr, pf.entry_sp, 0U, false};
+    uint32_t proxies = tslot->proxy_stack.depth;
+#if YUKIIHOOK_ENABLE_LISTENER
+    uint32_t listeners = tslot->listener_stack.depth;
 #endif
+    // A listener and a proxy can forward at the same SP. Preserve their actual
+    // nesting order when both saved header registers are visible to the unwinder.
+    while (shadow_count < 96U) {
+#if YUKIIHOOK_ENABLE_LISTENER
+      if (listeners != 0U && (proxies == 0U || tslot->listener_stack.frames[listeners - 1U].seq >
+                                                   tslot->proxy_stack.frames[proxies - 1U].seq)) {
+        const auto& lf = tslot->listener_stack.frames[--listeners];
+        shadow_entries[shadow_count++] = {lf.override_lr, lf.caller_lr, lf.entry_sp,
+                                          lf.gcs_header,  false,        23U};
+        continue;
+      }
+#endif
+      if (proxies == 0U) break;
+      const auto& pf = tslot->proxy_stack.frames[--proxies];
+      shadow_entries[shadow_count++] = {pf.override_lr, pf.caller_lr, pf.entry_sp,
+                                        pf.gcs_header,  false,        19U};
     }
 #if YUKIIHOOK_ENABLE_LISTENER
-    for (uint32_t i = tslot->listener_stack.depth; i != 0U && shadow_count < 96U; --i) {
-      const ListenerShadowFrame& lf = tslot->listener_stack.frames[i - 1U];
-#if defined(__aarch64__)
-      shadow_entries[shadow_count++] = {lf.override_lr, lf.caller_lr, lf.entry_sp, lf.gcs_frame_fp,
-                                        false};
-#else
-      shadow_entries[shadow_count++] = {lf.override_lr, lf.caller_lr, lf.entry_sp, 0U, false};
-#endif
-    }
     const uintptr_t listener_exit_pc =
 #if defined(__aarch64__)
         reinterpret_cast<uintptr_t>(&yukiihook_listener_exit_a64) & ~uintptr_t{1};
@@ -348,6 +351,12 @@ capture_engine_backtrace(const yukiihook_c_register_context* optional_context, u
 #endif
 
   backtracer::UnwindHooks hooks{};
+#if defined(__aarch64__)
+  hooks.proxy_gcs_return = reinterpret_cast<uintptr_t>(yukiihook_proxy_gcs_target_return_a64);
+#if YUKIIHOOK_ENABLE_LISTENER
+  hooks.listener_gcs_return = reinterpret_cast<uintptr_t>(yukiihook_listener_gcs_target_return_a64);
+#endif
+#endif
   hooks.shadow_frames = shadow_entries;
   hooks.shadow_count = shadow_count;
   hooks.translate_trampoline = &bt_translate_trampoline_cb;

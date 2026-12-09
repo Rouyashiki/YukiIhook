@@ -153,33 +153,6 @@ void dispatch_vec_and_unwind_sanitize_after_fork_child() noexcept {
 #endif
 
 #if defined(__aarch64__)
-[[nodiscard]] size_t compute_gcs_stack_copy_bytes(EngineThreadSlot* tslot,
-                                                  uintptr_t caller_sp) noexcept {
-  if (caller_sp == 0U) return 0U;
-  uintptr_t vma_hi = 0U;
-  if (tslot != nullptr && tslot->stack_vma_lo < tslot->stack_vma_hi &&
-      caller_sp >= tslot->stack_vma_lo && caller_sp <= tslot->stack_vma_hi) {
-    vma_hi = tslot->stack_vma_hi;
-  } else {
-    bounds_detail::ParsedVma vma{};
-    if (bounds_detail::query_covering_vma(caller_sp, &vma) &&
-        (vma.prot & (PROT_READ | PROT_WRITE)) == (PROT_READ | PROT_WRITE) &&
-        caller_sp >= vma.begin && caller_sp <= vma.end) {
-      vma_hi = vma.end;
-      if (tslot != nullptr) {
-        tslot->stack_vma_lo = vma.begin;
-        tslot->stack_vma_hi = vma.end;
-      }
-    }
-  }
-  if (vma_hi <= caller_sp) return 0U;
-  const size_t avail = static_cast<size_t>(vma_hi - caller_sp);
-  const size_t clamped = avail < kGcsMaxStackArgWindow ? avail : kGcsMaxStackArgWindow;
-  return clamped & ~size_t{15U};
-}
-#endif
-
-#if defined(__aarch64__)
 void flush_deferred_a64_unwind_slot(EngineThreadSlot* tslot) noexcept {
   if (tslot != nullptr && tslot->deferred_a64_unwind_slot_plus1 != 0U) {
     release_a64_unwind_slot_bit(static_cast<int32_t>(tslot->deferred_a64_unwind_slot_plus1 - 1U));
@@ -428,9 +401,9 @@ void pop_active_dispatch(EngineThreadSlot* tslot) noexcept {
           const uint32_t idx = i - 1U;
           if (idx >= 64U || (proxy_seen & (uint64_t{1} << idx)) != 0ULL) continue;
           const ProxyShadowFrame& pf = tslot.proxy_stack.frames[idx];
-          if (pf.override_lr == 0U && pf.gcs_frame_fp != 0U && pf.gcs_frame_fp >= entry_sp &&
+          if (pf.override_lr == 0U && pf.gcs_header != 0U && pf.entry_sp >= entry_sp &&
               (pf.seq == 0ULL || pf.seq < cur_max_seq)) {
-            const uintptr_t dist = pf.gcs_frame_fp - entry_sp;
+            const uintptr_t dist = pf.entry_sp - entry_sp;
             if (!have_best || dist < best_dist || (dist == best_dist && pf.seq > best_seq)) {
               have_best = true;
               best_is_listener = false;
@@ -448,9 +421,9 @@ void pop_active_dispatch(EngineThreadSlot* tslot) noexcept {
           const uint32_t idx = i - 1U;
           if (idx >= 32U || (listener_seen & (uint32_t{1} << idx)) != 0U) continue;
           const ListenerShadowFrame& lf = tslot.listener_stack.frames[idx];
-          if (lf.override_lr == 0U && lf.gcs_frame_fp != 0U && lf.gcs_frame_fp >= entry_sp &&
+          if (lf.override_lr == 0U && lf.gcs_header != 0U && lf.entry_sp >= entry_sp &&
               (lf.seq == 0ULL || lf.seq < cur_max_seq)) {
-            const uintptr_t dist = lf.gcs_frame_fp - entry_sp;
+            const uintptr_t dist = lf.entry_sp - entry_sp;
             if (!have_best || dist < best_dist || (dist == best_dist && lf.seq > best_seq)) {
               have_best = true;
               best_is_listener = true;
@@ -742,7 +715,9 @@ extern "C" {
 #if defined(__aarch64__)
 YukiihookDispatchEnterResult proxy_enter_a64_impl(void* raw_record, uintptr_t caller_lr,
                                                   uintptr_t entry_sp, uintptr_t caller_fp,
-                                                  uintptr_t gcs_frame_fp, bool is_gcs) noexcept {
+                                                  uintptr_t native_header,
+                                                  const uint64_t* saved_callee) noexcept {
+  const bool is_gcs = saved_callee != nullptr;
   auto* rec = static_cast<ProxyRecord*>(raw_record);
   if (rec == nullptr) return {nullptr, 0U};
   if (in_internal_errno_access()) {
@@ -765,7 +740,7 @@ YukiihookDispatchEnterResult proxy_enter_a64_impl(void* raw_record, uintptr_t ca
   }
   EngineThreadSlot* tslot = get_or_alloc_thread_slot();
   if (tslot != nullptr) {
-    (void)caller_fp;
+    if (is_gcs && tslot->pthread_stack_end == 0U) remember_pthread_stack(*tslot);
     bool has_any_shadow = (tslot->proxy_stack.depth != 0U);
 #if YUKIIHOOK_ENABLE_LISTENER
     has_any_shadow = has_any_shadow || tslot->listener_stack.depth != 0U ||
@@ -776,7 +751,12 @@ YukiihookDispatchEnterResult proxy_enter_a64_impl(void* raw_record, uintptr_t ca
     has_any_shadow = has_any_shadow || tslot->dispatch_stack.depth != 0U ||
                      tslot->dispatch_stack.overflow_top != nullptr;
 #endif
-    if (has_any_shadow) {
+    if (has_any_shadow && is_gcs) {
+      // The incoming dispatcher's native frame may reuse the address of a longjmp'd call.
+      // Start at its actual caller, before this new invocation has a shadow record.
+      prune_a64_frames_from_registers(*tslot, caller_fp, entry_sp, 0U, caller_lr, saved_callee,
+                                      false);
+    } else if (has_any_shadow) {
       prune_current_thread_unwound_frames();
     } else if (tslot->bypassed_thunk_target != 0U) {
       prune_unwound_dispatch_frames(*tslot, entry_sp);
@@ -859,6 +839,8 @@ YukiihookDispatchEnterResult proxy_enter_a64_impl(void* raw_record, uintptr_t ca
         if (pred_bypassed_here && !is_bypassed && rec->is_entry_hook) {
           tslot->bypassed_thunk_target = 0U;
         }
+        const uintptr_t saved_header =
+            is_gcs ? save_gcs_frame(*tslot, tslot->proxy_stack, native_header, entry_sp) : 0U;
         const uint32_t frame_idx = tslot->proxy_stack.depth;
         tslot->proxy_stack.frames[frame_idx] = {};
         tslot->proxy_stack.frames[frame_idx].unwind_slot = -1;
@@ -875,14 +857,13 @@ YukiihookDispatchEnterResult proxy_enter_a64_impl(void* raw_record, uintptr_t ca
         pf.unwind_slot = slot;
         pf.full_sve = full_sve;
         pf.prev_ctx = prev;
-        pf.gcs_frame_fp = is_gcs ? gcs_frame_fp : 0U;
+        pf.gcs_header = saved_header;
         std::atomic_signal_fence(std::memory_order_release);
         pf.entry_sp = entry_sp;
         std::atomic_signal_fence(std::memory_order_acq_rel);
         call_pin.transfer_to_shadow_frame();
         if (is_gcs) {
-          const size_t copy_bytes = compute_gcs_stack_copy_bytes(tslot, entry_sp);
-          return {target, static_cast<uintptr_t>(copy_bytes & ~size_t{15U}) | uintptr_t{1U}};
+          return {target, saved_header};
         }
         const uintptr_t ret_override = (process_gcs_mode() == GcsMode::kEnabledWithPush)
                                            ? (exit_addr | kOverrideLrGcsPushmFlag)
@@ -898,18 +879,19 @@ YukiihookDispatchEnterResult proxy_enter_a64_impl(void* raw_record, uintptr_t ca
 
 __attribute__((visibility("hidden"), used)) YukiihookDispatchEnterResult yukiihook_proxy_enter(
     void* raw_record, uintptr_t caller_lr, uintptr_t entry_sp, uintptr_t caller_fp) noexcept {
-  return proxy_enter_a64_impl(raw_record, caller_lr, entry_sp, caller_fp, 0U, false);
+  return proxy_enter_a64_impl(raw_record, caller_lr, entry_sp, caller_fp, 0U, nullptr);
 }
 
-__attribute__((visibility("hidden"), used)) YukiihookDispatchEnterResult
-yukiihook_proxy_enter_gcs(void* raw_record, uintptr_t caller_lr, uintptr_t entry_sp,
-                          uintptr_t caller_fp, uintptr_t gcs_frame_fp) noexcept {
-  return proxy_enter_a64_impl(raw_record, caller_lr, entry_sp, caller_fp, gcs_frame_fp, true);
+__attribute__((visibility("hidden"), used)) YukiihookDispatchEnterResult yukiihook_proxy_enter_gcs(
+    void* raw_record, uintptr_t caller_lr, uintptr_t entry_sp, uintptr_t caller_fp,
+    uintptr_t native_header, const uint64_t* saved_callee) noexcept {
+  return proxy_enter_a64_impl(raw_record, caller_lr, entry_sp, caller_fp, native_header,
+                              saved_callee);
 }
 
 __attribute__((visibility("hidden"), used)) void yukiihook_proxy_exit_gcs(
-    uintptr_t exit_sp) noexcept {
-  (void)yukiihook_proxy_exit(exit_sp);
+    uintptr_t exit_sp, uintptr_t gcs_header) noexcept {
+  (void)yukiihook_proxy_exit(exit_sp, gcs_header);
 }
 #elif defined(__arm__)
 struct LocalUnwProcInfo {
@@ -1481,7 +1463,7 @@ __attribute__((visibility("hidden"),
         pf.unwind_slot = -1;
         pf.full_sve = false;
         pf.prev_ctx = prev;
-        pf.gcs_frame_fp = 0U;
+        pf.gcs_header = 0U;
         std::atomic_signal_fence(std::memory_order_release);
         pf.entry_sp = entry_sp;
         std::atomic_signal_fence(std::memory_order_acq_rel);
@@ -1497,7 +1479,8 @@ __attribute__((visibility("hidden"),
 #endif
 
 __attribute__((visibility("hidden"),
-               used)) uintptr_t yukiihook_proxy_exit(uintptr_t raw_exit_sp) noexcept {
+               used)) uintptr_t yukiihook_proxy_exit(uintptr_t raw_exit_sp,
+                                                     uintptr_t gcs_header) noexcept {
   ScopedErrno errno_guard;
   const uintptr_t exit_sp = sig_guard::detail::strip_tbi_addr(raw_exit_sp);
   const pid_t self_tid = raw_sys::sys_gettid();
@@ -1511,8 +1494,10 @@ __attribute__((visibility("hidden"),
     void* free_ext = nullptr;
     bool matched = false;
     {
-      ScopedShadowMut mut(&slot, self_tid);
-      if (!mut.acquired || slot.proxy_stack.depth == 0U) return false;
+      ScopedShadowMut mut(&slot, self_tid, gcs_header != 0U);
+      if (!mut.acquired || !EngineThreadSlot::can_hold_return_frames(slot.load_owner_tid()) ||
+          slot.proxy_stack.depth == 0U)
+        return false;
       const uint32_t cur_depth = slot.proxy_stack.depth;
       uint32_t match_idx = cur_depth;
       if (allow_any_top && exit_sp == 0U) {
@@ -1520,7 +1505,9 @@ __attribute__((visibility("hidden"),
       } else if (exit_sp != 0U) {
         for (uint32_t rem = cur_depth; rem != 0U; --rem) {
           const uint32_t idx = rem - 1U;
-          if (sig_guard::detail::strip_tbi_addr(slot.proxy_stack.frames[idx].entry_sp) == exit_sp) {
+          const auto& candidate = slot.proxy_stack.frames[idx];
+          if (candidate.gcs_header == gcs_header &&
+              sig_guard::detail::strip_tbi_addr(candidate.entry_sp) == exit_sp) {
             match_idx = idx;
             break;
           }
@@ -1557,25 +1544,7 @@ __attribute__((visibility("hidden"),
     return matched;
   };
 
-  bool popped_ok = (tslot != nullptr && try_pop_from_slot(*tslot, true));
-  if (!popped_ok && exit_sp != 0U) {
-    g_thread_table.active_walkers.fetch_add(1U, std::memory_order_seq_cst);
-    for (size_t i = 0U; i != EngineThreadTable::kInlineCap && !popped_ok; ++i) {
-      EngineThreadSlot& s = g_thread_table.inline_slots[i];
-      if (&s == tslot || s.load_owner_tid(std::memory_order_acquire) <= 0) continue;
-      popped_ok = try_pop_from_slot(s, false);
-    }
-    for (EngineThreadSegment* seg = g_thread_table.overflow_head.load(std::memory_order_acquire);
-         seg != nullptr && !popped_ok; seg = seg->next.load(std::memory_order_acquire)) {
-      for (size_t i = 0U; i != EngineThreadSegment::kCap && !popped_ok; ++i) {
-        EngineThreadSlot& s = seg->slots[i];
-        if (&s == tslot || s.load_owner_tid(std::memory_order_acquire) <= 0) continue;
-        popped_ok = try_pop_from_slot(s, false);
-      }
-    }
-    g_thread_table.active_walkers.fetch_sub(1U, std::memory_order_release);
-  }
-  if (!popped_ok) return 0U;
+  if (!pop_from_shadow_owner(tslot, exit_sp, gcs_header, try_pop_from_slot)) return 0U;
 
 #if defined(__aarch64__)
   if (owner_slot == tslot && tslot != nullptr) {

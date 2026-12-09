@@ -41,6 +41,12 @@ struct RingView {
   size_t capacity = 0U;
 };
 
+// A zero-initialized view selects the static ring. An explicitly disabled
+// view carries its storage pointer and a capacity of zero.
+RingView default_if_unset(RingView view, RecordSlot* default_slots) noexcept {
+  return view.slots == nullptr ? RingView{default_slots, kDefaultCapacity} : view;
+}
+
 struct RecorderState {
   arena::InternalMutex config_mutex{};
   RecordSlot default_slots[kDefaultCapacity]{};
@@ -51,7 +57,6 @@ struct RecorderState {
   std::atomic<uint64_t> cleared_seq{0ULL};
   DynamicRing* dynamic_ring = nullptr;
   size_t configured_capacity = 0U;
-  bool initialized = false;
   bool explicitly_disabled = false;
 };
 
@@ -63,21 +68,21 @@ RecorderState& state() noexcept {
   return st;
 }
 
-void volatile_store_record(yukiihook_c_flight_record* dst,
-                           const yukiihook_c_flight_record& src) noexcept {
-  auto* d = reinterpret_cast<volatile uint8_t*>(dst);
+static_assert(__atomic_always_lock_free(1, nullptr), "Crash dumps need lock-free record bytes");
+
+void store_record(yukiihook_c_flight_record* dst, const yukiihook_c_flight_record& src) noexcept {
+  auto* d = reinterpret_cast<uint8_t*>(dst);
   const auto* s = reinterpret_cast<const uint8_t*>(&src);
   for (size_t i = 0U; i != sizeof(yukiihook_c_flight_record); ++i) {
-    d[i] = s[i];
+    __atomic_store_n(d + i, s[i], __ATOMIC_RELAXED);
   }
 }
 
-void volatile_load_record(yukiihook_c_flight_record* dst,
-                          const yukiihook_c_flight_record& src) noexcept {
+void load_record(yukiihook_c_flight_record* dst, const yukiihook_c_flight_record& src) noexcept {
   auto* d = reinterpret_cast<uint8_t*>(dst);
-  const auto* s = reinterpret_cast<const volatile uint8_t*>(&src);
+  const auto* s = reinterpret_cast<const uint8_t*>(&src);
   for (size_t i = 0U; i != sizeof(yukiihook_c_flight_record); ++i) {
-    d[i] = s[i];
+    d[i] = __atomic_load_n(s + i, __ATOMIC_RELAXED);
   }
 }
 
@@ -93,14 +98,9 @@ struct PinnedRingView {
       st.view_active_ops[cur].fetch_add(1U, std::memory_order_seq_cst);
       if (st.active_view_idx.load(std::memory_order_seq_cst) == cur) {
         idx = cur;
-        if (!st.initialized && st.views[cur].slots == nullptr && st.views[cur].capacity == 0U &&
-            !st.explicitly_disabled) {
-          capacity = kDefaultCapacity;
-          slots = st.default_slots;
-        } else {
-          capacity = st.views[cur].capacity;
-          slots = st.views[cur].slots != nullptr ? st.views[cur].slots : st.default_slots;
-        }
+        const RingView view = default_if_unset(st.views[cur], st.default_slots);
+        capacity = view.capacity;
+        slots = view.slots;
         return;
       }
       st.view_active_ops[cur].fetch_sub(1U, std::memory_order_release);
@@ -231,7 +231,7 @@ void sanitize_after_fork_child() noexcept {
     sanitize_slots(st.dynamic_ring->slots, st.dynamic_ring->capacity);
     st.views[active_idx] = {st.dynamic_ring->slots, st.dynamic_ring->capacity};
   } else if (st.explicitly_disabled) {
-    st.views[active_idx] = {nullptr, 0U};
+    st.views[active_idx] = {st.default_slots, 0U};
   } else {
     const size_t cap = (st.configured_capacity > 0U && st.configured_capacity <= kDefaultCapacity)
                            ? st.configured_capacity
@@ -282,7 +282,7 @@ void record_event(uint32_t operation, int32_t error, uint32_t stage, uint32_t se
     if ((slot.stamp.load(std::memory_order_relaxed) >> 1U) < seq) {
       slot.stamp.store((seq << 1U) | 1ULL, std::memory_order_relaxed);
       std::atomic_thread_fence(std::memory_order_acq_rel);
-      detail::volatile_store_record(&slot.rec, rec);
+      detail::store_record(&slot.rec, rec);
       slot.stamp.store(seq << 1U, std::memory_order_release);
     }
     slot.write_lock.store(0U, std::memory_order_release);
@@ -294,18 +294,10 @@ int32_t set_capacity(size_t capacity) noexcept {
   detail::RecorderState& st = detail::state();
   arena::LockGuard<arena::InternalMutex> lock(st.config_mutex);
 
-  if (!st.initialized) {
-    const uint32_t init_idx = st.active_view_idx.load(std::memory_order_relaxed) & 1U;
-    st.views[init_idx] = {st.default_slots, kDefaultCapacity};
-    st.configured_capacity = kDefaultCapacity;
-    std::atomic_thread_fence(std::memory_order_release);
-    st.initialized = true;
-  }
-
   const uint32_t cur_idx = st.active_view_idx.load(std::memory_order_acquire);
-  const size_t cur_cap = st.views[cur_idx].capacity;
-  detail::RecordSlot* cur_slots =
-      st.views[cur_idx].slots != nullptr ? st.views[cur_idx].slots : st.default_slots;
+  const detail::RingView cur = detail::default_if_unset(st.views[cur_idx], st.default_slots);
+  const size_t cur_cap = cur.capacity;
+  detail::RecordSlot* cur_slots = cur.slots;
   if (capacity == cur_cap && !(capacity == kDefaultCapacity && st.dynamic_ring != nullptr)) {
     return YUKIIHOOK_C_SUCCESS;
   }
@@ -316,7 +308,7 @@ int32_t set_capacity(size_t capacity) noexcept {
   }
 
   detail::DynamicRing* new_ring = nullptr;
-  detail::RecordSlot* new_slots = nullptr;
+  detail::RecordSlot* new_slots = st.default_slots;
   if (capacity > 0U) {
     const bool can_use_default =
         capacity <= kDefaultCapacity && (cur_cap == 0U || cur_slots != st.default_slots);
@@ -359,7 +351,7 @@ int32_t set_capacity(size_t capacity) noexcept {
       const uint64_t expected_stamp = seq << 1U;
       if (old_slot.stamp.load(std::memory_order_acquire) != expected_stamp) continue;
       yukiihook_c_flight_record snap{};
-      detail::volatile_load_record(&snap, old_slot.rec);
+      detail::load_record(&snap, old_slot.rec);
       std::atomic_thread_fence(std::memory_order_acquire);
       if (old_slot.stamp.load(std::memory_order_relaxed) != expected_stamp) continue;
 
@@ -373,7 +365,7 @@ int32_t set_capacity(size_t capacity) noexcept {
       if ((dst_slot.stamp.load(std::memory_order_relaxed) >> 1U) < seq) {
         dst_slot.stamp.store((seq << 1U) | 1ULL, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acq_rel);
-        detail::volatile_store_record(&dst_slot.rec, snap);
+        detail::store_record(&dst_slot.rec, snap);
         dst_slot.stamp.store(seq << 1U, std::memory_order_release);
       }
       dst_slot.write_lock.store(0U, std::memory_order_release);
@@ -463,7 +455,7 @@ int32_t get_records(yukiihook_c_flight_record* out_records, size_t capacity,
     const uint64_t s1 = slot.stamp.load(std::memory_order_acquire);
     if (s1 != expected_stamp) continue;
     yukiihook_c_flight_record snap{};
-    detail::volatile_load_record(&snap, slot.rec);
+    detail::load_record(&snap, slot.rec);
     std::atomic_thread_fence(std::memory_order_acquire);
     const uint64_t s2 = slot.stamp.load(std::memory_order_relaxed);
     if (s2 != expected_stamp) continue;
@@ -514,7 +506,7 @@ int32_t dump_records_fd(int fd) noexcept {
     const uint64_t s1 = slot.stamp.load(std::memory_order_acquire);
     if (s1 != expected_stamp) continue;
     yukiihook_c_flight_record snap{};
-    detail::volatile_load_record(&snap, slot.rec);
+    detail::load_record(&snap, slot.rec);
     std::atomic_thread_fence(std::memory_order_acquire);
     if (slot.stamp.load(std::memory_order_relaxed) != expected_stamp) continue;
 

@@ -46,6 +46,7 @@
     yukiihook_c_ignore_current_thread;
     yukiihook_c_inspect_target_stub;
     yukiihook_c_install_options_init;
+    yukiihook_c_install_options_init_sized;
     yukiihook_c_instrument_install;
     yukiihook_c_invocation_is_original_skipped;
     yukiihook_c_invocation_return_f32;
@@ -86,6 +87,7 @@
     yukiihook_c_symbol_hook_install;
     yukiihook_c_symbol_hook_install_closure;
     yukiihook_c_symbol_hook_options_init;
+    yukiihook_c_symbol_hook_options_init_sized;
     yukiihook_c_symbol_hook_status_query;
     yukiihook_c_symbol_hook_uninstall;
     yukiihook_c_symbol_instrument;

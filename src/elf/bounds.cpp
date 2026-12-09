@@ -25,6 +25,9 @@
 
 #if defined(__aarch64__)
 #include <asm/hwcap.h>
+#ifndef PROT_MTE
+#define PROT_MTE 0x20
+#endif
 #ifndef HWCAP_CPUID
 #define HWCAP_CPUID (1UL << 11)
 #endif
@@ -1156,7 +1159,8 @@ void scan_loaded_phdrs(const VmaRange* vmas, size_t vma_count, uintptr_t load_bi
   return resolved;
 }
 
-[[nodiscard]] bool query_smaps_bti_flag(uintptr_t target, bool* guarded_out) noexcept {
+[[nodiscard]] bool query_smaps_flag(uintptr_t target, const char (&flag)[3], bool* present,
+                                    bool require_readable = false) noexcept {
   RawProcReader reader("/proc/self/smaps");
   if (!reader.valid()) return false;
   char line[1536];
@@ -1168,23 +1172,27 @@ void scan_loaded_phdrs(const VmaRange* vmas, size_t vma_count, uintptr_t load_bi
     if (parse_hex_range(line, &start, &end, &rest) && *rest == ' ') {
       if (in_vma) break;
       in_vma = target >= start && target < end;
+      if (in_vma && require_readable) {
+        while (*rest == ' ') ++rest;
+        if (*rest != 'r') return false;
+      }
       continue;
     }
     if (!in_vma) continue;
     if (strncmp(line, "VmFlags:", 8) == 0) {
-      bool guarded = false;
+      bool found = false;
       const char* p = line + 8;
       while (*p != '\0' && *p != '\n' && *p != '\r') {
         while (*p == ' ' || *p == '\t') ++p;
         if (*p == '\0' || *p == '\n' || *p == '\r') break;
-        if (p[0] == 'b' && p[1] == 't' &&
+        if (p[0] == flag[0] && p[1] == flag[1] &&
             (p[2] == ' ' || p[2] == '\t' || p[2] == '\n' || p[2] == '\r' || p[2] == '\0')) {
-          guarded = true;
+          found = true;
           break;
         }
         while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') ++p;
       }
-      *guarded_out = guarded;
+      *present = found;
       return true;
     }
   }
@@ -1553,6 +1561,29 @@ void sanitize_after_fork_child() noexcept {
   anon_bti_registry::sanitize_after_fork_child();
 #endif
 }
+
+#if defined(__aarch64__) && !YUKIIHOOK_ENABLE_SIG_GUARD
+bool readable_mapping_without_mte(uintptr_t address) noexcept {
+  // Some user-mode emulators expose MTE in HWCAP2 but omit mt from guest smaps.
+  // Absence of the flag is meaningful only after observing it on a known MTE mapping.
+  static std::atomic<int> reports_mte{0};
+  int support = reports_mte.load(std::memory_order_relaxed);
+  if (support == 0) {
+    const size_t size = raw_sys::page_size();
+    void* probe = raw_sys::sys_mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_MTE,
+                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0U);
+    if (probe == MAP_FAILED) return false;
+    bool tagged = false;
+    const bool known = query_smaps_flag(reinterpret_cast<uintptr_t>(probe), "mt", &tagged);
+    (void)raw_sys::sys_munmap(probe, size);
+    if (!known) return false;
+    support = tagged ? 1 : -1;
+    reports_mte.store(support, std::memory_order_relaxed);
+  }
+  bool tagged = false;
+  return support > 0 && query_smaps_flag(address, "mt", &tagged, true) && !tagged;
+}
+#endif
 
 bool ptr_in_vmas(const VmaRange* vmas, size_t count, uintptr_t addr, size_t size) noexcept {
   if (size == 0 || addr > UINTPTR_MAX - size) return false;
@@ -2470,7 +2501,7 @@ int trampoline_protection() noexcept {
 bool target_page_is_bti_guarded(uintptr_t target) noexcept {
   if ((getauxval(AT_HWCAP2) & HWCAP2_BTI) == 0) return false;
   bool guarded = false;
-  if (bounds_detail::query_smaps_bti_flag(target, &guarded)) return guarded;
+  if (bounds_detail::query_smaps_flag(target, "bt", &guarded)) return guarded;
   if (bounds_detail::query_page_bti_from_elf_fallback(target, &guarded)) return guarded;
   return true;
 }
@@ -2478,7 +2509,7 @@ bool target_page_is_bti_guarded(uintptr_t target) noexcept {
 bool page_preserve_prot_bti(uintptr_t target, bool allow_provider) noexcept {
   if ((getauxval(AT_HWCAP2) & HWCAP2_BTI) == 0) return false;
   bool guarded = false;
-  if (bounds_detail::query_smaps_bti_flag(target, &guarded)) return guarded;
+  if (bounds_detail::query_smaps_flag(target, "bt", &guarded)) return guarded;
   if (bounds_detail::query_page_bti_from_elf_fallback(target, &guarded, allow_provider)) {
     return guarded;
   }

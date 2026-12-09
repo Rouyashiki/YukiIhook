@@ -971,12 +971,6 @@ void defer_abandoned_tx_chunks_unlocked(TxBatchList::Chunk* head, pid_t owner_ti
   }
 }
 
-void defer_abandoned_tx_chunks(TxBatchList::Chunk* head, pid_t owner_tid) noexcept {
-  if (head == nullptr && owner_tid <= 0) return;
-  arena::LockGuard<arena::InternalMutex> tx_lock(g_tx_mutex);
-  defer_abandoned_tx_chunks_unlocked(head, owner_tid);
-}
-
 void reset_deferred_abandon_slot_count_after_fork() noexcept;
 
 void core_hook_sanitize_after_fork_child() noexcept {
