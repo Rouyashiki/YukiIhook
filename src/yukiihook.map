@@ -62,6 +62,7 @@
     yukiihook_c_prepare_fork;
     yukiihook_c_register_image_observer;
     yukiihook_c_resolve_address;
+    yukiihook_c_resolve_image_symbol;
     yukiihook_c_resolve_symbol;
     yukiihook_c_scan_image_pattern;
     yukiihook_c_scan_masked;
@@ -94,6 +95,7 @@
     yukiihook_c_trim_idle_storage;
     yukiihook_c_unignore_current_thread;
     yukiihook_c_unregister_image_observer;
+    yukiihook_c_userspace_discard_cow;
     yukiihook_c_userspace_patch_checked;
   local:
     *;

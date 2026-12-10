@@ -163,8 +163,13 @@ struct ArenaState {
   SlabHeader* slabs[kNumClasses]{};
   LargeBlock* large_head = nullptr;
   uint64_t next_generation = 1U;
+#if YUKIIHOOK_ENABLE_VMA_NAMING
   std::atomic<bool> name_vmas{true};
   char vma_name[32]{"yukiihook_arena"};
+#else
+  std::atomic<bool> name_vmas{false};
+  char vma_name[32]{""};
+#endif
 };
 
 static_assert(std::is_trivially_destructible_v<ArenaState>,

@@ -63,8 +63,13 @@ struct Gap {
 struct PoolPolicyState {
   arena::InternalMutex mutex{};
   uint32_t mapping_mode = YUKIIHOOK_C_POOL_MAP_AUTO;
+#if YUKIIHOOK_ENABLE_VMA_NAMING
   uint32_t name_vmas = 1U;
   char vma_name[32]{"yukiihook"};
+#else
+  uint32_t name_vmas = 0U;
+  char vma_name[32]{""};
+#endif
 };
 
 static_assert(std::is_trivially_destructible_v<PoolPolicyState>,
@@ -242,10 +247,15 @@ void sanitize_memfd_fork_tracker_after_fork_child() noexcept {
   }
 #if defined(__NR_memfd_create) && defined(__linux__) && \
     (defined(__arm__) || defined(__aarch64__) || defined(__x86_64__))
+#if YUKIIHOOK_ENABLE_VMA_NAMING
+  constexpr const char* kDefaultFdName = "yukiihook";
+#else
+  constexpr const char* kDefaultFdName = "";
+#endif
   const char* fd_name =
       (mode == YUKIIHOOK_C_POOL_MAP_MEMFD_STEALTH)
           ? (custom_name != nullptr ? custom_name : "")
-          : (custom_name != nullptr && custom_name[0] != '\0' ? custom_name : "yukiihook");
+          : (custom_name != nullptr && custom_name[0] != '\0' ? custom_name : kDefaultFdName);
   const int fd = static_cast<int>(
       raw_sys::raw_call6(__NR_memfd_create, reinterpret_cast<uintptr_t>(fd_name), MFD_CLOEXEC));
   if (fd < 0) return -1;
@@ -3824,9 +3834,15 @@ int32_t set_pool_policy_internal(const yukiihook_c_pool_policy* policy) noexcept
   if (policy == nullptr) {
     arena::LockGuard<arena::InternalMutex> lock(st.mutex);
     st.mapping_mode = YUKIIHOOK_C_POOL_MAP_AUTO;
+#if YUKIIHOOK_ENABLE_VMA_NAMING
     st.name_vmas = 1U;
     memcpy(st.vma_name, "yukiihook", 10U);
     arena::configure_arena_vma_naming(true, "yukiihook_arena");
+#else
+    st.name_vmas = 0U;
+    memset(st.vma_name, 0, sizeof(st.vma_name));
+    arena::configure_arena_vma_naming(false, "");
+#endif
     return YUKIIHOOK_C_SUCCESS;
   }
   if (policy->struct_size != sizeof(*policy) || policy->reserved != 0U ||

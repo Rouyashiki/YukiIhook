@@ -36,6 +36,9 @@ namespace yukiihook::detail {
                                               const void* replacement, size_t len, uint32_t flags,
                                               void* user_data) noexcept;
 
+[[nodiscard]] uint8_t userspace_discard_cow(uintptr_t addr, const void* patched, const void* saved,
+                                            size_t len, void* user_data) noexcept;
+
 void register_public_userspace_patch_fn(yukiihook_c_patch_checked_fn fn) noexcept;
 [[nodiscard]] bool is_builtin_userspace_patch_fn(yukiihook_c_patch_checked_fn fn) noexcept;
 [[nodiscard]] bool active_backend_allows_userspace_quiesce() noexcept;

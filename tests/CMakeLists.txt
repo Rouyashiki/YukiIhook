@@ -64,7 +64,7 @@ target_link_libraries(yukiihook_internal PUBLIC Threads::Threads ${CMAKE_DL_LIBS
 # Unloadable embedded-host DSO fixtures (no -z nodelete) for self-unmap retirement tests.
 set(_yh_embed_base_defs ${YUKIIHOOK_COMPILE_DEFINITIONS})
 list(FILTER _yh_embed_base_defs EXCLUDE REGEX
-    "^YUKIIHOOK_(ENABLE_(SIG_GUARD|PTHREAD_TSD|RAW_ATFORK|TRAP_FALLBACK)|SYSTEM_PHDR_ITERATOR)=")
+    "^YUKIIHOOK_(ENABLE_(SIG_GUARD|PTHREAD_TSD|RAW_ATFORK|VMA_NAMING|TRAP_FALLBACK)|SYSTEM_PHDR_ITERATOR)=")
 
 function(yukiihook_add_embed_unmap_dso target_name)
     add_library(${target_name} SHARED embed_unmap_host_lib.cpp ${YUKIIHOOK_SOURCES})
@@ -102,12 +102,14 @@ yukiihook_add_embed_unmap_dso(yukiihook_embed_host_default
     YUKIIHOOK_ENABLE_SIG_GUARD=1
     YUKIIHOOK_ENABLE_PTHREAD_TSD=1
     YUKIIHOOK_ENABLE_RAW_ATFORK=1
+    YUKIIHOOK_ENABLE_VMA_NAMING=1
     YUKIIHOOK_ENABLE_TRAP_FALLBACK=$<BOOL:${YUKIIHOOK_ENABLE_TRAP_FALLBACK}>)
 
 yukiihook_add_embed_unmap_dso(yukiihook_embed_host_stealth
     YUKIIHOOK_ENABLE_SIG_GUARD=0
     YUKIIHOOK_ENABLE_PTHREAD_TSD=0
     YUKIIHOOK_ENABLE_RAW_ATFORK=0
+    YUKIIHOOK_ENABLE_VMA_NAMING=0
     YUKIIHOOK_ENABLE_TRAP_FALLBACK=0)
 
 # 1. Pure C11 ABI & core API lifecycle suite.

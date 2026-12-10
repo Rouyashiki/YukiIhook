@@ -390,6 +390,10 @@ YUKIIHOOK_API uint8_t yukiihook_c_userspace_patch_checked(uintptr_t addr, const 
                                                           uint32_t flags,
                                                           void* user_data) YUKIIHOOK_C_NOEXCEPT;
 
+YUKIIHOOK_API uint8_t yukiihook_c_userspace_discard_cow(uintptr_t addr, const void* patched,
+                                                        const void* saved, size_t len,
+                                                        void* user_data) YUKIIHOOK_C_NOEXCEPT;
+
 YUKIIHOOK_API int32_t yukiihook_c_hook_install(void* target, void* replacement,
                                                const yukiihook_c_install_options* options,
                                                void** out_original,
@@ -630,6 +634,15 @@ YUKIIHOOK_API int32_t yukiihook_c_notify_image_event(
 YUKIIHOOK_API int32_t
 yukiihook_c_resolve_symbol(const char* lib_name, const char* sym_name, const char* sym_version,
                            uint32_t flags, yukiihook_c_symbol_info* out_info) YUKIIHOOK_C_NOEXCEPT;
+
+// Resolves an exported symbol from a caller-supplied image view.
+// Pure .dynsym lookups (flags == 0 or YUKIIHOOK_C_RESOLVE_DYNSYM [|
+// YUKIIHOOK_C_RESOLVE_EVAL_IFUNC]) operate strictly in-memory with zero disk I/O and are available
+// in all profiles including LITE. Extended flags (SYMTAB, DEBUGDATA, ALLOW_CLONE_SUFFIX) require
+// YUKIIHOOK_ENABLE_SYMBOL_HOOK.
+YUKIIHOOK_API int32_t yukiihook_c_resolve_image_symbol(
+    const yukiihook_c_image_view* view, const char* sym_name, const char* sym_version,
+    uint32_t flags, yukiihook_c_symbol_info* out_info) YUKIIHOOK_C_NOEXCEPT;
 
 YUKIIHOOK_API int32_t yukiihook_c_attach(void* target,
                                          const yukiihook_c_invocation_listener* listener,

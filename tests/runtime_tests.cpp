@@ -16,6 +16,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -2092,6 +2093,184 @@ void test_host_embedding_and_trim_idle_contracts() {
   host_bg_thread.join();
 }
 
+extern "C" int yukiihook_test_file_backed_add(int a, int b);
+
+void test_userspace_discard_cow_and_image_sym() {
+  yukiihook_c_pool_policy pol{};
+  pol.struct_size = sizeof(pol);
+  TEST_CHECK(yukiihook_c_get_pool_policy(&pol) == YUKIIHOOK_C_SUCCESS);
+#if YUKIIHOOK_ENABLE_VMA_NAMING
+  TEST_CHECK(pol.name_vmas == 1U && std::strcmp(pol.vma_name, "yukiihook") == 0);
+#else
+  TEST_CHECK(pol.name_vmas == 0U && pol.vma_name[0] == '\0');
+#endif
+
+  // Locate the stripped file-backed test DSO via dl_iterate_phdr.
+  struct TargetViewLookup {
+    uintptr_t bias = 0U;
+    const ElfW(Phdr) * phdrs = nullptr;
+    size_t phnum = 0U;
+    const char* name = nullptr;
+  } found_dso{};
+  const uintptr_t target_addr =
+      reinterpret_cast<uintptr_t>(&yukiihook_test_file_backed_add) & ~uintptr_t{1};
+  dl_iterate_phdr(
+      [](struct dl_phdr_info* info, size_t, void* raw) -> int {
+        auto* out = static_cast<TargetViewLookup*>(raw);
+        if (info == nullptr || info->dlpi_phdr == nullptr) return 0;
+        const uintptr_t bias = static_cast<uintptr_t>(info->dlpi_addr);
+        for (size_t i = 0U; i != info->dlpi_phnum; ++i) {
+          const ElfW(Phdr) & ph = info->dlpi_phdr[i];
+          if (ph.p_type != PT_LOAD || ph.p_memsz == 0U) continue;
+          const uintptr_t lo = bias + static_cast<uintptr_t>(ph.p_vaddr);
+          const uintptr_t hi = lo + static_cast<uintptr_t>(ph.p_memsz);
+          if (reinterpret_cast<uintptr_t>(&yukiihook_test_file_backed_add) >= lo &&
+              reinterpret_cast<uintptr_t>(&yukiihook_test_file_backed_add) < hi) {
+            out->bias = bias;
+            out->phdrs = info->dlpi_phdr;
+            out->phnum = static_cast<size_t>(info->dlpi_phnum);
+            out->name = info->dlpi_name;
+            return 1;
+          }
+        }
+        return 0;
+      },
+      &found_dso);
+  TEST_CHECK(found_dso.phdrs != nullptr && found_dso.phnum != 0U);
+
+  yukiihook::ImageView view{};
+  view.struct_size = sizeof(view);
+  view.flags = YUKIIHOOK_C_IMAGE_FLAG_SYSTEM;
+  view.load_bias = found_dso.bias;
+  view.program_headers = found_dso.phdrs;
+  view.program_header_count = found_dso.phnum;
+  view.name = found_dso.name;
+
+  auto sym_res = yukiihook::resolve_image_symbol(view, "yukiihook_test_file_backed_add");
+  TEST_CHECK(sym_res.ok() && sym_res.value.address != nullptr &&
+             (reinterpret_cast<uintptr_t>(sym_res.value.address) & ~uintptr_t{1}) == target_addr);
+  auto obj_res = yukiihook::resolve_image_symbol(view, "yukiihook_test_exported_data");
+  TEST_CHECK(obj_res.ok() && obj_res.value.address != nullptr &&
+             obj_res.value.sym_type == STT_OBJECT);
+
+  yukiihook_c_image_view closing_view = view;
+  closing_view.flags |= YUKIIHOOK_C_IMAGE_FLAG_CLOSING;
+  TEST_CHECK(
+      yukiihook::resolve_image_symbol(closing_view, "yukiihook_test_file_backed_add").error ==
+      yukiihook::Error::kNotFound);
+
+  // Exercise yukiihook_c_userspace_discard_cow on a real file-backed executable page in children.
+  const size_t ps = yukiihook::raw_sys::page_size();
+  const uintptr_t page_addr = target_addr & ~(ps - 1U);
+  const size_t off = target_addr - page_addr;
+  TEST_CHECK(off <= ps - 4U);
+
+  uint8_t saved[4]{};
+  uint8_t patched[4]{};
+  std::memcpy(saved, reinterpret_cast<const void*>(target_addr), sizeof(saved));
+  for (size_t i = 0U; i != sizeof(saved); ++i) {
+    patched[i] = static_cast<uint8_t>(saved[i] ^ 0xffU);
+  }
+
+  auto run_in_child = [](auto&& body) {
+    TEST_CHECK(yukiihook::prepare_fork() == yukiihook::Error::kSuccess);
+    const pid_t child = fork();
+    TEST_CHECK(child >= 0);
+    if (child == 0) {
+      if (yukiihook::after_fork_child() != yukiihook::Error::kSuccess) _exit(91);
+      body();
+      _exit(0);
+    }
+    TEST_CHECK(yukiihook::after_fork_parent() == yukiihook::Error::kSuccess);
+    int status = 0;
+    TEST_CHECK(waitpid(child, &status, 0) == child);
+    TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  };
+
+  run_in_child([&]() {
+    TEST_CHECK(
+        mprotect(reinterpret_cast<void*>(page_addr), ps, PROT_READ | PROT_WRITE | PROT_EXEC) == 0);
+    std::memcpy(reinterpret_cast<void*>(target_addr), patched, sizeof(patched));
+    TEST_CHECK(mprotect(reinterpret_cast<void*>(page_addr), ps, PROT_READ | PROT_EXEC) == 0);
+
+    TEST_CHECK(yukiihook_c_userspace_discard_cow(target_addr, patched, saved, sizeof(patched),
+                                                 nullptr) == YUKIIHOOK_C_PATCH_RESULT_APPLIED);
+    TEST_CHECK(std::memcmp(reinterpret_cast<const void*>(target_addr), saved, sizeof(saved)) == 0);
+
+    yukiihook::bounds_detail::RawProcReader smaps("/proc/self/smaps");
+    TEST_CHECK(smaps.valid());
+    char line[512]{};
+    bool in_target = false;
+    size_t private_dirty = 0U;
+    size_t private_clean = 0U;
+    size_t anon = 0U;
+    while (smaps.next_line(line, sizeof(line))) {
+      uintptr_t s = 0U, e = 0U;
+      if (yukiihook::bounds_detail::parse_hex_range(line, &s, &e, nullptr)) {
+        if (in_target) break;
+        in_target = target_addr >= s && target_addr < e;
+        continue;
+      }
+      if (!in_target) continue;
+      uint64_t kb = 0ULL;
+      if (std::strncmp(line, "Private_Dirty:", 14U) == 0) {
+        if (yukiihook::bounds_detail::parse_dec_u64(line + 14U, &kb, nullptr))
+          private_dirty = static_cast<size_t>(kb);
+      } else if (std::strncmp(line, "Private_Clean:", 14U) == 0) {
+        if (yukiihook::bounds_detail::parse_dec_u64(line + 14U, &kb, nullptr))
+          private_clean = static_cast<size_t>(kb);
+      } else if (std::strncmp(line, "Anonymous:", 10U) == 0) {
+        if (yukiihook::bounds_detail::parse_dec_u64(line + 10U, &kb, nullptr))
+          anon = static_cast<size_t>(kb);
+      }
+    }
+    TEST_CHECK(in_target && private_dirty == 0U && private_clean == 0U && anon == 0U);
+  });
+
+  // Negative cases: patched-bytes mismatch, extra dirty byte on page, and multithreaded process.
+  run_in_child([&]() {
+    TEST_CHECK(
+        mprotect(reinterpret_cast<void*>(page_addr), ps, PROT_READ | PROT_WRITE | PROT_EXEC) == 0);
+    std::memcpy(reinterpret_cast<void*>(target_addr), patched, sizeof(patched));
+    TEST_CHECK(mprotect(reinterpret_cast<void*>(page_addr), ps, PROT_READ | PROT_EXEC) == 0);
+
+    uint8_t wrong_patched[4]{};
+    std::memcpy(wrong_patched, patched, sizeof(wrong_patched));
+    wrong_patched[0] ^= 0x01U;
+    TEST_CHECK(yukiihook_c_userspace_discard_cow(target_addr, wrong_patched, saved,
+                                                 sizeof(wrong_patched),
+                                                 nullptr) == YUKIIHOOK_C_PATCH_RESULT_REJECTED);
+
+    const uintptr_t other_addr = (off + 8U <= ps) ? (target_addr + 4U) : (target_addr - 4U);
+    TEST_CHECK(
+        mprotect(reinterpret_cast<void*>(page_addr), ps, PROT_READ | PROT_WRITE | PROT_EXEC) == 0);
+    auto* other = reinterpret_cast<volatile uint8_t*>(other_addr);
+    *other = static_cast<uint8_t>(*other ^ 0xffU);
+    TEST_CHECK(mprotect(reinterpret_cast<void*>(page_addr), ps, PROT_READ | PROT_EXEC) == 0);
+    TEST_CHECK(yukiihook_c_userspace_discard_cow(target_addr, patched, saved, sizeof(patched),
+                                                 nullptr) == YUKIIHOOK_C_PATCH_RESULT_REJECTED);
+  });
+
+  run_in_child([&]() {
+    TEST_CHECK(
+        mprotect(reinterpret_cast<void*>(page_addr), ps, PROT_READ | PROT_WRITE | PROT_EXEC) == 0);
+    std::memcpy(reinterpret_cast<void*>(target_addr), patched, sizeof(patched));
+    TEST_CHECK(mprotect(reinterpret_cast<void*>(page_addr), ps, PROT_READ | PROT_EXEC) == 0);
+
+    std::atomic<bool> ready_flag{false};
+    std::atomic<bool> stop_flag{false};
+    std::thread peer([&]() {
+      ready_flag.store(true, std::memory_order_release);
+      while (!stop_flag.load(std::memory_order_acquire)) usleep(1000);
+    });
+    while (!ready_flag.load(std::memory_order_acquire)) usleep(1000);
+    TEST_CHECK(yukiihook_c_userspace_discard_cow(target_addr, patched, saved, sizeof(patched),
+                                                 nullptr) == YUKIIHOOK_C_PATCH_RESULT_REJECTED);
+    stop_flag.store(true, std::memory_order_release);
+    peer.join();
+  });
+}
+
 void test_fork_safety_contracts(bool under_qemu) {
   bool qemu_bypass = false;
   if (under_qemu) {
@@ -2138,6 +2317,7 @@ int main() {
   test_gcs_strict_simulation(under_qemu);
 #endif
   test_host_embedding_and_trim_idle_contracts();
+  test_userspace_discard_cow_and_image_sym();
   test_fork_safety_contracts(under_qemu);
 #if YUKIIHOOK_ENABLE_RAW_ATFORK
   TEST_CHECK(yukiihook::trim_idle_storage() == yukiihook::Error::kInvalidArgument);

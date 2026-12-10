@@ -6,9 +6,7 @@
 
 #include "internal/bounds.hpp"
 #include "internal/config.hpp"
-#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
 #include "internal/elf_sym.hpp"
-#endif
 #include "internal/engine.hpp"
 #include "internal/fork_guard.hpp"
 #if YUKIIHOOK_ENABLE_PATTERN_SCAN
@@ -19,6 +17,7 @@
 #include "internal/patch_backend.hpp"
 #include "internal/pool.hpp"
 #include "internal/recorder.hpp"
+#include "internal/sig_guard.hpp"
 #include "internal/symbol_hook.hpp"
 #include "yukiihook.h"
 #include "yukiihook.hpp"
@@ -579,6 +578,14 @@ YUKIIHOOK_API uint8_t yukiihook_c_userspace_patch_checked(uintptr_t addr, const 
                                                     user_data);
 }
 
+YUKIIHOOK_API uint8_t yukiihook_c_userspace_discard_cow(uintptr_t addr, const void* patched,
+                                                        const void* saved, size_t len,
+                                                        void* user_data) YUKIIHOOK_C_NOEXCEPT {
+  yukiihook::detail::ForkOpGuard fork_guard(true);
+  if (!fork_guard.ok()) return YUKIIHOOK_C_PATCH_RESULT_REJECTED;
+  return yukiihook::detail::userspace_discard_cow(addr, patched, saved, len, user_data);
+}
+
 static void write_early_install_diag(const yukiihook_c_install_options* options, int32_t error,
                                      uint32_t stage) noexcept {
   if (options == nullptr) return;
@@ -988,6 +995,21 @@ YUKIIHOOK_API int32_t yukiihook_c_notify_image_event(
   return yukiihook::detail::symbol_notify_image_event(event, view);
 }
 
+static void fill_c_symbol_info(const yukiihook::elf_sym::ResolvedSymbol& sym,
+                               yukiihook_c_symbol_info* out_info) noexcept {
+  const uint32_t sz = out_info->struct_size;
+  memset(out_info, 0, sizeof(*out_info));
+  out_info->struct_size = sz;
+  out_info->sym_type = sym.sym_type;
+  out_info->address = sym.address;
+  out_info->symbol_size = sym.symbol_size;
+  out_info->load_bias = sym.load_bias;
+  out_info->instance_token = sym.instance_token;
+  out_info->is_ifunc = sym.is_ifunc ? 1U : 0U;
+  out_info->is_variant_pcs = sym.is_variant_pcs ? 1U : 0U;
+  memcpy(out_info->resolved_object, sym.resolved_object, sizeof(out_info->resolved_object));
+}
+
 YUKIIHOOK_API int32_t
 yukiihook_c_resolve_symbol(const char* lib_name, const char* sym_name, const char* sym_version,
                            uint32_t flags, yukiihook_c_symbol_info* out_info) YUKIIHOOK_C_NOEXCEPT {
@@ -1007,19 +1029,62 @@ yukiihook_c_resolve_symbol(const char* lib_name, const char* sym_name, const cha
   const int32_t rc =
       yukiihook::elf_sym::resolve_symbol_global(lib_name, sym_name, sym_version, flags, &sym, true);
   if (rc != YUKIIHOOK_C_SUCCESS) return rc;
-  const uint32_t sz = out_info->struct_size;
-  memset(out_info, 0, sizeof(*out_info));
-  out_info->struct_size = sz;
-  out_info->sym_type = sym.sym_type;
-  out_info->address = sym.address;
-  out_info->symbol_size = sym.symbol_size;
-  out_info->load_bias = sym.load_bias;
-  out_info->instance_token = sym.instance_token;
-  out_info->is_ifunc = sym.is_ifunc ? 1U : 0U;
-  out_info->is_variant_pcs = sym.is_variant_pcs ? 1U : 0U;
-  memcpy(out_info->resolved_object, sym.resolved_object, sizeof(out_info->resolved_object));
+  fill_c_symbol_info(sym, out_info);
   return YUKIIHOOK_C_SUCCESS;
 #endif
+}
+
+YUKIIHOOK_API int32_t yukiihook_c_resolve_image_symbol(
+    const yukiihook_c_image_view* view, const char* sym_name, const char* sym_version,
+    uint32_t flags, yukiihook_c_symbol_info* out_info) YUKIIHOOK_C_NOEXCEPT {
+  if (view == nullptr || sym_name == nullptr || out_info == nullptr) {
+    return YUKIIHOOK_C_NULL_POINTER;
+  }
+  if (view->struct_size != sizeof(*view) || out_info->struct_size != sizeof(*out_info) ||
+      sym_name[0] == '\0' || view->program_headers == nullptr || view->program_header_count == 0U ||
+      view->program_header_count > 64U) {
+    return YUKIIHOOK_C_INVALID_ARGUMENT;
+  }
+  if ((flags & (~yukiihook::elf_sym::kAllKnownResolveFlags | YUKIIHOOK_C_RESOLVE_PROVIDER)) != 0U) {
+    return YUKIIHOOK_C_INVALID_ARGUMENT;
+  }
+  if ((flags & yukiihook::elf_sym::kElfTableResolveFlags) == 0U) {
+    flags |= YUKIIHOOK_C_RESOLVE_DYNSYM;
+  }
+  const bool dynsym_only =
+      (flags & ~(YUKIIHOOK_C_RESOLVE_DYNSYM | YUKIIHOOK_C_RESOLVE_EVAL_IFUNC)) == 0U;
+#if !YUKIIHOOK_ENABLE_SYMBOL_HOOK
+  if (!dynsym_only) return YUKIIHOOK_C_FEATURE_DISABLED;
+#endif
+  yukiihook::detail::ForkOpGuard fork_guard;
+  if (!fork_guard.ok()) return fork_guard.error();
+  if ((view->flags & YUKIIHOOK_C_IMAGE_FLAG_CLOSING) != 0U) {
+    return YUKIIHOOK_C_NOT_FOUND;
+  }
+  ElfW(Phdr) phdrs[64]{};
+  const size_t phdr_bytes = view->program_header_count * sizeof(ElfW(Phdr));
+  if (!yukiihook::sig_guard::safe_read_bytes(reinterpret_cast<uintptr_t>(view->program_headers),
+                                             phdrs, phdr_bytes)) {
+    return YUKIIHOOK_C_INVALID_ARGUMENT;
+  }
+  yukiihook::elf_sym::ResolvedSymbol sym{};
+  bool found = false;
+  if (dynsym_only) {
+    found = yukiihook::elf_sym::resolve_dynsym_in_image(view->load_bias, phdrs,
+                                                        view->program_header_count, view->name,
+                                                        sym_name, sym_version, flags, &sym, true);
+  }
+#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
+  else {
+    found = yukiihook::elf_sym::resolve_in_loaded_image(view->load_bias, phdrs,
+                                                        view->program_header_count, view->name,
+                                                        sym_name, sym_version, flags, &sym, true);
+  }
+#endif
+  if (!found) return YUKIIHOOK_C_NOT_FOUND;
+  sym.instance_token = view->instance_token;
+  fill_c_symbol_info(sym, out_info);
+  return YUKIIHOOK_C_SUCCESS;
 }
 
 YUKIIHOOK_API int32_t yukiihook_c_attach(void* target,

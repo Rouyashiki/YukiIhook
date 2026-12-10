@@ -227,6 +227,15 @@ __attribute__((visibility("default"))) int yh_embed_host_exercise_and_retire(
   fcfg.unsubscribe_and_drain = host_fork_unsubscribe;
   if (yukiihook_c_enable_atfork(&fcfg) != YUKIIHOOK_C_SUCCESS || !disp.subscribed) return 107;
 
+  yukiihook_c_pool_policy init_pol{};
+  init_pol.struct_size = sizeof(init_pol);
+  if (yukiihook_c_get_pool_policy(&init_pol) != YUKIIHOOK_C_SUCCESS) return 107;
+#if YUKIIHOOK_ENABLE_VMA_NAMING
+  if (init_pol.name_vmas != 1U || init_pol.vma_name[0] == '\0') return 128;
+#else
+  if (init_pol.name_vmas != 0U || init_pol.vma_name[0] != '\0') return 128;
+#endif
+
   yukiihook_c_pool_policy pol{};
   pol.struct_size = sizeof(pol);
   pol.mapping_mode = YUKIIHOOK_C_POOL_MAP_MEMFD_STEALTH;
@@ -275,6 +284,14 @@ __attribute__((visibility("default"))) int yh_embed_host_exercise_and_retire(
 #endif
 
   if (yukiihook_c_set_pool_policy(nullptr) != YUKIIHOOK_C_SUCCESS) return 123;
+  yukiihook_c_pool_policy reset_pol{};
+  reset_pol.struct_size = sizeof(reset_pol);
+  if (yukiihook_c_get_pool_policy(&reset_pol) != YUKIIHOOK_C_SUCCESS) return 129;
+#if YUKIIHOOK_ENABLE_VMA_NAMING
+  if (reset_pol.name_vmas != 1U || reset_pol.vma_name[0] == '\0') return 130;
+#else
+  if (reset_pol.name_vmas != 0U || reset_pol.vma_name[0] != '\0') return 130;
+#endif
 
   // Must reject while HOST_DISPATCHER is still subscribed.
   if (yukiihook_c_trim_idle_storage() != YUKIIHOOK_C_INVALID_ARGUMENT) return 125;

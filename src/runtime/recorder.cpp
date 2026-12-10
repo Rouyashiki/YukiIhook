@@ -326,7 +326,9 @@ int32_t set_capacity(size_t capacity) noexcept {
       void* mem = raw_sys::sys_mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE,
                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0U);
       if (mem == MAP_FAILED) return YUKIIHOOK_C_OUT_OF_MEMORY;
+#if YUKIIHOOK_ENABLE_VMA_NAMING
       raw_sys::sys_set_vma_anon_name(mem, map_bytes, "yukiihook_rec");
+#endif
       new_ring = static_cast<detail::DynamicRing*>(mem);
       new_ring->capacity = capacity;
       new_ring->mapped_bytes = map_bytes;

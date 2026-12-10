@@ -2478,9 +2478,8 @@ bool discard_cow_patch_pages_builtin(uintptr_t address, const void* patched, con
   memset(backing, 0, page_size);
   const bool copied = sig_guard::safe_read_bytes(first_page, image, page_size);
   if (copied) memcpy(image + (address - first_page), saved, patch_size);
-  const ssize_t read_bytes = raw_sys::sys_pread64(fd, backing, expected_read, file_offset_u64);
-  const bool unchanged = copied && read_bytes == static_cast<ssize_t>(expected_read) &&
-                         memcmp(image, backing, page_size) == 0;
+  const bool file_read = raw_sys::sys_pread64_exact(fd, backing, expected_read, file_offset_u64);
+  const bool unchanged = copied && file_read && memcmp(image, backing, page_size) == 0;
   (void)raw_sys::sys_munmap(scratch, page_size * 2U);
   (void)raw_sys::sys_close(fd);
   if (!unchanged) return false;

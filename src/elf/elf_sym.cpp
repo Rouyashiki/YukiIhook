@@ -1705,15 +1705,28 @@ bool match_dso_name(const char* actual_name, const char* want) noexcept {
   return false;
 }
 
-bool resolve_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size_t phnum,
-                             const char* image_name, const char* sym_name, const char* sym_version,
-                             uint32_t flags, ResolvedSymbol* out, bool include_objects) noexcept {
-  if (phdrs == nullptr || phnum == 0U || phnum > 64U || sym_name == nullptr || out == nullptr)
-    return false;
+namespace detail {
 
-  const sym_cache::LoadSegments loads{phdrs, phnum};
-  constexpr size_t kMaxSegs = 32U;
-  bounds_detail::VmaRange segs[kMaxSegs]{};
+[[nodiscard]] bool populate_resolved_symbol(uintptr_t load_bias, const ElfW(Sym) & sym,
+                                            bool eval_ifunc, ResolvedSymbol* out) noexcept {
+  bool ifunc_ok = true;
+  void* addr = materialize_symbol_address(load_bias, sym, eval_ifunc, &ifunc_ok);
+  if (!ifunc_ok || addr == nullptr) return false;
+  out->address = addr;
+  out->sym_type = ELF32_ST_TYPE(sym.st_info);
+  out->is_ifunc = out->sym_type == STT_GNU_IFUNC;
+  out->symbol_size = (out->is_ifunc && eval_ifunc) ? 0U : static_cast<size_t>(sym.st_size);
+  out->is_variant_pcs = (sym.st_other & STO_AARCH64_VARIANT_PCS) != 0U;
+  return true;
+}
+
+[[nodiscard]] bool collect_loaded_image_phdrs(uintptr_t load_bias, const ElfW(Phdr) * phdrs,
+                                              size_t phnum, const char* image_name,
+                                              bounds_detail::VmaRange* segs, size_t max_segs,
+                                              size_t* seg_count_out, uintptr_t* min_addr_out,
+                                              uint64_t* min_p_offset_out, uintptr_t* max_addr_out,
+                                              const ElfW(Phdr) * *dyn_phdr_out,
+                                              ResolvedSymbol* base_out) noexcept {
   size_t seg_count = 0U;
   uintptr_t min_addr = UINTPTR_MAX;
   uint64_t min_p_offset = 0ULL;
@@ -1722,10 +1735,12 @@ bool resolve_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size
 
   bool phdr_ok = false;
   (void)sig_guard::guarded_run([&]() noexcept {
-    for (size_t i = 0; i != phnum; ++i) {
+    for (size_t i = 0U; i != phnum; ++i) {
       const ElfW(Phdr) & ph = phdrs[i];
       if (ph.p_type == PT_LOAD && ph.p_memsz != 0U) {
+        if (ph.p_vaddr > UINTPTR_MAX - load_bias) continue;
         const uintptr_t b = load_bias + static_cast<uintptr_t>(ph.p_vaddr);
+        if (ph.p_memsz > UINTPTR_MAX - b) continue;
         const uintptr_t e = b + static_cast<uintptr_t>(ph.p_memsz);
         if (b < e) {
           if (b < min_addr) {
@@ -1733,7 +1748,7 @@ bool resolve_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size
             min_p_offset = static_cast<uint64_t>(ph.p_offset);
           }
           if (e > max_addr) max_addr = e;
-          if ((ph.p_flags & PF_R) != 0U && seg_count < kMaxSegs) segs[seg_count++] = {b, e};
+          if ((ph.p_flags & PF_R) != 0U && seg_count < max_segs) segs[seg_count++] = {b, e};
         }
       } else if (ph.p_type == PT_DYNAMIC) {
         dyn_phdr = &ph;
@@ -1743,230 +1758,244 @@ bool resolve_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size
   });
   if (!phdr_ok) return false;
 
-  ResolvedSymbol candidate{};
-  candidate.load_bias = load_bias;
-  candidate.dso_base = min_addr;
-  candidate.dso_end = max_addr;
+  *seg_count_out = seg_count;
+  *min_addr_out = min_addr;
+  *min_p_offset_out = min_p_offset;
+  *max_addr_out = max_addr;
+  *dyn_phdr_out = dyn_phdr;
+
+  *base_out = {};
+  base_out->load_bias = load_bias;
+  base_out->dso_base = min_addr;
+  base_out->dso_end = max_addr;
   if (image_name != nullptr) {
     size_t nlen = strlen(image_name);
-    if (nlen >= sizeof(candidate.resolved_object)) nlen = sizeof(candidate.resolved_object) - 1U;
-    memcpy(candidate.resolved_object, image_name, nlen);
-    candidate.resolved_object[nlen] = '\0';
+    if (nlen >= sizeof(base_out->resolved_object)) nlen = sizeof(base_out->resolved_object) - 1U;
+    memcpy(base_out->resolved_object, image_name, nlen);
+    base_out->resolved_object[nlen] = '\0';
   }
+  return true;
+}
 
-  const bool eval_ifunc = (flags & YUKIIHOOK_C_RESOLVE_EVAL_IFUNC) != 0U;
-  const bool want_dynsym = (flags & YUKIIHOOK_C_RESOLVE_DYNSYM) != 0U;
-  const bool want_symtab = (flags & YUKIIHOOK_C_RESOLVE_SYMTAB) != 0U;
-  const bool want_debugdata = (flags & YUKIIHOOK_C_RESOLVE_DEBUGDATA) != 0U;
-  const bool allow_clone = (flags & YUKIIHOOK_C_RESOLVE_ALLOW_CLONE_SUFFIX) != 0U;
+template <bool AllowClone, typename AcceptFn>
+[[nodiscard]] bool lookup_dynsym_in_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs,
+                                          size_t phnum, const bounds_detail::VmaRange* segs,
+                                          size_t seg_count, const ElfW(Phdr) * dyn_phdr,
+                                          const char* sym_name, const char* sym_version,
+                                          bool eval_ifunc, bool include_objects,
+                                          AcceptFn&& accept_sym, ResolvedSymbol* candidate,
+                                          ElfW(Sym) * clone_sym_out = nullptr,
+                                          bool* found_clone_out = nullptr) noexcept {
+  if (found_clone_out != nullptr) *found_clone_out = false;
+  if (dyn_phdr == nullptr || dyn_phdr->p_memsz == 0U || sym_name[0] == '\0') return false;
+
+  ElfW(Sym) matched_sym{};
+  bool found_dyn = false;
   ElfW(Sym) dyn_clone_sym{};
   bool found_dyn_clone = false;
 
-  if (want_dynsym && dyn_phdr != nullptr && dyn_phdr->p_memsz != 0U) {
-    detail::DynObjectDefinitions definitions{phdrs,      phnum,    load_bias,
-                                             image_name, min_addr, min_p_offset};
-    ElfW(Sym) matched_sym{};
-    bool found_dyn = false;
-    (void)sig_guard::guarded_run([&]() noexcept {
-      const uintptr_t dyn_addr = load_bias + static_cast<uintptr_t>(dyn_phdr->p_vaddr);
-      const size_t dyn_bytes = static_cast<size_t>(dyn_phdr->p_memsz);
-      if (!bounds_detail::ptr_in_vmas(segs, seg_count, dyn_addr, dyn_bytes)) return;
+  (void)sig_guard::guarded_run([&]() noexcept {
+    if (dyn_phdr->p_vaddr > UINTPTR_MAX - load_bias) return;
+    const uintptr_t dyn_addr = load_bias + static_cast<uintptr_t>(dyn_phdr->p_vaddr);
+    const size_t dyn_bytes = static_cast<size_t>(dyn_phdr->p_memsz);
+    if (!bounds_detail::ptr_in_vmas(segs, seg_count, dyn_addr, dyn_bytes)) return;
 
-      uintptr_t raw_symtab = 0;
-      uintptr_t raw_strtab = 0;
-      size_t strsz = 0;
-      size_t syment = sizeof(ElfW(Sym));
-      uintptr_t raw_hash = 0;
-      uintptr_t raw_gnu_hash = 0;
-      uintptr_t raw_versym = 0;
-      uintptr_t raw_verdef = 0;
-      size_t verdef_num = 0;
+    uintptr_t raw_symtab = 0;
+    uintptr_t raw_strtab = 0;
+    size_t strsz = 0;
+    size_t syment = sizeof(ElfW(Sym));
+    uintptr_t raw_hash = 0;
+    uintptr_t raw_gnu_hash = 0;
+    uintptr_t raw_versym = 0;
+    uintptr_t raw_verdef = 0;
+    size_t verdef_num = 0;
 
-      const auto* dyn = reinterpret_cast<const ElfW(Dyn)*>(dyn_addr);
-      const size_t dyn_count = dyn_bytes / sizeof(ElfW(Dyn));
-      for (size_t i = 0; i != dyn_count && dyn[i].d_tag != DT_NULL; ++i) {
-        const uintptr_t val = static_cast<uintptr_t>(dyn[i].d_un.d_ptr);
-        switch (dyn[i].d_tag) {
-          case DT_SYMTAB:
-            raw_symtab = val;
-            break;
-          case DT_STRTAB:
-            raw_strtab = val;
-            break;
-          case DT_STRSZ:
-            strsz = static_cast<size_t>(dyn[i].d_un.d_val);
-            break;
-          case DT_SYMENT:
-            syment = static_cast<size_t>(dyn[i].d_un.d_val);
-            break;
-          case DT_HASH:
-            raw_hash = val;
-            break;
-          case DT_GNU_HASH:
-            raw_gnu_hash = val;
-            break;
-          case DT_VERSYM:
-            raw_versym = val;
-            break;
-          case DT_VERDEF:
-            raw_verdef = val;
-            break;
-          case DT_VERDEFNUM:
-            verdef_num = static_cast<size_t>(dyn[i].d_un.d_val);
-            break;
-          default:
-            break;
-        }
+    const auto* dyn = reinterpret_cast<const ElfW(Dyn)*>(dyn_addr);
+    const size_t dyn_count = dyn_bytes / sizeof(ElfW(Dyn));
+    for (size_t i = 0; i != dyn_count && dyn[i].d_tag != DT_NULL; ++i) {
+      const uintptr_t val = static_cast<uintptr_t>(dyn[i].d_un.d_ptr);
+      switch (dyn[i].d_tag) {
+        case DT_SYMTAB:
+          raw_symtab = val;
+          break;
+        case DT_STRTAB:
+          raw_strtab = val;
+          break;
+        case DT_STRSZ:
+          strsz = static_cast<size_t>(dyn[i].d_un.d_val);
+          break;
+        case DT_SYMENT:
+          syment = static_cast<size_t>(dyn[i].d_un.d_val);
+          break;
+        case DT_HASH:
+          raw_hash = val;
+          break;
+        case DT_GNU_HASH:
+          raw_gnu_hash = val;
+          break;
+        case DT_VERSYM:
+          raw_versym = val;
+          break;
+        case DT_VERDEF:
+          raw_verdef = val;
+          break;
+        case DT_VERDEFNUM:
+          verdef_num = static_cast<size_t>(dyn[i].d_un.d_val);
+          break;
+        default:
+          break;
       }
+    }
 
-      const bool dyn_relocated = bounds_detail::are_dyn_ptrs_relocated(
-          segs, seg_count, load_bias, phdrs, phnum, raw_symtab, raw_strtab, raw_hash, raw_gnu_hash);
-      auto relocate_dyn = [&](uintptr_t val) noexcept -> uintptr_t {
-        if (val == 0U) return 0U;
-        return dyn_relocated ? val : (load_bias + val);
-      };
-      auto relocate_verdef = [&](uintptr_t val) noexcept -> uintptr_t {
-        if (val == 0U) return 0U;
-        uintptr_t addr = relocate_dyn(val);
-        if (dyn_relocated && load_bias != 0U &&
-            !bounds_detail::ptr_in_vmas(segs, seg_count, val, sizeof(ElfW(Verdef))) &&
-            val <= UINTPTR_MAX - load_bias &&
-            bounds_detail::ptr_in_vmas(segs, seg_count, load_bias + val, sizeof(ElfW(Verdef)))) {
-          addr = load_bias + val;
-        }
-        return addr;
-      };
-      const uintptr_t symtab_addr = relocate_dyn(raw_symtab);
-      const uintptr_t strtab_addr = relocate_dyn(raw_strtab);
-      const uintptr_t hash_addr = relocate_dyn(raw_hash);
-      const uintptr_t gnu_hash_addr = relocate_dyn(raw_gnu_hash);
-      const uintptr_t versym_addr = relocate_dyn(raw_versym);
-      const uintptr_t verdef_addr = relocate_verdef(raw_verdef);
+    const bool dyn_relocated = bounds_detail::are_dyn_ptrs_relocated(
+        segs, seg_count, load_bias, phdrs, phnum, raw_symtab, raw_strtab, raw_hash, raw_gnu_hash);
+    auto relocate_dyn = [&](uintptr_t val) noexcept -> uintptr_t {
+      if (val == 0U) return 0U;
+      return dyn_relocated ? val : (load_bias + val);
+    };
+    auto relocate_verdef = [&](uintptr_t val) noexcept -> uintptr_t {
+      if (val == 0U) return 0U;
+      uintptr_t addr = relocate_dyn(val);
+      if (dyn_relocated && load_bias != 0U &&
+          !bounds_detail::ptr_in_vmas(segs, seg_count, val, sizeof(ElfW(Verdef))) &&
+          val <= UINTPTR_MAX - load_bias &&
+          bounds_detail::ptr_in_vmas(segs, seg_count, load_bias + val, sizeof(ElfW(Verdef)))) {
+        addr = load_bias + val;
+      }
+      return addr;
+    };
+    const uintptr_t symtab_addr = relocate_dyn(raw_symtab);
+    const uintptr_t strtab_addr = relocate_dyn(raw_strtab);
+    const uintptr_t hash_addr = relocate_dyn(raw_hash);
+    const uintptr_t gnu_hash_addr = relocate_dyn(raw_gnu_hash);
+    const uintptr_t versym_addr = relocate_dyn(raw_versym);
+    const uintptr_t verdef_addr = relocate_verdef(raw_verdef);
 
-      if (symtab_addr == 0U || strtab_addr == 0U || syment != sizeof(ElfW(Sym))) return;
-      const size_t sym_tail = bounds_detail::vma_tail_from(segs, seg_count, symtab_addr);
-      const size_t str_tail = bounds_detail::vma_tail_from(segs, seg_count, strtab_addr);
-      const size_t str_limit = strsz != 0U ? std::min(strsz, str_tail) : str_tail;
-      if (sym_tail < syment || str_limit == 0U) return;
+    if (symtab_addr == 0U || strtab_addr == 0U || syment != sizeof(ElfW(Sym))) return;
+    const size_t sym_tail = bounds_detail::vma_tail_from(segs, seg_count, symtab_addr);
+    const size_t str_tail = bounds_detail::vma_tail_from(segs, seg_count, strtab_addr);
+    const size_t str_limit = strsz != 0U ? std::min(strsz, str_tail) : str_tail;
+    if (sym_tail < syment || str_limit == 0U) return;
 
-      const size_t max_syms = sym_tail / syment;
-      const auto* syms = reinterpret_cast<const ElfW(Sym)*>(symtab_addr);
-      const char* strtab = reinterpret_cast<const char*>(strtab_addr);
-      const size_t want_len = strlen(sym_name);
-      int best_rank = 0;
+    const size_t max_syms = sym_tail / syment;
+    const auto* syms = reinterpret_cast<const ElfW(Sym)*>(symtab_addr);
+    const char* strtab = reinterpret_cast<const char*>(strtab_addr);
+    const size_t want_len = strlen(sym_name);
+    int best_rank = 0;
 
-      auto check_idx = [&](size_t idx) noexcept {
-        if (idx >= max_syms) return;
-        const ElfW(Sym) & sym = syms[idx];
-        const int rank = sym_cache::sym_rank(sym.st_info, include_objects);
-        if (rank <= best_rank || sym.st_shndx == SHN_UNDEF || sym.st_value == 0 ||
-            sym.st_name >= str_limit) {
-          return;
-        }
-        if (want_len >= (str_limit - sym.st_name) ||
-            memcmp(strtab + sym.st_name, sym_name, want_len + 1U) != 0) {
-          return;
-        }
-        if (!detail::version_matches(segs, seg_count, versym_addr, verdef_addr, verdef_num, strtab,
-                                     str_limit, idx, sym_version)) {
-          return;
-        }
-        if (!definitions.accepts(sym)) return;
-        matched_sym = sym;
-        best_rank = rank;
-        found_dyn = true;
-      };
+    auto check_idx = [&](size_t idx) noexcept {
+      if (idx >= max_syms) return;
+      const ElfW(Sym) & sym = syms[idx];
+      const int rank = sym_cache::sym_rank(sym.st_info, include_objects);
+      if (rank <= best_rank || sym.st_shndx == SHN_UNDEF || sym.st_shndx == SHN_COMMON ||
+          sym.st_value == 0 || sym.st_name >= str_limit) {
+        return;
+      }
+      if (want_len >= (str_limit - sym.st_name) ||
+          memcmp(strtab + sym.st_name, sym_name, want_len + 1U) != 0) {
+        return;
+      }
+      if (!version_matches(segs, seg_count, versym_addr, verdef_addr, verdef_num, strtab, str_limit,
+                           idx, sym_version)) {
+        return;
+      }
+      if (!accept_sym(sym)) return;
+      matched_sym = sym;
+      best_rank = rank;
+      found_dyn = true;
+    };
 
-      bool used_hash = false;
-      if (gnu_hash_addr != 0U && bounds_detail::ptr_in_vmas(segs, seg_count, gnu_hash_addr, 16U)) {
-        const auto* gh = reinterpret_cast<const uint32_t*>(gnu_hash_addr);
-        const uint32_t nbuckets = gh[0];
-        const uint32_t symoffset = gh[1];
-        const uint32_t bloom_size = gh[2];
-        const uint32_t bloom_shift = gh[3];
-        constexpr unsigned kClassBits = sizeof(uintptr_t) * 8U;
-        if (nbuckets > 0U && bloom_size > 0U && (bloom_size & (bloom_size - 1U)) == 0U &&
-            nbuckets <= 524288U && bloom_size <= 524288U && bloom_shift < kClassBits) {
-          const size_t bloom_bytes = static_cast<size_t>(bloom_size) * sizeof(uintptr_t);
-          const size_t buckets_bytes = static_cast<size_t>(nbuckets) * sizeof(uint32_t);
-          const size_t header_and_bloom = 16U + bloom_bytes;
-          if (header_and_bloom <= SIZE_MAX - buckets_bytes &&
-              bounds_detail::ptr_in_vmas(segs, seg_count, gnu_hash_addr,
-                                         header_and_bloom + buckets_bytes)) {
-            const uintptr_t buckets_addr = gnu_hash_addr + header_and_bloom;
-            used_hash = true;
-            const uint32_t h1 = detail::calc_gnu_hash(sym_name);
-            const auto* bloom = reinterpret_cast<const uintptr_t*>(gnu_hash_addr + 16U);
-            const uintptr_t word = bloom[(h1 / kClassBits) & (bloom_size - 1U)];
-            const uintptr_t mask =
-                (uintptr_t{1U} << (h1 % kClassBits)) |
-                (uintptr_t{1U} << ((static_cast<uintptr_t>(h1) >> bloom_shift) % kClassBits));
-            if ((word & mask) == mask) {
-              const auto* buckets = reinterpret_cast<const uint32_t*>(buckets_addr);
-              uint32_t idx = buckets[h1 % nbuckets];
-              if (idx >= symoffset) {
-                const uintptr_t chains_addr = buckets_addr + buckets_bytes;
-                for (size_t step = 0U; step != 262144U; ++step, ++idx) {
-                  if (idx < symoffset) break;
-                  const uint32_t rel_idx = idx - symoffset;
-                  if (rel_idx > (UINTPTR_MAX - chains_addr) / sizeof(uint32_t)) break;
-                  const uintptr_t c_ptr =
-                      chains_addr + (static_cast<uintptr_t>(rel_idx) * sizeof(uint32_t));
-                  if (!bounds_detail::ptr_in_vmas(segs, seg_count, c_ptr, sizeof(uint32_t))) break;
-                  const uint32_t h2 = *reinterpret_cast<const uint32_t*>(c_ptr);
-                  if (((h1 ^ h2) & ~uint32_t{1U}) == 0U) {
-                    check_idx(idx);
-                    if (best_rank == 6) break;
-                  }
-                  if ((h2 & 1U) != 0U) break;
+    bool used_hash = false;
+    if (gnu_hash_addr != 0U && bounds_detail::ptr_in_vmas(segs, seg_count, gnu_hash_addr, 16U)) {
+      const auto* gh = reinterpret_cast<const uint32_t*>(gnu_hash_addr);
+      const uint32_t nbuckets = gh[0];
+      const uint32_t symoffset = gh[1];
+      const uint32_t bloom_size = gh[2];
+      const uint32_t bloom_shift = gh[3];
+      constexpr unsigned kClassBits = sizeof(uintptr_t) * 8U;
+      if (nbuckets > 0U && bloom_size > 0U && (bloom_size & (bloom_size - 1U)) == 0U &&
+          nbuckets <= 524288U && bloom_size <= 524288U && bloom_shift < kClassBits) {
+        const size_t bloom_bytes = static_cast<size_t>(bloom_size) * sizeof(uintptr_t);
+        const size_t buckets_bytes = static_cast<size_t>(nbuckets) * sizeof(uint32_t);
+        const size_t header_and_bloom = 16U + bloom_bytes;
+        if (header_and_bloom <= SIZE_MAX - buckets_bytes &&
+            bounds_detail::ptr_in_vmas(segs, seg_count, gnu_hash_addr,
+                                       header_and_bloom + buckets_bytes)) {
+          const uintptr_t buckets_addr = gnu_hash_addr + header_and_bloom;
+          used_hash = true;
+          const uint32_t h1 = calc_gnu_hash(sym_name);
+          const auto* bloom = reinterpret_cast<const uintptr_t*>(gnu_hash_addr + 16U);
+          const uintptr_t word = bloom[(h1 / kClassBits) & (bloom_size - 1U)];
+          const uintptr_t mask =
+              (uintptr_t{1U} << (h1 % kClassBits)) |
+              (uintptr_t{1U} << ((static_cast<uintptr_t>(h1) >> bloom_shift) % kClassBits));
+          if ((word & mask) == mask) {
+            const auto* buckets = reinterpret_cast<const uint32_t*>(buckets_addr);
+            uint32_t idx = buckets[h1 % nbuckets];
+            if (idx >= symoffset) {
+              const uintptr_t chains_addr = buckets_addr + buckets_bytes;
+              for (size_t step = 0U; step != 262144U; ++step, ++idx) {
+                if (idx < symoffset) break;
+                const uint32_t rel_idx = idx - symoffset;
+                if (rel_idx > (UINTPTR_MAX - chains_addr) / sizeof(uint32_t)) break;
+                const uintptr_t c_ptr =
+                    chains_addr + (static_cast<uintptr_t>(rel_idx) * sizeof(uint32_t));
+                if (!bounds_detail::ptr_in_vmas(segs, seg_count, c_ptr, sizeof(uint32_t))) break;
+                const uint32_t h2 = *reinterpret_cast<const uint32_t*>(c_ptr);
+                if (((h1 ^ h2) & ~uint32_t{1U}) == 0U) {
+                  check_idx(idx);
+                  if (best_rank == 6) break;
                 }
+                if ((h2 & 1U) != 0U) break;
               }
             }
           }
         }
       }
+    }
 
-      if (!used_hash && hash_addr != 0U &&
-          bounds_detail::ptr_in_vmas(segs, seg_count, hash_addr, 8U)) {
-        uint32_t sh_hdr[2]{};
-        memcpy(sh_hdr, reinterpret_cast<const void*>(hash_addr), sizeof(sh_hdr));
-        const uint32_t nbuckets = sh_hdr[0];
-        const uint32_t nchains = sh_hdr[1];
-        if (nbuckets > 0U && nchains > 0U && nbuckets <= 262144U && nchains <= 524288U) {
-          const size_t total_bytes = 8U + (static_cast<size_t>(nbuckets) + nchains) * 4U;
-          if (bounds_detail::ptr_in_vmas(segs, seg_count, hash_addr, total_bytes)) {
-            used_hash = true;
-            const uintptr_t buckets_base = hash_addr + 8U;
-            const uintptr_t chains_base = buckets_base + (static_cast<size_t>(nbuckets) * 4U);
-            const uint32_t h = detail::calc_sysv_hash(sym_name);
-            uint32_t idx = 0U;
+    if (!used_hash && hash_addr != 0U &&
+        bounds_detail::ptr_in_vmas(segs, seg_count, hash_addr, 8U)) {
+      uint32_t sh_hdr[2]{};
+      memcpy(sh_hdr, reinterpret_cast<const void*>(hash_addr), sizeof(sh_hdr));
+      const uint32_t nbuckets = sh_hdr[0];
+      const uint32_t nchains = sh_hdr[1];
+      if (nbuckets > 0U && nchains > 0U && nbuckets <= 262144U && nchains <= 524288U) {
+        const size_t total_bytes = 8U + (static_cast<size_t>(nbuckets) + nchains) * 4U;
+        if (bounds_detail::ptr_in_vmas(segs, seg_count, hash_addr, total_bytes)) {
+          used_hash = true;
+          const uintptr_t buckets_base = hash_addr + 8U;
+          const uintptr_t chains_base = buckets_base + (static_cast<size_t>(nbuckets) * 4U);
+          const uint32_t h = calc_sysv_hash(sym_name);
+          uint32_t idx = 0U;
+          memcpy(&idx,
+                 reinterpret_cast<const void*>(buckets_base +
+                                               (static_cast<size_t>(h % nbuckets) * 4U)),
+                 sizeof(idx));
+          for (size_t step = 0U; idx != 0U && idx < nchains && step != nchains; ++step) {
+            check_idx(idx);
+            if (best_rank == 6) break;
             memcpy(&idx,
-                   reinterpret_cast<const void*>(buckets_base +
-                                                 (static_cast<size_t>(h % nbuckets) * 4U)),
+                   reinterpret_cast<const void*>(chains_base + (static_cast<size_t>(idx) * 4U)),
                    sizeof(idx));
-            for (size_t step = 0U; idx != 0U && idx < nchains && step != nchains; ++step) {
-              check_idx(idx);
-              if (best_rank == 6) break;
-              memcpy(&idx,
-                     reinterpret_cast<const void*>(chains_base + (static_cast<size_t>(idx) * 4U)),
-                     sizeof(idx));
-            }
           }
         }
       }
+    }
 
-      if (!used_hash) {
-        const size_t linear_limit = bounds_detail::bound_hashless_dynsym_count(
-            segs, seg_count, dyn, dyn_count, dyn_relocated, load_bias, dyn_addr, symtab_addr,
-            syment, str_limit, max_syms);
-        for (size_t idx = 0U; idx != linear_limit; ++idx) {
-          check_idx(idx);
-          if (best_rank == 6) break;
-        }
+    if (!used_hash) {
+      const size_t linear_limit = bounds_detail::bound_hashless_dynsym_count(
+          segs, seg_count, dyn, dyn_count, dyn_relocated, load_bias, dyn_addr, symtab_addr, syment,
+          str_limit, max_syms);
+      for (size_t idx = 0U; idx != linear_limit; ++idx) {
+        check_idx(idx);
+        if (best_rank == 6) break;
       }
+    }
 
-      if (!found_dyn && allow_clone) {
-        size_t clone_limit = detail::sysv_hash_sym_count(segs, seg_count, hash_addr);
+    if constexpr (AllowClone) {
+      if (!found_dyn) {
+        size_t clone_limit = sysv_hash_sym_count(segs, seg_count, hash_addr);
         if (clone_limit == 0U && gnu_hash_addr != 0U) {
           clone_limit = bounds_detail::gnu_hash_sym_count(segs, seg_count, gnu_hash_addr);
         }
@@ -1984,12 +2013,12 @@ bool resolve_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size
             continue;
           }
           char nbuf[1024]{};
-          if (!detail::cstr_bounded_ok(strtab, str_limit, sym.st_name, sizeof(nbuf), nbuf) ||
+          if (!cstr_bounded_ok(strtab, str_limit, sym.st_name, sizeof(nbuf), nbuf) ||
               !sym_cache::matches_clone_name(nbuf, sym_name, want_len)) {
             continue;
           }
-          if (!detail::version_matches(segs, seg_count, versym_addr, verdef_addr, verdef_num,
-                                       strtab, str_limit, idx, sym_version)) {
+          if (!version_matches(segs, seg_count, versym_addr, verdef_addr, verdef_num, strtab,
+                               str_limit, idx, sym_version)) {
             continue;
           }
           const int crank = sym_cache::sym_rank(sym.st_info);
@@ -2003,37 +2032,121 @@ bool resolve_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size
           }
         }
       }
-    });
+    }
+  });
 
-    if (found_dyn) {
-      bool ifunc_ok = true;
-      void* addr =
-          detail::materialize_symbol_address(load_bias, matched_sym, eval_ifunc, &ifunc_ok);
-      if (ifunc_ok && addr != nullptr) {
-        candidate.address = addr;
-        candidate.sym_type = ELF32_ST_TYPE(matched_sym.st_info);
-        candidate.is_ifunc = candidate.sym_type == STT_GNU_IFUNC;
-        candidate.symbol_size =
-            (candidate.is_ifunc && eval_ifunc) ? 0U : static_cast<size_t>(matched_sym.st_size);
-        candidate.is_variant_pcs = (matched_sym.st_other & STO_AARCH64_VARIANT_PCS) != 0U;
-        *out = candidate;
-        return true;
-      }
+  if (found_dyn && populate_resolved_symbol(load_bias, matched_sym, eval_ifunc, candidate)) {
+    return true;
+  }
+  if constexpr (AllowClone) {
+    if (found_dyn_clone && found_clone_out != nullptr && clone_sym_out != nullptr) {
+      *clone_sym_out = dyn_clone_sym;
+      *found_clone_out = true;
+    }
+  }
+  return false;
+}
+
+}  // namespace detail
+
+bool resolve_dynsym_in_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size_t phnum,
+                             const char* image_name, const char* sym_name, const char* sym_version,
+                             uint32_t flags, ResolvedSymbol* out, bool include_objects) noexcept {
+  if (phdrs == nullptr || phnum == 0U || phnum > 64U || sym_name == nullptr ||
+      sym_name[0] == '\0' || out == nullptr) {
+    return false;
+  }
+
+  constexpr size_t kMaxSegs = 32U;
+  bounds_detail::VmaRange segs[kMaxSegs]{};
+  size_t seg_count = 0U;
+  uintptr_t min_addr = UINTPTR_MAX;
+  uint64_t min_p_offset = 0ULL;
+  uintptr_t max_addr = 0U;
+  const ElfW(Phdr)* dyn_phdr = nullptr;
+  ResolvedSymbol candidate{};
+  if (!detail::collect_loaded_image_phdrs(load_bias, phdrs, phnum, image_name, segs, kMaxSegs,
+                                          &seg_count, &min_addr, &min_p_offset, &max_addr,
+                                          &dyn_phdr, &candidate)) {
+    return false;
+  }
+
+  const sym_cache::LoadSegments loads{phdrs, phnum};
+  auto accept_in_memory = [&](const ElfW(Sym) & sym) noexcept -> bool {
+    if (ELF32_ST_TYPE(sym.st_info) == STT_OBJECT) return loads.contains_object(sym, true);
+    if (sym.st_shndx == SHN_ABS) return true;
+    if (sym.st_shndx >= SHN_LORESERVE) return false;
+    if (sym.st_value > UINTPTR_MAX - load_bias) return false;
+    const uint64_t key = sym_cache::symbol_address_key(sym.st_value, sym.st_info);
+    for (size_t i = 0U; i != phnum; ++i) {
+      const ElfW(Phdr) & ph = phdrs[i];
+      if (ph.p_type != PT_LOAD || key < ph.p_vaddr) continue;
+      if (key - ph.p_vaddr < ph.p_memsz) return true;
+    }
+    return false;
+  };
+
+  const bool eval_ifunc = (flags & YUKIIHOOK_C_RESOLVE_EVAL_IFUNC) != 0U;
+  if (!detail::lookup_dynsym_in_image<false>(load_bias, phdrs, phnum, segs, seg_count, dyn_phdr,
+                                             sym_name, sym_version, eval_ifunc, include_objects,
+                                             accept_in_memory, &candidate)) {
+    return false;
+  }
+  *out = candidate;
+  return true;
+}
+
+bool resolve_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size_t phnum,
+                             const char* image_name, const char* sym_name, const char* sym_version,
+                             uint32_t flags, ResolvedSymbol* out, bool include_objects) noexcept {
+  if (phdrs == nullptr || phnum == 0U || phnum > 64U || sym_name == nullptr || out == nullptr)
+    return false;
+
+  const sym_cache::LoadSegments loads{phdrs, phnum};
+  constexpr size_t kMaxSegs = 32U;
+  bounds_detail::VmaRange segs[kMaxSegs]{};
+  size_t seg_count = 0U;
+  uintptr_t min_addr = UINTPTR_MAX;
+  uint64_t min_p_offset = 0ULL;
+  uintptr_t max_addr = 0U;
+  const ElfW(Phdr)* dyn_phdr = nullptr;
+  ResolvedSymbol candidate{};
+  if (!detail::collect_loaded_image_phdrs(load_bias, phdrs, phnum, image_name, segs, kMaxSegs,
+                                          &seg_count, &min_addr, &min_p_offset, &max_addr,
+                                          &dyn_phdr, &candidate)) {
+    return false;
+  }
+
+  const bool eval_ifunc = (flags & YUKIIHOOK_C_RESOLVE_EVAL_IFUNC) != 0U;
+  const bool want_dynsym = (flags & YUKIIHOOK_C_RESOLVE_DYNSYM) != 0U;
+  const bool want_symtab = (flags & YUKIIHOOK_C_RESOLVE_SYMTAB) != 0U;
+  const bool want_debugdata = (flags & YUKIIHOOK_C_RESOLVE_DEBUGDATA) != 0U;
+  const bool allow_clone = (flags & YUKIIHOOK_C_RESOLVE_ALLOW_CLONE_SUFFIX) != 0U;
+  ElfW(Sym) dyn_clone_sym{};
+  bool found_dyn_clone = false;
+
+  if (want_dynsym && dyn_phdr != nullptr && dyn_phdr->p_memsz != 0U) {
+    detail::DynObjectDefinitions definitions{phdrs,      phnum,    load_bias,
+                                             image_name, min_addr, min_p_offset};
+    auto accept_loaded = [&](const ElfW(Sym) & sym) noexcept { return definitions.accepts(sym); };
+    const bool matched_exact =
+        allow_clone
+            ? detail::lookup_dynsym_in_image<true>(load_bias, phdrs, phnum, segs, seg_count,
+                                                   dyn_phdr, sym_name, sym_version, eval_ifunc,
+                                                   include_objects, accept_loaded, &candidate,
+                                                   &dyn_clone_sym, &found_dyn_clone)
+            : detail::lookup_dynsym_in_image<false>(load_bias, phdrs, phnum, segs, seg_count,
+                                                    dyn_phdr, sym_name, sym_version, eval_ifunc,
+                                                    include_objects, accept_loaded, &candidate);
+    if (matched_exact) {
+      *out = candidate;
+      return true;
     }
   }
 
   auto try_return_dyn_clone = [&]() noexcept -> bool {
     if (!found_dyn_clone) return false;
-    bool ifunc_ok = true;
-    void* addr =
-        detail::materialize_symbol_address(load_bias, dyn_clone_sym, eval_ifunc, &ifunc_ok);
-    if (ifunc_ok && addr != nullptr) {
-      candidate.address = addr;
-      candidate.sym_type = ELF32_ST_TYPE(dyn_clone_sym.st_info);
-      candidate.is_ifunc = candidate.sym_type == STT_GNU_IFUNC;
-      candidate.symbol_size =
-          (candidate.is_ifunc && eval_ifunc) ? 0U : static_cast<size_t>(dyn_clone_sym.st_size);
-      candidate.is_variant_pcs = (dyn_clone_sym.st_other & STO_AARCH64_VARIANT_PCS) != 0U;
+    if (detail::populate_resolved_symbol(load_bias, dyn_clone_sym, eval_ifunc, &candidate)) {
       *out = candidate;
       return true;
     }

@@ -1065,6 +1065,16 @@ using FlightRecord = yukiihook_c_flight_record;
   return out;
 }
 
+[[nodiscard]] inline Result<SymbolInfo> resolve_image_symbol(
+    const ImageView& view, const char* sym_name, const char* sym_version = nullptr,
+    uint32_t flags = YUKIIHOOK_C_RESOLVE_DYNSYM) noexcept {
+  Result<SymbolInfo> out;
+  out.value.struct_size = sizeof(out.value);
+  out.error = static_cast<Error>(
+      yukiihook_c_resolve_image_symbol(&view, sym_name, sym_version, flags, &out.value));
+  return out;
+}
+
 using RegisterContext = yukiihook_c_register_context;
 using InstrumentCallback = yukiihook_c_instrument_fn;
 using SymbolHookCallback = yukiihook_c_symbol_hook_callback_fn;

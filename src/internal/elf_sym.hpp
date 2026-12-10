@@ -84,6 +84,11 @@ inline constexpr uint32_t kAllKnownResolveFlags =
     YUKIIHOOK_C_RESOLVE_DEFAULT | YUKIIHOOK_C_RESOLVE_ALLOW_CLONE_SUFFIX;
 
 [[nodiscard]] bool match_dso_name(const char* actual_name, const char* want) noexcept;
+[[nodiscard]] bool resolve_dynsym_in_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs,
+                                           size_t phnum, const char* image_name,
+                                           const char* sym_name, const char* sym_version,
+                                           uint32_t flags, ResolvedSymbol* out,
+                                           bool include_objects = false) noexcept;
 [[nodiscard]] bool resolve_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs,
                                            size_t phnum, const char* image_name,
                                            const char* sym_name, const char* sym_version,

@@ -1051,6 +1051,20 @@ bool discard_cow_checked(const yukiihook_c_patch_backend& backend, uintptr_t add
   return false;
 }
 
+uint8_t userspace_discard_cow(uintptr_t addr, const void* patched, const void* saved, size_t len,
+                              void* user_data) noexcept {
+  (void)user_data;
+  if (addr == 0U || patched == nullptr || saved == nullptr || len == 0U) {
+    return YUKIIHOOK_C_PATCH_RESULT_REJECTED;
+  }
+  arena::LockGuard<arena::InternalRecursiveMutex> lock_guard(userspace_patch_lock());
+  bool indeterminate = false;
+  if (discard_cow_patch_pages_builtin(addr, patched, saved, len, &indeterminate)) {
+    return YUKIIHOOK_C_PATCH_RESULT_APPLIED;
+  }
+  return indeterminate ? YUKIIHOOK_C_PATCH_RESULT_INDETERMINATE : YUKIIHOOK_C_PATCH_RESULT_REJECTED;
+}
+
 void prewarm_patch_backend_tls() noexcept { (void)patch_backend_tls_table().get_or_create(); }
 
 namespace {

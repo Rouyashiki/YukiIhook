@@ -14,6 +14,7 @@
 
 #if defined(__linux__)
 #include <dirent.h>
+#include <link.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -231,6 +232,81 @@ static void test_patch_and_quiesce(void) {
 extern void legacy_install_init(void*) __asm__("yukiihook_c_install_options_init");
 extern void legacy_symbol_init(void*) __asm__("yukiihook_c_symbol_hook_options_init");
 
+#if defined(__linux__)
+typedef struct {
+  int found;
+  yukiihook_c_image_view view;
+  char name_buf[512];
+} CHostImageLookup;
+
+static int find_libc_phdr_cb(struct dl_phdr_info* info, size_t size, void* data) {
+  (void)size;
+  CHostImageLookup* out = (CHostImageLookup*)data;
+  if (out->found || info == NULL || info->dlpi_phdr == NULL || info->dlpi_phnum == 0U ||
+      info->dlpi_phnum > 64U) {
+    return 0;
+  }
+  yukiihook_c_image_view v;
+  memset(&v, 0, sizeof(v));
+  v.struct_size = sizeof(v);
+  v.flags = YUKIIHOOK_C_IMAGE_FLAG_SYSTEM;
+  v.load_bias = (uintptr_t)info->dlpi_addr;
+  v.program_headers = info->dlpi_phdr;
+  v.program_header_count = (size_t)info->dlpi_phnum;
+  if (info->dlpi_name != NULL && info->dlpi_name[0] != '\0') {
+    snprintf(out->name_buf, sizeof(out->name_buf), "%s", info->dlpi_name);
+    v.name = out->name_buf;
+  }
+  yukiihook_c_symbol_info sym_info;
+  memset(&sym_info, 0, sizeof(sym_info));
+  sym_info.struct_size = sizeof(sym_info);
+  if (yukiihook_c_resolve_image_symbol(&v, "strlen", NULL, YUKIIHOOK_C_RESOLVE_DYNSYM, &sym_info) ==
+      YUKIIHOOK_C_SUCCESS) {
+    out->view = v;
+    out->found = 1;
+    return 1;
+  }
+  return 0;
+}
+
+static void test_resolve_image_symbol_c(void) {
+  CHostImageLookup lookup;
+  memset(&lookup, 0, sizeof(lookup));
+  dl_iterate_phdr(find_libc_phdr_cb, &lookup);
+  TEST_CHECK(lookup.found == 1);
+
+  yukiihook_c_symbol_info sym_info;
+  memset(&sym_info, 0, sizeof(sym_info));
+  sym_info.struct_size = sizeof(sym_info);
+  TEST_CHECK(yukiihook_c_resolve_image_symbol(NULL, "strlen", NULL, 0U, &sym_info) ==
+             YUKIIHOOK_C_NULL_POINTER);
+  TEST_CHECK(yukiihook_c_resolve_image_symbol(&lookup.view, NULL, NULL, 0U, &sym_info) ==
+             YUKIIHOOK_C_NULL_POINTER);
+  TEST_CHECK(yukiihook_c_resolve_image_symbol(&lookup.view, "strlen", NULL, 0U, NULL) ==
+             YUKIIHOOK_C_NULL_POINTER);
+  TEST_CHECK(yukiihook_c_resolve_image_symbol(&lookup.view, "", NULL, 0U, &sym_info) ==
+             YUKIIHOOK_C_INVALID_ARGUMENT);
+  TEST_CHECK(yukiihook_c_resolve_image_symbol(&lookup.view, "strlen", NULL,
+                                              YUKIIHOOK_C_RESOLVE_PROVIDER,
+                                              &sym_info) == YUKIIHOOK_C_INVALID_ARGUMENT);
+
+  TEST_CHECK(yukiihook_c_resolve_image_symbol(&lookup.view, "strlen", NULL, 0U, &sym_info) ==
+             YUKIIHOOK_C_SUCCESS);
+  TEST_CHECK(sym_info.address != NULL && sym_info.load_bias == lookup.view.load_bias);
+  TEST_CHECK(yukiihook_c_resolve_image_symbol(&lookup.view, "__yukiihook_nonexistent_sym_xyz", NULL,
+                                              YUKIIHOOK_C_RESOLVE_DYNSYM,
+                                              &sym_info) == YUKIIHOOK_C_NOT_FOUND);
+  if (!yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_SYMBOL_RESOLVER)) {
+    TEST_CHECK(yukiihook_c_resolve_image_symbol(&lookup.view, "strlen", NULL,
+                                                YUKIIHOOK_C_RESOLVE_SYMTAB,
+                                                &sym_info) == YUKIIHOOK_C_FEATURE_DISABLED);
+    TEST_CHECK(yukiihook_c_resolve_image_symbol(&lookup.view, "strlen", NULL,
+                                                YUKIIHOOK_C_RESOLVE_ALLOW_CLONE_SUFFIX,
+                                                &sym_info) == YUKIIHOOK_C_FEATURE_DISABLED);
+  }
+}
+#endif
+
 static void test_abi_and_policies(void) {
   yukiihook_c_install_options install_init;
   yukiihook_c_symbol_hook_options symbol_init;
@@ -331,6 +407,13 @@ static void test_abi_and_policies(void) {
                                         4U, &scan_total) == YUKIIHOOK_C_FEATURE_DISABLED &&
                scan_total == 0U);
   }
+
+  TEST_CHECK(yukiihook_c_userspace_discard_cow(0U, NULL, NULL, 4U, NULL) ==
+             YUKIIHOOK_C_PATCH_RESULT_REJECTED);
+
+#if defined(__linux__)
+  test_resolve_image_symbol_c();
+#endif
 
   yukiihook_c_pool_policy pool_pol;
   memset(&pool_pol, 0, sizeof(pool_pol));

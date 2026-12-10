@@ -209,6 +209,7 @@ option(YUKIIHOOK_ENABLE_DWARF_SHADOW_UNWIND "Enable DWARF/EHABI interpreter duri
 option(YUKIIHOOK_ENABLE_SIG_GUARD "Enable SIGSEGV/SIGBUS/SIGILL fault guard handlers" ON)
 option(YUKIIHOOK_ENABLE_PTHREAD_TSD "Enable pthread_key_t secondary fast-slot validation" ON)
 option(YUKIIHOOK_ENABLE_RAW_ATFORK "Allow libc pthread_atfork registration in native fork mode" ON)
+option(YUKIIHOOK_ENABLE_VMA_NAMING "Enable default anonymous VMA naming for pools and arenas" ON)
 set(YUKIIHOOK_SYSTEM_PHDR_ITERATOR "" CACHE STRING
     "Optional custom dl_iterate_phdr-compatible symbol for system ELF enumeration")
 

@@ -86,6 +86,7 @@ endif()
 set(_yh_src_def_sig_guard 1)
 set(_yh_src_def_pthread_tsd 1)
 set(_yh_src_def_raw_atfork 1)
+set(_yh_src_def_vma_naming 1)
 
 if(DEFINED YUKIIHOOK_ENABLE_SYMBOL_HOOK)
     set(_yh_src_eff_symbol_hook ${YUKIIHOOK_ENABLE_SYMBOL_HOOK})
@@ -115,7 +116,8 @@ foreach(_yh_pair IN ITEMS
     "YUKIIHOOK_ENABLE_DWARF_SHADOW_UNWIND:dwarf_shadow_unwind"
     "YUKIIHOOK_ENABLE_SIG_GUARD:sig_guard"
     "YUKIIHOOK_ENABLE_PTHREAD_TSD:pthread_tsd"
-    "YUKIIHOOK_ENABLE_RAW_ATFORK:raw_atfork")
+    "YUKIIHOOK_ENABLE_RAW_ATFORK:raw_atfork"
+    "YUKIIHOOK_ENABLE_VMA_NAMING:vma_naming")
     string(REPLACE ":" ";" _yh_parts "${_yh_pair}")
     list(GET _yh_parts 0 _yh_opt)
     list(GET _yh_parts 1 _yh_key)
@@ -141,7 +143,8 @@ unset(_yh_src_profile)
 unset(_yh_src_eff_symbol_hook)
 foreach(_yh_key IN ITEMS
     symbol_hook debugdata_xz backtracer pattern_scan listener instrument slot_interceptor
-    trap_fallback sve_preserve recorder dwarf_shadow_unwind sig_guard pthread_tsd raw_atfork)
+    trap_fallback sve_preserve recorder dwarf_shadow_unwind sig_guard pthread_tsd raw_atfork
+    vma_naming)
     unset(_yh_src_def_${_yh_key})
 endforeach()
 
