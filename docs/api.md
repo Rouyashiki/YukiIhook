@@ -178,9 +178,22 @@ multiplexing a single 8-byte cave across `±16 MiB`), `A32_FAR_ABS`,
     `YUKIIHOOK_C_RESOLVE_ALLOW_CLONE_SUFFIX` (`ResolveFlags::kAllowCloneSuffix`)
     to match ABI-preserving compiler clone suffixes (`.__uniq.<digits>`,
     `.llvm.<digits>`, `.cfi`) while rejecting ABI-altering `.constprop.*`,
-    `.isra.*`, `.part.*`, `.cold`, and `.cfi_jt` clones.
+    `.isra.*`, `.part.*`, `.cold`, and `.cfi_jt` clones. Pass
+    `YUKIIHOOK_C_RESOLVE_NO_CACHE` (`ResolveFlags::kNoCache`) to inspect offline
+    file/APK `.symtab` or `.gnu_debugdata` via a transient slice without
+    populating `sym_cache`. Available whenever
+    `YUKIIHOOK_C_FEATURE_SYMBOL_RESOLVER` is enabled (`FULL`/`CORE`, or
+    `YUKIIHOOK_ENABLE_SYMBOL_RESOLVER=ON` in `LITE`).
   - `yukiihook_c_enumerate_symbols` (`yukiihook::enumerate_symbols`): Deduplicated
     symbol iteration filtering ARM mapping symbols (`$a`/`$t`/`$d`/`$x`/`$v`).
+  - `yukiihook_c_enumerate_image_symbols` (`yukiihook::enumerate_image_symbols`):
+    Single-image symbol iteration on a caller-supplied
+    `yukiihook_c_image_view`, deduplicated across `.dynsym`, `.symtab` and
+    `.gnu_debugdata`. `.dynsym` is available even in `LITE`; `.symtab`,
+    `.gnu_debugdata` and `YUKIIHOOK_C_RESOLVE_NO_CACHE` require
+    `YUKIIHOOK_C_FEATURE_SYMBOL_RESOLVER`. `YUKIIHOOK_C_RESOLVE_PROVIDER` and
+    `YUKIIHOOK_C_RESOLVE_ALLOW_CLONE_SUFFIX` are rejected with
+    `YUKIIHOOK_C_INVALID_ARGUMENT`.
   - `yukiihook_c_resolve_address` (`yukiihook::resolve_address`): Enhanced
     `dladdr` replacement with PAC stripping, private-module support, and exact
     `[sym, sym + size)` > exact-start > bounded-preceding symbol scoring.

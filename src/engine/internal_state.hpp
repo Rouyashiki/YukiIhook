@@ -32,7 +32,7 @@
 #include "internal/raw_sys.hpp"
 #include "internal/recorder.hpp"
 #include "internal/sig_guard.hpp"
-#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
+#if YUKIIHOOK_ENABLE_SYMBOL_RESOLVER
 #include "internal/sym_cache.hpp"
 #endif
 #include "internal/symbol_hook.hpp"

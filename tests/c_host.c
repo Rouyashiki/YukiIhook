@@ -269,6 +269,26 @@ static int find_libc_phdr_cb(struct dl_phdr_info* info, size_t size, void* data)
   return 0;
 }
 
+typedef struct {
+  int found_strlen;
+  uintptr_t load_bias;
+  size_t count;
+  int stop_after_one;
+} CHostEnumState;
+
+static int visit_image_sym_cb(const yukiihook_c_symbol_info* info, const char* sym_name,
+                              const char* sym_version, void* user_data) {
+  (void)sym_version;
+  CHostEnumState* st = (CHostEnumState*)user_data;
+  if (info == NULL || sym_name == NULL || st == NULL) return 1;
+  ++st->count;
+  if (strcmp(sym_name, "strlen") == 0) {
+    TEST_CHECK(info->address != NULL && info->load_bias == st->load_bias);
+    st->found_strlen = 1;
+  }
+  return st->stop_after_one ? 1 : 0;
+}
+
 static void test_resolve_image_symbol_c(void) {
   CHostImageLookup lookup;
   memset(&lookup, 0, sizeof(lookup));
@@ -303,6 +323,46 @@ static void test_resolve_image_symbol_c(void) {
     TEST_CHECK(yukiihook_c_resolve_image_symbol(&lookup.view, "strlen", NULL,
                                                 YUKIIHOOK_C_RESOLVE_ALLOW_CLONE_SUFFIX,
                                                 &sym_info) == YUKIIHOOK_C_FEATURE_DISABLED);
+  }
+
+  CHostEnumState enum_st;
+  memset(&enum_st, 0, sizeof(enum_st));
+  enum_st.load_bias = lookup.view.load_bias;
+  TEST_CHECK(yukiihook_c_enumerate_image_symbols(NULL, 0U, visit_image_sym_cb, &enum_st) ==
+             YUKIIHOOK_C_NULL_POINTER);
+  TEST_CHECK(yukiihook_c_enumerate_image_symbols(&lookup.view, 0U, NULL, &enum_st) ==
+             YUKIIHOOK_C_NULL_POINTER);
+  TEST_CHECK(yukiihook_c_enumerate_image_symbols(&lookup.view, YUKIIHOOK_C_RESOLVE_PROVIDER,
+                                                 visit_image_sym_cb,
+                                                 &enum_st) == YUKIIHOOK_C_INVALID_ARGUMENT);
+  TEST_CHECK(yukiihook_c_enumerate_image_symbols(
+                 &lookup.view, YUKIIHOOK_C_RESOLVE_ALLOW_CLONE_SUFFIX, visit_image_sym_cb,
+                 &enum_st) == YUKIIHOOK_C_INVALID_ARGUMENT);
+  TEST_CHECK(yukiihook_c_enumerate_image_symbols(
+                 &lookup.view, YUKIIHOOK_C_RESOLVE_DYNSYM | YUKIIHOOK_C_RESOLVE_NO_CACHE,
+                 visit_image_sym_cb, &enum_st) == YUKIIHOOK_C_SUCCESS);
+  TEST_CHECK(enum_st.found_strlen == 1 && enum_st.count >= 1U);
+
+  enum_st.count = 0U;
+  enum_st.found_strlen = 0;
+  enum_st.stop_after_one = 1;
+  TEST_CHECK(yukiihook_c_enumerate_image_symbols(
+                 &lookup.view, YUKIIHOOK_C_RESOLVE_DYNSYM | YUKIIHOOK_C_RESOLVE_NO_CACHE,
+                 visit_image_sym_cb, &enum_st) == YUKIIHOOK_C_SUCCESS);
+  TEST_CHECK(enum_st.count == 1U);
+
+  yukiihook_c_image_view closing_view = lookup.view;
+  closing_view.flags |= YUKIIHOOK_C_IMAGE_FLAG_CLOSING;
+  enum_st.count = 0U;
+  enum_st.stop_after_one = 0;
+  TEST_CHECK(yukiihook_c_enumerate_image_symbols(&closing_view, YUKIIHOOK_C_RESOLVE_DYNSYM,
+                                                 visit_image_sym_cb,
+                                                 &enum_st) == YUKIIHOOK_C_NOT_FOUND);
+  TEST_CHECK(enum_st.count == 0U);
+  if (!yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_SYMBOL_RESOLVER)) {
+    TEST_CHECK(yukiihook_c_enumerate_image_symbols(&lookup.view, YUKIIHOOK_C_RESOLVE_SYMTAB,
+                                                   visit_image_sym_cb,
+                                                   &enum_st) == YUKIIHOOK_C_FEATURE_DISABLED);
   }
 }
 #endif

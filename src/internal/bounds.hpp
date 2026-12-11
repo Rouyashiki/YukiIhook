@@ -186,6 +186,9 @@ void sanitize_after_fork_child() noexcept;
 [[nodiscard]] size_t gnu_hash_sym_count(const VmaRange* vmas, size_t vma_count,
                                         uintptr_t gnu_hash_addr) noexcept;
 #if defined(__aarch64__) && !YUKIIHOOK_ENABLE_SIG_GUARD
+[[nodiscard]] bool readable_mapping_without_mte_range(uintptr_t address, uintptr_t* begin_out,
+                                                      uintptr_t* end_out,
+                                                      bool* non_mte_readable_out) noexcept;
 [[nodiscard]] bool readable_mapping_without_mte(uintptr_t address) noexcept;
 #endif
 [[nodiscard]] bool exec_addr_readable(uintptr_t address, size_t size = 4U) noexcept;
@@ -209,11 +212,10 @@ void parse_fde_bounds(const VmaRange* vmas, size_t vma_count, uintptr_t fde_addr
                                           uintptr_t raw_hash = 0U,
                                           uintptr_t raw_gnu_hash = 0U) noexcept;
 [[nodiscard]] size_t bound_hashless_dynsym_count(const VmaRange* vmas, size_t vma_count,
-                                                 const ElfW(Dyn) * dyn, size_t dyn_count,
-                                                 bool dyn_relocated, uintptr_t load_bias,
-                                                 uintptr_t dyn_addr, uintptr_t symtab_addr,
-                                                 size_t syment, size_t str_limit,
-                                                 size_t max_vma_syms) noexcept;
+                                                 size_t dyn_count, bool dyn_relocated,
+                                                 uintptr_t load_bias, uintptr_t dyn_addr,
+                                                 uintptr_t symtab_addr, size_t syment,
+                                                 size_t str_limit, size_t max_vma_syms) noexcept;
 
 #if defined(__aarch64__)
 [[nodiscard]] bool parse_phdrs_bti_property(uintptr_t load_bias, const ElfW(Phdr) * phdrs,

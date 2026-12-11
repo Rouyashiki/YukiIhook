@@ -112,6 +112,7 @@ endif()
 function(_yukiihook_profile_defaults _profile _prefix)
     if(_profile STREQUAL "FULL")
         set(${_prefix}_symbol_hook ON PARENT_SCOPE)
+        set(${_prefix}_symbol_resolver ON PARENT_SCOPE)
         set(${_prefix}_debugdata_xz ON PARENT_SCOPE)
         set(${_prefix}_backtracer ON PARENT_SCOPE)
         set(${_prefix}_pattern_scan ON PARENT_SCOPE)
@@ -124,6 +125,7 @@ function(_yukiihook_profile_defaults _profile _prefix)
         set(${_prefix}_dwarf_shadow_unwind ON PARENT_SCOPE)
     elseif(_profile STREQUAL "CORE")
         set(${_prefix}_symbol_hook ON PARENT_SCOPE)
+        set(${_prefix}_symbol_resolver ON PARENT_SCOPE)
         set(${_prefix}_debugdata_xz OFF PARENT_SCOPE)
         set(${_prefix}_backtracer OFF PARENT_SCOPE)
         set(${_prefix}_pattern_scan OFF PARENT_SCOPE)
@@ -136,6 +138,7 @@ function(_yukiihook_profile_defaults _profile _prefix)
         set(${_prefix}_dwarf_shadow_unwind ON PARENT_SCOPE)
     else()
         set(${_prefix}_symbol_hook OFF PARENT_SCOPE)
+        set(${_prefix}_symbol_resolver OFF PARENT_SCOPE)
         set(${_prefix}_debugdata_xz OFF PARENT_SCOPE)
         set(${_prefix}_backtracer OFF PARENT_SCOPE)
         set(${_prefix}_pattern_scan OFF PARENT_SCOPE)
@@ -152,7 +155,8 @@ endfunction()
 _yukiihook_profile_defaults("${YUKIIHOOK_PROFILE}" _yh_def)
 
 set(_yh_feature_specs
-    "YUKIIHOOK_ENABLE_SYMBOL_HOOK:symbol_hook:Enable ELF symbol resolution and deferred linker monitoring"
+    "YUKIIHOOK_ENABLE_SYMBOL_HOOK:symbol_hook:Enable deferred linker monitoring and symbol hooks"
+    "YUKIIHOOK_ENABLE_SYMBOL_RESOLVER:symbol_resolver:Enable read-only ELF symbol resolution, enumeration, and address introspection"
     "YUKIIHOOK_ENABLE_DEBUGDATA_XZ:debugdata_xz:Enable .gnu_debugdata XZ/LZMA2 decompression"
     "YUKIIHOOK_ENABLE_BACKTRACER:backtracer:Enable shadow-stack and trampoline-aware backtracer"
     "YUKIIHOOK_ENABLE_PATTERN_SCAN:pattern_scan:Enable SIMD binary pattern scanner and instruction target decoder"
@@ -169,20 +173,23 @@ foreach(_yh_pair IN LISTS _yh_feature_specs)
     list(GET _yh_parts 0 _yh_opt)
     list(GET _yh_parts 1 _yh_key)
     list(GET _yh_parts 2 _yh_doc)
-    if(NOT DEFINED _YUKIIHOOK_LAST_PROFILE)
-        if(DEFINED CACHE{${_yh_opt}})
-            set(_YUKIIHOOK_USER_SET_${_yh_opt} ON CACHE INTERNAL "User explicitly configured ${_yh_opt}")
-        else()
-            set(_YUKIIHOOK_USER_SET_${_yh_opt} OFF CACHE INTERNAL "User explicitly configured ${_yh_opt}")
-        endif()
-    elseif(DEFINED CACHE{${_yh_opt}})
+    if(NOT DEFINED CACHE{${_yh_opt}})
+        # Removing just this option with -U also restores profile tracking.
+        set(_YUKIIHOOK_USER_SET_${_yh_opt} OFF CACHE INTERNAL "User explicitly configured ${_yh_opt}")
+    elseif(NOT DEFINED _YUKIIHOOK_LAST_PROFILE)
+        set(_YUKIIHOOK_USER_SET_${_yh_opt} ON CACHE INTERNAL "User explicitly configured ${_yh_opt}")
+    else()
         get_property(_yh_opt_type CACHE ${_yh_opt} PROPERTY TYPE)
+        # A typed -D can repeat the old default while switching profiles.
+        # Only the command-line marker counts. Option descriptions can change on upgrade.
+        get_property(_yh_opt_help CACHE ${_yh_opt} PROPERTY HELPSTRING)
         if(${_yh_opt})
             set(_yh_cur_norm ON)
         else()
             set(_yh_cur_norm OFF)
         endif()
         if("${_yh_opt_type}" STREQUAL "UNINITIALIZED" OR
+           "${_yh_opt_help}" STREQUAL "No help, variable specified on the command line." OR
            (DEFINED _YUKIIHOOK_LAST_VAL_${_yh_opt} AND NOT "${_yh_cur_norm}" STREQUAL "${_YUKIIHOOK_LAST_VAL_${_yh_opt}}"))
             set(_YUKIIHOOK_USER_SET_${_yh_opt} ON CACHE INTERNAL "User explicitly configured ${_yh_opt}")
         endif()
@@ -195,7 +202,8 @@ foreach(_yh_pair IN LISTS _yh_feature_specs)
 endforeach()
 set(_YUKIIHOOK_LAST_PROFILE "${YUKIIHOOK_PROFILE}" CACHE INTERNAL "Last configured YukiIhook profile")
 
-option(YUKIIHOOK_ENABLE_SYMBOL_HOOK "Enable ELF symbol resolution and deferred linker monitoring" ${_yh_def_symbol_hook})
+option(YUKIIHOOK_ENABLE_SYMBOL_HOOK "Enable deferred linker monitoring and symbol hooks" ${_yh_def_symbol_hook})
+option(YUKIIHOOK_ENABLE_SYMBOL_RESOLVER "Enable read-only ELF symbol resolution, enumeration, and address introspection" ${_yh_def_symbol_resolver})
 option(YUKIIHOOK_ENABLE_DEBUGDATA_XZ "Enable .gnu_debugdata XZ/LZMA2 decompression" ${_yh_def_debugdata_xz})
 option(YUKIIHOOK_ENABLE_BACKTRACER "Enable shadow-stack and trampoline-aware backtracer" ${_yh_def_backtracer})
 option(YUKIIHOOK_ENABLE_PATTERN_SCAN "Enable SIMD binary pattern scanner and instruction target decoder" ${_yh_def_pattern_scan})
@@ -222,6 +230,18 @@ foreach(_yh_pair IN LISTS _yh_feature_specs)
         set(_YUKIIHOOK_LAST_VAL_${_yh_opt} OFF CACHE INTERNAL "Last effective value of ${_yh_opt}")
     endif()
 endforeach()
+
+# Apply parent overrides only after recording the user's options and profile defaults.
+# Keep them local to this directory so a later configure can inherit those values again.
+if(NOT PROJECT_IS_TOP_LEVEL)
+    set(_yh_parent_features SYMBOL_RESOLVER DEBUGDATA_XZ)
+    set_property(DIRECTORY PROPERTY YUKIIHOOK_PARENT_OVERRIDES ${_yh_parent_features})
+    foreach(_yh_feature IN LISTS _yh_parent_features)
+        if(DEFINED _YUKIIHOOK_PARENT_ENABLE_${_yh_feature})
+            set(YUKIIHOOK_ENABLE_${_yh_feature} "${_YUKIIHOOK_PARENT_ENABLE_${_yh_feature}}")
+        endif()
+    endforeach()
+endif()
 
 include(cmake/YukiIhookSources.cmake)
 add_subdirectory(src)

@@ -80,8 +80,9 @@ inline constexpr uint32_t kAllResolveSourcesMask =
     YUKIIHOOK_C_RESOLVE_DYNSYM | YUKIIHOOK_C_RESOLVE_SYMTAB | YUKIIHOOK_C_RESOLVE_DEBUGDATA |
     YUKIIHOOK_C_RESOLVE_PROVIDER;
 
-inline constexpr uint32_t kAllKnownResolveFlags =
-    YUKIIHOOK_C_RESOLVE_DEFAULT | YUKIIHOOK_C_RESOLVE_ALLOW_CLONE_SUFFIX;
+inline constexpr uint32_t kAllKnownResolveFlags = YUKIIHOOK_C_RESOLVE_DEFAULT |
+                                                  YUKIIHOOK_C_RESOLVE_ALLOW_CLONE_SUFFIX |
+                                                  YUKIIHOOK_C_RESOLVE_NO_CACHE;
 
 [[nodiscard]] bool match_dso_name(const char* actual_name, const char* want) noexcept;
 [[nodiscard]] bool resolve_dynsym_in_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs,
@@ -89,11 +90,19 @@ inline constexpr uint32_t kAllKnownResolveFlags =
                                            const char* sym_name, const char* sym_version,
                                            uint32_t flags, ResolvedSymbol* out,
                                            bool include_objects = false) noexcept;
+void enumerate_dynsym_in_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size_t phnum,
+                               uint64_t instance_token, const char* image_name, uint32_t flags,
+                               yukiihook_c_symbol_visit_fn visitor, void* user_data,
+                               bool* stopped_out = nullptr) noexcept;
 [[nodiscard]] bool resolve_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs,
                                            size_t phnum, const char* image_name,
                                            const char* sym_name, const char* sym_version,
                                            uint32_t flags, ResolvedSymbol* out,
                                            bool include_objects = false) noexcept;
+void enumerate_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size_t phnum,
+                               uint64_t instance_token, const char* image_name, uint32_t flags,
+                               yukiihook_c_symbol_visit_fn visitor, void* user_data,
+                               bool* stopped_out = nullptr) noexcept;
 [[nodiscard]] int32_t resolve_symbol_global(const char* lib_name, const char* sym_name,
                                             const char* sym_version, uint32_t flags,
                                             ResolvedSymbol* out,

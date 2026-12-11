@@ -160,7 +160,8 @@ void append_symtab_entries_raw(const uint8_t* sym_bytes, size_t sym_count, const
     if (st->count() >= kMaxCachedSymsPerElf || st->str_buf.len >= kMaxCachedStrBytes) break;
     ElfW(Sym) sym{};
     memcpy(&sym, sym_bytes + (i * sizeof(ElfW(Sym))), sizeof(sym));
-    if (!is_enumerable_sym(sym.st_info) || sym.st_shndx == SHN_UNDEF || sym.st_value == 0 ||
+    if (!is_enumerable_sym(sym.st_info) || sym.st_shndx == SHN_UNDEF ||
+        (sym.st_shndx != SHN_ABS && sym.st_shndx >= SHN_LORESERVE) || sym.st_value == 0 ||
         sym.st_name >= str_size || !object_has_runtime_address(sym, sections, section_count)) {
       continue;
     }

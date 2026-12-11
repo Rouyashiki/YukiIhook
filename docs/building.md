@@ -7,6 +7,9 @@ YukiIhook uses CMake 3.22+ and targets C++17 (`CXX_EXTENSIONS OFF`).
 | Option | Default | Description |
 | --- | --- | --- |
 | `YUKIIHOOK_LIBRARY_TYPE` | `SHARED` | `SHARED` or `STATIC` library artifact |
+| `YUKIIHOOK_PROFILE` | `FULL` | Feature profile preset (`FULL`, `CORE`, or `LITE`) |
+| `YUKIIHOOK_ENABLE_SYMBOL_RESOLVER` | Profile-dependent | Read-only symbol resolver/enumeration (`FULL`/`CORE`: `ON`, `LITE`: `OFF`; forced `ON` when `YUKIIHOOK_ENABLE_SYMBOL_HOOK=ON`) |
+| `YUKIIHOOK_ENABLE_DEBUGDATA_XZ` | Profile-dependent | Built-in XZ decompressor for `.gnu_debugdata` (`FULL`: `ON`, `CORE`/`LITE`: `OFF`; requires `YUKIIHOOK_ENABLE_SYMBOL_RESOLVER=ON`) |
 | `YUKIIHOOK_RELEASE_OPTIMIZATION` | `Oz` | Release optimization (`Oz`, `O2`, `O3`; GCC falls back from `Oz` to `Os`) |
 | `YUKIIHOOK_ENABLE_SIG_GUARD` | `ON` | Enable `SIGSEGV`/`SIGBUS`/`SIGILL` handlers (`OFF` uses passive `process_vm_readv` probes) |
 | `YUKIIHOOK_ENABLE_PTHREAD_TSD` | `ON` | Enable `pthread_key_t` secondary fast-slot validation (`OFF` relies solely on hardware TP + `starttime`) |

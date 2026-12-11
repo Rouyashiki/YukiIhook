@@ -824,7 +824,7 @@ size_t encode_xz_uncompressed(const uint8_t* payload, size_t payload_len, uint8_
 }
 #endif
 
-#if YUKIIHOOK_ENABLE_SYMBOL_HOOK && YUKIIHOOK_ENABLE_DEBUGDATA_XZ
+#if YUKIIHOOK_ENABLE_SYMBOL_RESOLVER && YUKIIHOOK_ENABLE_DEBUGDATA_XZ
 struct SynthSymSpec {
   const char* name;
   uint64_t value;
@@ -976,7 +976,7 @@ void test_xz_sym_cache_elf_and_bounds() {
   TEST_CHECK(bcj_buf[1] == 0x10U && bcj_buf[7] == 0x11U);
 #endif
 
-#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
+#if YUKIIHOOK_ENABLE_SYMBOL_RESOLVER
 #ifdef __NR_memfd_create
   const int mfd = static_cast<int>(syscall(__NR_memfd_create, "yukiihook_zip_test", 1U));
   if (mfd >= 0) {
@@ -1121,6 +1121,82 @@ void test_xz_sym_cache_elf_and_bounds() {
   TEST_CHECK(lookup("dbg_only_fn", YUKIIHOOK_C_RESOLVE_DEBUGDATA));
   TEST_CHECK(!lookup("data_crossing_load_end", YUKIIHOOK_C_RESOLVE_SYMTAB));
   TEST_CHECK(!lookup("dbg_outside_load", YUKIIHOOK_C_RESOLVE_DEBUGDATA));
+  flush_all_cached_elfs();
+  size_t cache_maps_before = 0U;
+  enumerate_cached_mappings(
+      [&cache_maps_before](const yukiihook::arena::OwnedMappingSnapshot&) { ++cache_maps_before; });
+  TEST_CHECK(cache_maps_before == 0U);
+  yukiihook_c_image_view synth_view{};
+  synth_view.struct_size = sizeof(synth_view);
+  synth_view.load_bias = bias;
+  synth_view.program_headers = phdr;
+  synth_view.program_header_count = 1U;
+  synth_view.name = tmp_path;
+  struct EnumSynthState {
+    bool seen_dbg = false;
+    bool seen_alpha = false;
+    bool seen_data = false;
+    bool seen_bad = false;
+    size_t total = 0U;
+  } enum_synth{};
+  const uint32_t synth_flags = YUKIIHOOK_C_RESOLVE_DYNSYM | YUKIIHOOK_C_RESOLVE_SYMTAB |
+                               YUKIIHOOK_C_RESOLVE_DEBUGDATA | YUKIIHOOK_C_RESOLVE_NO_CACHE;
+  TEST_CHECK(
+      yukiihook::enumerate_image_symbols(
+          synth_view,
+          [&](const yukiihook_c_symbol_info& sym_info, const char* name, const char*) noexcept {
+            ++enum_synth.total;
+            if (name != nullptr) {
+              if (std::strcmp(name, "dbg_only_fn") == 0) {
+                enum_synth.seen_dbg =
+                    reinterpret_cast<uintptr_t>(sym_info.address) == (bias + 0x180U);
+              } else if (std::strcmp(name, "alpha.__uniq.42") == 0) {
+                enum_synth.seen_alpha =
+                    reinterpret_cast<uintptr_t>(sym_info.address) == (bias + 0x100U);
+              } else if (std::strcmp(name, "data_value") == 0) {
+                enum_synth.seen_data = true;
+              } else if (std::strcmp(name, "data_crossing_load_end") == 0 ||
+                         std::strcmp(name, "dbg_outside_load") == 0 ||
+                         std::strcmp(name, "metadata") == 0 ||
+                         std::strcmp(name, "dbg_metadata") == 0) {
+                enum_synth.seen_bad = true;
+              }
+            }
+            return true;
+          },
+          synth_flags) == yukiihook::Error::kSuccess);
+  TEST_CHECK(enum_synth.seen_dbg && enum_synth.seen_alpha && enum_synth.seen_data == expect_plain &&
+             !enum_synth.seen_bad && enum_synth.total >= 2U);
+  size_t cache_maps_after = 0U;
+  enumerate_cached_mappings(
+      [&cache_maps_after](const yukiihook::arena::OwnedMappingSnapshot&) { ++cache_maps_after; });
+  TEST_CHECK(cache_maps_after == 0U);
+  enum_synth.total = 0U;
+  TEST_CHECK(yukiihook::enumerate_image_symbols(
+                 synth_view,
+                 [&](const yukiihook_c_symbol_info&, const char*, const char*) noexcept {
+                   ++enum_synth.total;
+                   return false;
+                 },
+                 synth_flags) == yukiihook::Error::kSuccess);
+  TEST_CHECK(enum_synth.total == 1U);
+  yukiihook_c_image_view closed_synth = synth_view;
+  closed_synth.flags |= YUKIIHOOK_C_IMAGE_FLAG_CLOSING;
+  TEST_CHECK(
+      yukiihook::enumerate_image_symbols(
+          closed_synth,
+          [](const yukiihook_c_symbol_info&, const char*, const char*) noexcept { return true; },
+          synth_flags) == yukiihook::Error::kNotFound);
+  TEST_CHECK(
+      yukiihook::enumerate_image_symbols(
+          synth_view,
+          [](const yukiihook_c_symbol_info&, const char*, const char*) noexcept { return true; },
+          YUKIIHOOK_C_RESOLVE_ALLOW_CLONE_SUFFIX) == yukiihook::Error::kInvalidArgument);
+  TEST_CHECK(
+      yukiihook::enumerate_image_symbols(
+          synth_view,
+          [](const yukiihook_c_symbol_info&, const char*, const char*) noexcept { return true; },
+          YUKIIHOOK_C_RESOLVE_PROVIDER) == yukiihook::Error::kInvalidArgument);
   // With no loader registration, the maps fallback must own its headers
   // across visitor calls. Revoke the source mapping during cached enumeration.
   struct Visit {
@@ -1147,7 +1223,7 @@ void test_xz_sym_cache_elf_and_bounds() {
       yukiihook::alloc_detail::is_immortal_system_elf("/system/lib64/libc.so", 0U, nullptr, 0U) &&
       !yukiihook::alloc_detail::is_immortal_system_elf("/system/lib64/libc.so (deleted)", 0U,
                                                        nullptr, 0U));
-#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
+#if YUKIIHOOK_ENABLE_SYMBOL_RESOLVER
   {
     yukiihook::elf_sym::detail::SymDedupTable dedup;
     for (size_t i = 1U; i <= 70000U; ++i)
@@ -1178,7 +1254,7 @@ void test_xz_sym_cache_elf_and_bounds() {
              b_post_bti.symbol_size == 24U);
 #endif
 
-#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
+#if YUKIIHOOK_ENABLE_SYMBOL_RESOLVER
   uintptr_t probe_addr = (reinterpret_cast<uintptr_t>(&lsda_noexcept_fn) & ~uintptr_t{1}) + 2U;
 #if defined(__aarch64__)
   probe_addr = (probe_addr & 0x00ffffffffffffffULL) | (uintptr_t{0x3aU} << 56U);
@@ -1189,7 +1265,9 @@ void test_xz_sym_cache_elf_and_bounds() {
                                                         YUKIIHOOK_C_RESOLVE_DEFAULT,
                                                         &addr_info) == YUKIIHOOK_C_SUCCESS &&
              addr_info.symbol_offset == 2U);
+#endif
 
+#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
   for (uint32_t api : {24U, 28U, 30U}) {
     yukiihook::detail::set_android_api_level_override_for_test(api);
     yukiihook_c_linker_monitor_shutdown();
@@ -2158,6 +2236,50 @@ void test_userspace_discard_cow_and_image_sym() {
   TEST_CHECK(
       yukiihook::resolve_image_symbol(closing_view, "yukiihook_test_file_backed_add").error ==
       yukiihook::Error::kNotFound);
+
+  bool enum_found_fn = false;
+  bool enum_found_obj = false;
+  size_t enum_count = 0U;
+  TEST_CHECK(
+      yukiihook::enumerate_image_symbols(
+          view,
+          [&](const yukiihook_c_symbol_info& info, const char* name, const char*) noexcept {
+            ++enum_count;
+            if (name != nullptr && std::strcmp(name, "yukiihook_test_file_backed_add") == 0 &&
+                (reinterpret_cast<uintptr_t>(info.address) & ~uintptr_t{1}) == target_addr) {
+              enum_found_fn = true;
+            }
+            if (name != nullptr && std::strcmp(name, "yukiihook_test_exported_data") == 0 &&
+                info.sym_type == STT_OBJECT && info.address != nullptr) {
+              enum_found_obj = true;
+            }
+            return true;
+          },
+          YUKIIHOOK_C_RESOLVE_DYNSYM | YUKIIHOOK_C_RESOLVE_NO_CACHE) == yukiihook::Error::kSuccess);
+  TEST_CHECK(enum_found_fn && enum_found_obj && enum_count >= 2U);
+  size_t stop_count = 0U;
+  TEST_CHECK(yukiihook::enumerate_image_symbols(
+                 view,
+                 [&](const yukiihook_c_symbol_info&, const char*, const char*) noexcept {
+                   ++stop_count;
+                   return false;
+                 },
+                 YUKIIHOOK_C_RESOLVE_DYNSYM | YUKIIHOOK_C_RESOLVE_NO_CACHE) ==
+             yukiihook::Error::kSuccess);
+  TEST_CHECK(stop_count == 1U);
+  TEST_CHECK(
+      yukiihook::enumerate_image_symbols(
+          closing_view,
+          [](const yukiihook_c_symbol_info&, const char*, const char*) noexcept { return true; },
+          YUKIIHOOK_C_RESOLVE_DYNSYM | YUKIIHOOK_C_RESOLVE_NO_CACHE) ==
+      yukiihook::Error::kNotFound);
+#if !YUKIIHOOK_ENABLE_SYMBOL_RESOLVER
+  TEST_CHECK(
+      yukiihook::enumerate_image_symbols(
+          view,
+          [](const yukiihook_c_symbol_info&, const char*, const char*) noexcept { return true; },
+          YUKIIHOOK_C_RESOLVE_SYMTAB) == yukiihook::Error::kFeatureDisabled);
+#endif
 
   // Exercise yukiihook_c_userspace_discard_cow on a real file-backed executable page in children.
   const size_t ps = yukiihook::raw_sys::page_size();

@@ -570,6 +570,13 @@ std::atomic<int> g_pauth_lr_cached{-1};
 }
 #endif
 
+template <typename T>
+[[nodiscard]] inline T read_unaligned(uintptr_t addr) noexcept {
+  T value{};
+  memcpy(&value, reinterpret_cast<const void*>(addr), sizeof(value));
+  return value;
+}
+
 #if !defined(__ANDROID__)
 [[nodiscard]] bool valid_dynsym0_and_strtab0(const VmaRange* vmas, size_t vma_count,
                                              uintptr_t cand_symtab,
@@ -603,7 +610,7 @@ void scan_file_symtab(const ParsedVma& target_vma, uintptr_t elf_base, uint64_t 
   const size_t ps = raw_sys::page_size();
   if (ps == 0U || (elf_file_offset % ps) != 0ULL) return;
 
-#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
+#if YUKIIHOOK_ENABLE_SYMBOL_RESOLVER
   sym_cache::ScopedBlobRef cached =
       sym_cache::acquire_cached_elf(target_vma.path, elf_file_offset, true, true, target_vma.inode,
                                     target_vma.dev_major, target_vma.dev_minor);
@@ -672,7 +679,7 @@ void scan_file_symtab(const ParsedVma& target_vma, uintptr_t elf_base, uint64_t 
     bias = elf_base - aligned_min;
     have_bias = true;
   }
-#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
+#if YUKIIHOOK_ENABLE_SYMBOL_RESOLVER
   if (have_bias && cached) {
     (void)raw_sys::sys_close(fd);
     sym_cache::query_bounds_in_blob(*cached, bias, target_addr, exact_size, next_gap,
@@ -956,11 +963,12 @@ void scan_loaded_phdrs(const VmaRange* vmas, size_t vma_count, uintptr_t load_bi
       uintptr_t raw_gnu_hash = 0;
       size_t strsz = 0;
       size_t syment = sizeof(ElfW(Sym));
-      const auto* dyn = reinterpret_cast<const ElfW(Dyn)*>(dyn_addr);
       const size_t dyn_count = dyn_bytes / sizeof(ElfW(Dyn));
-      for (size_t i = 0; i != dyn_count && dyn[i].d_tag != DT_NULL; ++i) {
-        const uintptr_t val = static_cast<uintptr_t>(dyn[i].d_un.d_ptr);
-        switch (dyn[i].d_tag) {
+      for (size_t i = 0; i != dyn_count; ++i) {
+        const auto d = read_unaligned<ElfW(Dyn)>(dyn_addr + (i * sizeof(ElfW(Dyn))));
+        if (d.d_tag == DT_NULL) break;
+        const uintptr_t val = static_cast<uintptr_t>(d.d_un.d_ptr);
+        switch (d.d_tag) {
           case DT_SYMTAB:
             raw_symtab = val;
             break;
@@ -968,10 +976,10 @@ void scan_loaded_phdrs(const VmaRange* vmas, size_t vma_count, uintptr_t load_bi
             raw_strtab = val;
             break;
           case DT_STRSZ:
-            strsz = static_cast<size_t>(dyn[i].d_un.d_val);
+            strsz = static_cast<size_t>(d.d_un.d_val);
             break;
           case DT_SYMENT:
-            syment = static_cast<size_t>(dyn[i].d_un.d_val);
+            syment = static_cast<size_t>(d.d_un.d_val);
             break;
           case DT_HASH:
             raw_hash = val;
@@ -1009,15 +1017,14 @@ void scan_loaded_phdrs(const VmaRange* vmas, size_t vma_count, uintptr_t load_bi
           sym_count = gnu_hash_sym_count(vmas, vma_count, gnu_hash_addr);
         }
         if (sym_count == 0U && vma_sym_tail >= syment) {
-          sym_count = bound_hashless_dynsym_count(vmas, vma_count, dyn, dyn_count, dyn_relocated,
+          sym_count = bound_hashless_dynsym_count(vmas, vma_count, dyn_count, dyn_relocated,
                                                   load_bias, dyn_addr, symtab_addr, syment,
                                                   str_limit, vma_sym_tail / syment);
         }
         if (sym_count != 0U && vma_sym_tail >= syment) {
           sym_count = std::min(sym_count, vma_sym_tail / syment);
-          const auto* syms = reinterpret_cast<const ElfW(Sym)*>(symtab_addr);
           for (size_t i = 0; i != sym_count; ++i) {
-            const ElfW(Sym) & sym = syms[i];
+            const auto sym = read_unaligned<ElfW(Sym)>(symtab_addr + (i * sizeof(ElfW(Sym))));
             if (!is_code_sym_type(sym.st_info) || sym.st_shndx == SHN_UNDEF ||
                 sym.st_shndx == SHN_ABS || sym.st_value == 0) {
               continue;
@@ -1070,6 +1077,7 @@ void scan_loaded_phdrs(const VmaRange* vmas, size_t vma_count, uintptr_t load_bi
         if (phdrs[i].p_type == PT_LOAD && (phdrs[i].p_flags & PF_R) != 0U &&
             phdrs[i].p_memsz != 0U) {
           const uintptr_t b = prov_view.load_bias + static_cast<uintptr_t>(phdrs[i].p_vaddr);
+          if (b == 0U || phdrs[i].p_memsz > UINTPTR_MAX - b) continue;
           const uintptr_t e = b + static_cast<uintptr_t>(phdrs[i].p_memsz);
           if (b < e) segs[seg_count++] = {b, e};
         }
@@ -1121,6 +1129,7 @@ void scan_loaded_phdrs(const VmaRange* vmas, size_t vma_count, uintptr_t load_bi
       for (unsigned i = 0U; i != eh->e_phnum; ++i) {
         if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0U) continue;
         const uintptr_t sb = lb + phdrs[i].p_vaddr;
+        if (sb == 0U || phdrs[i].p_memsz > UINTPTR_MAX - sb) continue;
         const uintptr_t se = sb + phdrs[i].p_memsz;
         if (sb < se && target >= sb && target < se) {
           covers = true;
@@ -1149,6 +1158,7 @@ void scan_loaded_phdrs(const VmaRange* vmas, size_t vma_count, uintptr_t load_bi
     for (unsigned i = 0U; i != eh->e_phnum && seg_count < 16U; ++i) {
       if (phdrs[i].p_type == PT_LOAD && (phdrs[i].p_flags & PF_R) != 0U && phdrs[i].p_memsz != 0U) {
         const uintptr_t sb = lb + phdrs[i].p_vaddr;
+        if (sb == 0U || phdrs[i].p_memsz > UINTPTR_MAX - sb) continue;
         const uintptr_t se = sb + phdrs[i].p_memsz;
         if (sb < se) segs[seg_count++] = {sb, se};
       }
@@ -1160,11 +1170,15 @@ void scan_loaded_phdrs(const VmaRange* vmas, size_t vma_count, uintptr_t load_bi
 }
 
 [[nodiscard]] bool query_smaps_flag(uintptr_t target, const char (&flag)[3], bool* present,
-                                    bool require_readable = false) noexcept {
+                                    bool require_readable = false,
+                                    uintptr_t* vma_start_out = nullptr,
+                                    uintptr_t* vma_end_out = nullptr) noexcept {
   RawProcReader reader("/proc/self/smaps");
   if (!reader.valid()) return false;
   char line[1536];
   bool in_vma = false;
+  uintptr_t cur_start = 0U;
+  uintptr_t cur_end = 0U;
   while (reader.next_line(line, sizeof(line))) {
     uintptr_t start = 0;
     uintptr_t end = 0;
@@ -1172,9 +1186,13 @@ void scan_loaded_phdrs(const VmaRange* vmas, size_t vma_count, uintptr_t load_bi
     if (parse_hex_range(line, &start, &end, &rest) && *rest == ' ') {
       if (in_vma) break;
       in_vma = target >= start && target < end;
-      if (in_vma && require_readable) {
-        while (*rest == ' ') ++rest;
-        if (*rest != 'r') return false;
+      if (in_vma) {
+        cur_start = start;
+        cur_end = end;
+        if (require_readable) {
+          while (*rest == ' ') ++rest;
+          if (*rest != 'r') return false;
+        }
       }
       continue;
     }
@@ -1193,6 +1211,8 @@ void scan_loaded_phdrs(const VmaRange* vmas, size_t vma_count, uintptr_t load_bi
         while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') ++p;
       }
       *present = found;
+      if (vma_start_out != nullptr) *vma_start_out = cur_start;
+      if (vma_end_out != nullptr) *vma_end_out = cur_end;
       return true;
     }
   }
@@ -1563,7 +1583,11 @@ void sanitize_after_fork_child() noexcept {
 }
 
 #if defined(__aarch64__) && !YUKIIHOOK_ENABLE_SIG_GUARD
-bool readable_mapping_without_mte(uintptr_t address) noexcept {
+bool readable_mapping_without_mte_range(uintptr_t address, uintptr_t* begin_out, uintptr_t* end_out,
+                                        bool* non_mte_readable_out) noexcept {
+  if (non_mte_readable_out != nullptr) *non_mte_readable_out = false;
+  if (begin_out != nullptr) *begin_out = 0U;
+  if (end_out != nullptr) *end_out = 0U;
   // Some user-mode emulators expose MTE in HWCAP2 but omit mt from guest smaps.
   // Absence of the flag is meaningful only after observing it on a known MTE mapping.
   static std::atomic<int> reports_mte{0};
@@ -1580,8 +1604,21 @@ bool readable_mapping_without_mte(uintptr_t address) noexcept {
     support = tagged ? 1 : -1;
     reports_mte.store(support, std::memory_order_relaxed);
   }
+  if (support <= 0) return false;
   bool tagged = false;
-  return support > 0 && query_smaps_flag(address, "mt", &tagged, true) && !tagged;
+  uintptr_t vma_begin = 0U;
+  uintptr_t vma_end = 0U;
+  if (!query_smaps_flag(address, "mt", &tagged, true, &vma_begin, &vma_end)) return false;
+  if (begin_out != nullptr) *begin_out = vma_begin;
+  if (end_out != nullptr) *end_out = vma_end;
+  if (non_mte_readable_out != nullptr) *non_mte_readable_out = !tagged;
+  return true;
+}
+
+bool readable_mapping_without_mte(uintptr_t address) noexcept {
+  bool non_mte_readable = false;
+  return readable_mapping_without_mte_range(address, nullptr, nullptr, &non_mte_readable) &&
+         non_mte_readable;
 }
 #endif
 
@@ -1638,7 +1675,7 @@ size_t gnu_hash_sym_count(const VmaRange* vmas, size_t vma_count,
     uint32_t chain_val = 0U;
     memcpy(&chain_val, reinterpret_cast<const void*>(entry_addr), sizeof(chain_val));
     if ((chain_val & 1U) != 0U) {
-      if (idx > SIZE_MAX - 1U - static_cast<size_t>(symoffset)) return 0;
+      if (idx >= SIZE_MAX - static_cast<size_t>(symoffset)) return 0;
       return static_cast<size_t>(symoffset) + idx + 1U;
     }
     ++idx;
@@ -2012,11 +2049,11 @@ bool are_dyn_ptrs_relocated(const VmaRange* vmas, size_t vma_count, uintptr_t lo
 #endif
 }
 
-size_t bound_hashless_dynsym_count(const VmaRange* vmas, size_t vma_count, const ElfW(Dyn) * dyn,
-                                   size_t dyn_count, bool dyn_relocated, uintptr_t load_bias,
-                                   uintptr_t dyn_addr, uintptr_t symtab_addr, size_t syment,
-                                   size_t str_limit, size_t max_vma_syms) noexcept {
-  if (syment == 0U || max_vma_syms == 0U) return 0U;
+size_t bound_hashless_dynsym_count(const VmaRange* vmas, size_t vma_count, size_t dyn_count,
+                                   bool dyn_relocated, uintptr_t load_bias, uintptr_t dyn_addr,
+                                   uintptr_t symtab_addr, size_t syment, size_t str_limit,
+                                   size_t max_vma_syms) noexcept {
+  if (syment == 0U || max_vma_syms == 0U || dyn_addr == 0U) return 0U;
   uintptr_t next_sec = UINTPTR_MAX;
   if (dyn_addr > symtab_addr) next_sec = dyn_addr;
   auto consider_ptr = [&](uintptr_t raw, bool may_be_unrelocated) noexcept {
@@ -2029,11 +2066,13 @@ size_t bound_hashless_dynsym_count(const VmaRange* vmas, size_t vma_count, const
     }
     if (addr > symtab_addr && addr < next_sec) next_sec = addr;
   };
-  for (size_t i = 0U; i != dyn_count && dyn[i].d_tag != DT_NULL; ++i) {
-    switch (dyn[i].d_tag) {
+  for (size_t i = 0U; i != dyn_count; ++i) {
+    const auto d = read_unaligned<ElfW(Dyn)>(dyn_addr + (i * sizeof(ElfW(Dyn))));
+    if (d.d_tag == DT_NULL) break;
+    switch (d.d_tag) {
       case DT_VERDEF:
       case DT_VERNEED:
-        consider_ptr(static_cast<uintptr_t>(dyn[i].d_un.d_ptr), true);
+        consider_ptr(static_cast<uintptr_t>(d.d_un.d_ptr), true);
         break;
       case DT_STRTAB:
       case DT_HASH:
@@ -2052,7 +2091,7 @@ size_t bound_hashless_dynsym_count(const VmaRange* vmas, size_t vma_count, const
       case DT_ANDROID_REL:
       case DT_ANDROID_RELA:
 #endif
-        consider_ptr(static_cast<uintptr_t>(dyn[i].d_un.d_ptr), false);
+        consider_ptr(static_cast<uintptr_t>(d.d_un.d_ptr), false);
         break;
       default:
         break;
@@ -2065,10 +2104,9 @@ size_t bound_hashless_dynsym_count(const VmaRange* vmas, size_t vma_count, const
     limit = std::min<size_t>(limit, 65536U);
   }
   if (str_limit != 0U && syment == sizeof(ElfW(Sym))) {
-    const auto* syms = reinterpret_cast<const ElfW(Sym)*>(symtab_addr);
     size_t bad_run = 0U;
     for (size_t idx = 1U; idx < limit; ++idx) {
-      const ElfW(Sym) & s = syms[idx];
+      const auto s = read_unaligned<ElfW(Sym)>(symtab_addr + (idx * sizeof(ElfW(Sym))));
       const uint8_t st_type = ELF32_ST_TYPE(s.st_info);
       const uint8_t st_bind = ELF32_ST_BIND(s.st_info);
       const bool plausible = s.st_name < str_limit && st_type <= 15U && st_bind <= 15U;
@@ -2297,6 +2335,7 @@ void query_target_bounds(uintptr_t target_addr, TargetBounds* out, bool allow_bl
             continue;
           }
           const uintptr_t b = prov_view.load_bias + static_cast<uintptr_t>(phdrs[i].p_vaddr);
+          if (b == 0U || phdrs[i].p_memsz > UINTPTR_MAX - b) continue;
           const uintptr_t e = b + static_cast<uintptr_t>(phdrs[i].p_memsz);
           if (b < e) seg_vmas[seg_count++] = {b, e};
         }
@@ -2360,6 +2399,7 @@ void query_target_bounds(uintptr_t target_addr, TargetBounds* out, bool allow_bl
           for (unsigned i = 0U; i != eh->e_phnum; ++i) {
             if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0U) continue;
             const uintptr_t seg_b = load_bias + static_cast<uintptr_t>(phdrs[i].p_vaddr);
+            if (seg_b == 0U || phdrs[i].p_memsz > UINTPTR_MAX - seg_b) continue;
             const uintptr_t seg_e = seg_b + static_cast<uintptr_t>(phdrs[i].p_memsz);
             if (seg_b < seg_e && target_addr >= seg_b && target_addr < seg_e) {
               covers_target = true;
@@ -2391,6 +2431,7 @@ void query_target_bounds(uintptr_t target_addr, TargetBounds* out, bool allow_bl
               continue;
             }
             const uintptr_t b = best_bias + static_cast<uintptr_t>(best_phdrs[i].p_vaddr);
+            if (b == 0U || best_phdrs[i].p_memsz > UINTPTR_MAX - b) continue;
             const uintptr_t e = b + static_cast<uintptr_t>(best_phdrs[i].p_memsz);
             if (b < e) seg_vmas[seg_count++] = {b, e};
           }

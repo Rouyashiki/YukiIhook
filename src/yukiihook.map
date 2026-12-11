@@ -23,6 +23,7 @@
     yukiihook_c_dump_records_fd;
     yukiihook_c_enable_atfork;
     yukiihook_c_end_transaction;
+    yukiihook_c_enumerate_image_symbols;
     yukiihook_c_enumerate_owned_mappings;
     yukiihook_c_enumerate_symbols;
     yukiihook_c_error_name;

@@ -311,6 +311,7 @@ struct ResolveFlags {
   static constexpr uint32_t kProvider = YUKIIHOOK_C_RESOLVE_PROVIDER;
   static constexpr uint32_t kDefault = YUKIIHOOK_C_RESOLVE_DEFAULT;
   static constexpr uint32_t kAllowCloneSuffix = YUKIIHOOK_C_RESOLVE_ALLOW_CLONE_SUFFIX;
+  static constexpr uint32_t kNoCache = YUKIIHOOK_C_RESOLVE_NO_CACHE;
 };
 
 struct ListenerFlags {
@@ -2236,6 +2237,35 @@ template <typename Fn,
   }
 #endif
   return rc;
+}
+
+[[nodiscard]] inline Error enumerate_image_symbols(
+    const ImageView& view, yukiihook_c_symbol_visit_fn visitor, void* user_data = nullptr,
+    uint32_t resolve_flags = YUKIIHOOK_C_RESOLVE_DYNSYM) noexcept {
+  return static_cast<Error>(
+      yukiihook_c_enumerate_image_symbols(&view, resolve_flags, visitor, user_data));
+}
+
+template <typename Fn,
+          std::enable_if_t<!std::is_convertible_v<std::decay_t<Fn>, yukiihook_c_symbol_visit_fn>,
+                           int> = 0>
+[[nodiscard]] inline Error enumerate_image_symbols(
+    const ImageView& view, Fn&& visitor,
+    uint32_t resolve_flags = YUKIIHOOK_C_RESOLVE_DYNSYM) noexcept {
+  static_assert(std::is_nothrow_invocable_r_v<bool, Fn&, const yukiihook_c_symbol_info&,
+                                              const char*, const char*>,
+                "enumerate_image_symbols visitor must be noexcept and return bool");
+  struct Thunk {
+    std::remove_reference_t<Fn>* fn;
+  } ctx{&visitor};
+  return static_cast<Error>(yukiihook_c_enumerate_image_symbols(
+      &view, resolve_flags,
+      [](const yukiihook_c_symbol_info* info, const char* name, const char* ver,
+         void* raw) noexcept -> int {
+        auto* c = static_cast<Thunk*>(raw);
+        return (*c->fn)(*info, name != nullptr ? name : "", ver != nullptr ? ver : "") ? 0 : 1;
+      },
+      &ctx));
 }
 
 [[nodiscard]] inline Result<AddressInfo> resolve_address(

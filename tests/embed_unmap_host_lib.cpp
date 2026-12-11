@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 #if defined(__linux__)
 #include <elf.h>
@@ -251,6 +252,52 @@ __attribute__((visibility("default"))) int yh_embed_host_exercise_and_retire(
         sym_info.address == nullptr) {
       return 109;
     }
+    struct EmbedEnumState {
+      uintptr_t load_bias = 0U;
+      bool found_strlen = false;
+    };
+    struct LibcSearch {
+      bool found_libc = false;
+    } search{};
+    yh_test_host_system_iterate_phdr(
+        [](struct dl_phdr_info* info, size_t, void* data) -> int {
+          auto* s = static_cast<LibcSearch*>(data);
+          if (s->found_libc || info == nullptr || info->dlpi_phdr == nullptr ||
+              info->dlpi_phnum == 0U) {
+            return 0;
+          }
+          yukiihook_c_image_view view{};
+          view.struct_size = sizeof(view);
+          view.flags = YUKIIHOOK_C_IMAGE_FLAG_SYSTEM;
+          view.load_bias = static_cast<uintptr_t>(info->dlpi_addr);
+          view.program_headers = info->dlpi_phdr;
+          view.program_header_count = info->dlpi_phnum;
+          view.name = info->dlpi_name;
+          EmbedEnumState st{view.load_bias, false};
+          if (yukiihook_c_enumerate_image_symbols(
+                  &view,
+                  YUKIIHOOK_C_RESOLVE_DYNSYM | YUKIIHOOK_C_RESOLVE_SYMTAB |
+                      YUKIIHOOK_C_RESOLVE_DEBUGDATA | YUKIIHOOK_C_RESOLVE_NO_CACHE,
+                  [](const yukiihook_c_symbol_info* sym, const char* name, const char*,
+                     void* arg) -> int {
+                    auto* est = static_cast<EmbedEnumState*>(arg);
+                    if (sym != nullptr && name != nullptr && std::strcmp(name, "strlen") == 0) {
+                      if (sym->address != nullptr && sym->load_bias == est->load_bias) {
+                        est->found_strlen = true;
+                      }
+                      return 1;
+                    }
+                    return 0;
+                  },
+                  &st) == YUKIIHOOK_C_SUCCESS &&
+              st.found_strlen) {
+            s->found_libc = true;
+            return 1;
+          }
+          return 0;
+        },
+        &search);
+    if (!search.found_libc) return 136;
   }
 
   if (yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_BACKTRACER) == 1) {

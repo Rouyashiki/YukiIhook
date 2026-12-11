@@ -537,7 +537,8 @@ enum yukiihook_c_resolve_flags {
   YUKIIHOOK_C_RESOLVE_EVAL_IFUNC = 1U << 3,
   YUKIIHOOK_C_RESOLVE_PROVIDER = 1U << 4,
   YUKIIHOOK_C_RESOLVE_DEFAULT = 0x1fU,
-  YUKIIHOOK_C_RESOLVE_ALLOW_CLONE_SUFFIX = 1U << 5
+  YUKIIHOOK_C_RESOLVE_ALLOW_CLONE_SUFFIX = 1U << 5,
+  YUKIIHOOK_C_RESOLVE_NO_CACHE = 1U << 6
 };
 
 typedef struct yukiihook_c_symbol_info {
@@ -637,9 +638,9 @@ yukiihook_c_resolve_symbol(const char* lib_name, const char* sym_name, const cha
 
 // Resolves an exported symbol from a caller-supplied image view.
 // Pure .dynsym lookups (flags == 0 or YUKIIHOOK_C_RESOLVE_DYNSYM [|
-// YUKIIHOOK_C_RESOLVE_EVAL_IFUNC]) operate strictly in-memory with zero disk I/O and are available
-// in all profiles including LITE. Extended flags (SYMTAB, DEBUGDATA, ALLOW_CLONE_SUFFIX) require
-// YUKIIHOOK_ENABLE_SYMBOL_HOOK.
+// YUKIIHOOK_C_RESOLVE_EVAL_IFUNC | YUKIIHOOK_C_RESOLVE_NO_CACHE]) operate strictly in-memory with
+// zero disk I/O and are available in all profiles including LITE. Extended flags (SYMTAB,
+// DEBUGDATA, ALLOW_CLONE_SUFFIX) require YUKIIHOOK_ENABLE_SYMBOL_RESOLVER.
 YUKIIHOOK_API int32_t yukiihook_c_resolve_image_symbol(
     const yukiihook_c_image_view* view, const char* sym_name, const char* sym_version,
     uint32_t flags, yukiihook_c_symbol_info* out_info) YUKIIHOOK_C_NOEXCEPT;
@@ -757,6 +758,18 @@ typedef int (*yukiihook_c_symbol_visit_fn)(const yukiihook_c_symbol_info* info,
 YUKIIHOOK_API int32_t yukiihook_c_enumerate_symbols(const char* lib_name, uint32_t resolve_flags,
                                                     yukiihook_c_symbol_visit_fn visitor,
                                                     void* user_data) YUKIIHOOK_C_NOEXCEPT;
+
+// Enumerates symbols from a caller-supplied image view.
+// Pure .dynsym enumeration (resolve_flags == 0 or YUKIIHOOK_C_RESOLVE_DYNSYM [|
+// YUKIIHOOK_C_RESOLVE_EVAL_IFUNC | YUKIIHOOK_C_RESOLVE_NO_CACHE]) operates strictly in-memory with
+// zero disk I/O and is available in all profiles including LITE. Extended flags (SYMTAB,
+// DEBUGDATA) require YUKIIHOOK_ENABLE_SYMBOL_RESOLVER. Symbols are deduplicated across the
+// enabled sources. YUKIIHOOK_C_RESOLVE_PROVIDER and YUKIIHOOK_C_RESOLVE_ALLOW_CLONE_SUFFIX are
+// rejected with YUKIIHOOK_C_INVALID_ARGUMENT.
+YUKIIHOOK_API int32_t yukiihook_c_enumerate_image_symbols(const yukiihook_c_image_view* view,
+                                                          uint32_t resolve_flags,
+                                                          yukiihook_c_symbol_visit_fn visitor,
+                                                          void* user_data) YUKIIHOOK_C_NOEXCEPT;
 
 typedef struct yukiihook_c_address_info {
   uint32_t struct_size;

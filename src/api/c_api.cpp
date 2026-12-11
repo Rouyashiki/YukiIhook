@@ -321,6 +321,7 @@ static_assert(PatchFlags::kQuiesced == YUKIIHOOK_C_PATCH_FLAG_QUIESCED);
 static_assert(PatchFlags::kCrossPageSplit == YUKIIHOOK_C_PATCH_FLAG_CROSS_PAGE_SPLIT);
 static_assert(ResolveFlags::kDefault == YUKIIHOOK_C_RESOLVE_DEFAULT);
 static_assert(ResolveFlags::kAllowCloneSuffix == YUKIIHOOK_C_RESOLVE_ALLOW_CLONE_SUFFIX);
+static_assert(ResolveFlags::kNoCache == YUKIIHOOK_C_RESOLVE_NO_CACHE);
 static_assert(InstallFlags::kChainAppend == YUKIIHOOK_C_INSTALL_CHAIN_APPEND);
 static_assert(InstallFlags::kAllowDeadInitCaves == YUKIIHOOK_C_INSTALL_ALLOW_DEAD_INIT_CAVES);
 static_assert(InstallFlags::kAllowTangoMultithread == YUKIIHOOK_C_INSTALL_ALLOW_TANGO_MULTITHREAD);
@@ -423,19 +424,21 @@ YUKIIHOOK_API int yukiihook_c_has_feature(uint32_t feature) YUKIIHOOK_C_NOEXCEPT
 #endif
   }
   if (feature == YUKIIHOOK_C_FEATURE_GNU_DEBUGDATA) {
-    return (YUKIIHOOK_ENABLE_SYMBOL_HOOK && YUKIIHOOK_ENABLE_DEBUGDATA_XZ) ? 1 : 0;
+    return (YUKIIHOOK_ENABLE_SYMBOL_RESOLVER && YUKIIHOOK_ENABLE_DEBUGDATA_XZ) ? 1 : 0;
   }
   if (feature == YUKIIHOOK_C_FEATURE_FLIGHT_RECORDER) return YUKIIHOOK_ENABLE_RECORDER ? 1 : 0;
   if (feature == YUKIIHOOK_C_FEATURE_SIGNAL_GUARD) return YUKIIHOOK_ENABLE_SIG_GUARD ? 1 : 0;
   if (feature == YUKIIHOOK_C_FEATURE_PATTERN_SCAN) return YUKIIHOOK_ENABLE_PATTERN_SCAN ? 1 : 0;
-  if (feature == YUKIIHOOK_C_FEATURE_SYMBOL_HOOK ||
-      feature == YUKIIHOOK_C_FEATURE_SYMBOL_RESOLVER ||
+  if (feature == YUKIIHOOK_C_FEATURE_SYMBOL_HOOK) {
+    return YUKIIHOOK_ENABLE_SYMBOL_HOOK ? 1 : 0;
+  }
+  if (feature == YUKIIHOOK_C_FEATURE_SYMBOL_RESOLVER ||
       feature == YUKIIHOOK_C_FEATURE_SYMBOL_INTROSPECTION ||
       feature == YUKIIHOOK_C_FEATURE_IFUNC_RESOLUTION ||
       feature == YUKIIHOOK_C_FEATURE_CLONE_SUFFIX_RESOLVE ||
       feature == YUKIIHOOK_C_FEATURE_APK_DIRECT_ELF ||
       feature == YUKIIHOOK_C_FEATURE_ELF_SYMTAB_CACHE) {
-    return YUKIIHOOK_ENABLE_SYMBOL_HOOK ? 1 : 0;
+    return YUKIIHOOK_ENABLE_SYMBOL_RESOLVER ? 1 : 0;
   }
   switch (feature) {
     case YUKIIHOOK_C_FEATURE_USERSPACE_BACKEND:
@@ -1013,7 +1016,7 @@ static void fill_c_symbol_info(const yukiihook::elf_sym::ResolvedSymbol& sym,
 YUKIIHOOK_API int32_t
 yukiihook_c_resolve_symbol(const char* lib_name, const char* sym_name, const char* sym_version,
                            uint32_t flags, yukiihook_c_symbol_info* out_info) YUKIIHOOK_C_NOEXCEPT {
-#if !YUKIIHOOK_ENABLE_SYMBOL_HOOK
+#if !YUKIIHOOK_ENABLE_SYMBOL_RESOLVER
   (void)lib_name;
   (void)sym_name;
   (void)sym_version;
@@ -1051,9 +1054,9 @@ YUKIIHOOK_API int32_t yukiihook_c_resolve_image_symbol(
   if ((flags & yukiihook::elf_sym::kElfTableResolveFlags) == 0U) {
     flags |= YUKIIHOOK_C_RESOLVE_DYNSYM;
   }
-  const bool dynsym_only =
-      (flags & ~(YUKIIHOOK_C_RESOLVE_DYNSYM | YUKIIHOOK_C_RESOLVE_EVAL_IFUNC)) == 0U;
-#if !YUKIIHOOK_ENABLE_SYMBOL_HOOK
+  const bool dynsym_only = (flags & ~(YUKIIHOOK_C_RESOLVE_DYNSYM | YUKIIHOOK_C_RESOLVE_EVAL_IFUNC |
+                                      YUKIIHOOK_C_RESOLVE_NO_CACHE)) == 0U;
+#if !YUKIIHOOK_ENABLE_SYMBOL_RESOLVER
   if (!dynsym_only) return YUKIIHOOK_C_FEATURE_DISABLED;
 #endif
   yukiihook::detail::ForkOpGuard fork_guard;
@@ -1074,7 +1077,7 @@ YUKIIHOOK_API int32_t yukiihook_c_resolve_image_symbol(
                                                         view->program_header_count, view->name,
                                                         sym_name, sym_version, flags, &sym, true);
   }
-#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
+#if YUKIIHOOK_ENABLE_SYMBOL_RESOLVER
   else {
     found = yukiihook::elf_sym::resolve_in_loaded_image(view->load_bias, phdrs,
                                                         view->program_header_count, view->name,
@@ -1436,7 +1439,7 @@ YUKIIHOOK_API int32_t yukiihook_c_scan_image_pattern(const char* lib_name, const
 YUKIIHOOK_API int32_t yukiihook_c_enumerate_symbols(const char* lib_name, uint32_t resolve_flags,
                                                     yukiihook_c_symbol_visit_fn visitor,
                                                     void* user_data) YUKIIHOOK_C_NOEXCEPT {
-#if !YUKIIHOOK_ENABLE_SYMBOL_HOOK
+#if !YUKIIHOOK_ENABLE_SYMBOL_RESOLVER
   (void)lib_name;
   (void)resolve_flags;
   (void)visitor;
@@ -1449,10 +1452,61 @@ YUKIIHOOK_API int32_t yukiihook_c_enumerate_symbols(const char* lib_name, uint32
 #endif
 }
 
+YUKIIHOOK_API int32_t yukiihook_c_enumerate_image_symbols(const yukiihook_c_image_view* view,
+                                                          uint32_t resolve_flags,
+                                                          yukiihook_c_symbol_visit_fn visitor,
+                                                          void* user_data) YUKIIHOOK_C_NOEXCEPT {
+  if (view == nullptr || visitor == nullptr) {
+    return YUKIIHOOK_C_NULL_POINTER;
+  }
+  if (view->struct_size != sizeof(*view) || view->program_headers == nullptr ||
+      view->program_header_count == 0U || view->program_header_count > 64U) {
+    return YUKIIHOOK_C_INVALID_ARGUMENT;
+  }
+  if ((resolve_flags & (~yukiihook::elf_sym::kAllKnownResolveFlags | YUKIIHOOK_C_RESOLVE_PROVIDER |
+                        YUKIIHOOK_C_RESOLVE_ALLOW_CLONE_SUFFIX)) != 0U) {
+    return YUKIIHOOK_C_INVALID_ARGUMENT;
+  }
+  if ((resolve_flags & yukiihook::elf_sym::kElfTableResolveFlags) == 0U) {
+    resolve_flags |= YUKIIHOOK_C_RESOLVE_DYNSYM;
+  }
+  const bool dynsym_only =
+      (resolve_flags & ~(YUKIIHOOK_C_RESOLVE_DYNSYM | YUKIIHOOK_C_RESOLVE_EVAL_IFUNC |
+                         YUKIIHOOK_C_RESOLVE_NO_CACHE)) == 0U;
+#if !YUKIIHOOK_ENABLE_SYMBOL_RESOLVER
+  if (!dynsym_only) return YUKIIHOOK_C_FEATURE_DISABLED;
+#endif
+  yukiihook::detail::ForkOpGuard fork_guard;
+  if (!fork_guard.ok()) return fork_guard.error();
+  if ((view->flags & YUKIIHOOK_C_IMAGE_FLAG_CLOSING) != 0U) {
+    return YUKIIHOOK_C_NOT_FOUND;
+  }
+  ElfW(Phdr) phdrs[64]{};
+  const size_t phdr_bytes = view->program_header_count * sizeof(ElfW(Phdr));
+  if (!yukiihook::sig_guard::safe_read_bytes(reinterpret_cast<uintptr_t>(view->program_headers),
+                                             phdrs, phdr_bytes)) {
+    return YUKIIHOOK_C_INVALID_ARGUMENT;
+  }
+  bool stopped = false;
+  if (dynsym_only) {
+    yukiihook::elf_sym::enumerate_dynsym_in_image(
+        view->load_bias, phdrs, view->program_header_count, view->instance_token, view->name,
+        resolve_flags, visitor, user_data, &stopped);
+  }
+#if YUKIIHOOK_ENABLE_SYMBOL_RESOLVER
+  else {
+    yukiihook::elf_sym::enumerate_in_loaded_image(
+        view->load_bias, phdrs, view->program_header_count, view->instance_token, view->name,
+        resolve_flags, visitor, user_data, &stopped);
+  }
+#endif
+  return YUKIIHOOK_C_SUCCESS;
+}
+
 YUKIIHOOK_API int32_t yukiihook_c_resolve_address(const void* address, uint32_t resolve_flags,
                                                   yukiihook_c_address_info* out_info)
     YUKIIHOOK_C_NOEXCEPT {
-#if !YUKIIHOOK_ENABLE_SYMBOL_HOOK
+#if !YUKIIHOOK_ENABLE_SYMBOL_RESOLVER
   (void)address;
   (void)resolve_flags;
   (void)out_info;

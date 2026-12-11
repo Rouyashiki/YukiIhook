@@ -544,12 +544,16 @@ bool decode_lzma2_stream(Lzma2Decoder& dec, size_t dict_cap, const uint8_t* src,
         dec.dict_start = out.size;
         dec.need_dict_reset = false;
         dec.need_state_reset = true;
+        dec.have_props = false;
       }
-      if (pos + 2U > limit) return false;
+      if (limit - pos < 2U) return false;
       const size_t chunk_len =
           ((static_cast<size_t>(src[pos]) << 8U) | static_cast<size_t>(src[pos + 1U])) + 1U;
       pos += 2U;
-      if (pos + chunk_len > limit || !out.reserve(out.size + chunk_len)) return false;
+      if (chunk_len > limit - pos || chunk_len > SIZE_MAX - out.size ||
+          !out.reserve(out.size + chunk_len)) {
+        return false;
+      }
       memcpy(out.data + out.size, src + pos, chunk_len);
       out.size += chunk_len;
       pos += chunk_len;
@@ -560,7 +564,7 @@ bool decode_lzma2_stream(Lzma2Decoder& dec, size_t dict_cap, const uint8_t* src,
     const unsigned mode = (ctrl >> 5U) & 3U;
     if (dec.need_dict_reset && mode < 3U) return false;
     if (dec.need_state_reset && mode == 0U) return false;
-    if (pos + 4U > limit) return false;
+    if (limit - pos < 4U) return false;
     const size_t uncomp_len =
         ((static_cast<size_t>(ctrl & 0x1fU) << 16U) | (static_cast<size_t>(src[pos]) << 8U) |
          static_cast<size_t>(src[pos + 1U])) +
@@ -593,7 +597,7 @@ bool decode_lzma2_stream(Lzma2Decoder& dec, size_t dict_cap, const uint8_t* src,
       dec.need_state_reset = false;
     }
 
-    if (pos + comp_len > limit) return false;
+    if (comp_len > limit - pos) return false;
     if (!decode_lzma_chunk(dec, src + pos, comp_len, uncomp_len, dict_cap, out)) return false;
     pos += comp_len;
   }
@@ -759,7 +763,7 @@ bool decompress_xz_preallocated(const uint8_t* src, size_t src_len, MappedBuffer
         if (!success) break;
 
         const size_t idx_pad = (4U - ((pos - index_start) & 3U)) & 3U;
-        if (pos + idx_pad + 4U > src_len) {
+        if (idx_pad > src_len - pos || src_len - pos - idx_pad < 4U) {
           success = false;
           break;
         }
@@ -800,7 +804,7 @@ bool decompress_xz_preallocated(const uint8_t* src, size_t src_len, MappedBuffer
       }
 
       const size_t hdr_size = (static_cast<size_t>(hdr_indicator) + 1U) * 4U;
-      if (hdr_size < 8U || hdr_size > 1024U || pos + hdr_size > src_len) {
+      if (hdr_size < 8U || hdr_size > 1024U || hdr_size > src_len - pos) {
         success = false;
         break;
       }
@@ -922,7 +926,7 @@ bool decompress_xz_preallocated(const uint8_t* src, size_t src_len, MappedBuffer
         break;
       }
       const size_t pad = (4U - (unpadded & 3U)) & 3U;
-      if (pos + pad + check_len > src_len) {
+      if (pad > src_len - pos || check_len > src_len - pos - pad) {
         success = false;
         break;
       }

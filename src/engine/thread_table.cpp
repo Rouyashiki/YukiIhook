@@ -3633,7 +3633,7 @@ bool engine_sanitize_after_fork_child(pid_t parent_tid, pid_t child_tid) noexcep
   sanitize_all_pools_after_fork_child(parent_tid, child_tid);
   image_provider_detail::sanitize_after_fork_child(parent_tid);
   bounds_detail::sanitize_after_fork_child();
-#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
+#if YUKIIHOOK_ENABLE_SYMBOL_RESOLVER
   sym_cache::sanitize_after_fork_child();
 #endif
 #if defined(__aarch64__) || defined(__arm__)

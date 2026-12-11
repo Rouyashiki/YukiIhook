@@ -48,6 +48,7 @@ endif()
 
 if(_yh_src_profile STREQUAL "LITE")
     set(_yh_src_def_symbol_hook 0)
+    set(_yh_src_def_symbol_resolver 0)
     set(_yh_src_def_debugdata_xz 0)
     set(_yh_src_def_backtracer 0)
     set(_yh_src_def_pattern_scan 0)
@@ -60,6 +61,7 @@ if(_yh_src_profile STREQUAL "LITE")
     set(_yh_src_def_dwarf_shadow_unwind 0)
 elseif(_yh_src_profile STREQUAL "CORE")
     set(_yh_src_def_symbol_hook 1)
+    set(_yh_src_def_symbol_resolver 1)
     set(_yh_src_def_debugdata_xz 0)
     set(_yh_src_def_backtracer 0)
     set(_yh_src_def_pattern_scan 0)
@@ -72,6 +74,7 @@ elseif(_yh_src_profile STREQUAL "CORE")
     set(_yh_src_def_dwarf_shadow_unwind 1)
 else()
     set(_yh_src_def_symbol_hook 1)
+    set(_yh_src_def_symbol_resolver 1)
     set(_yh_src_def_debugdata_xz 1)
     set(_yh_src_def_backtracer 1)
     set(_yh_src_def_pattern_scan 1)
@@ -95,6 +98,14 @@ else()
 endif()
 
 if(_yh_src_eff_symbol_hook)
+    set(_yh_src_eff_symbol_resolver 1)
+elseif(DEFINED YUKIIHOOK_ENABLE_SYMBOL_RESOLVER)
+    set(_yh_src_eff_symbol_resolver ${YUKIIHOOK_ENABLE_SYMBOL_RESOLVER})
+else()
+    set(_yh_src_eff_symbol_resolver ${_yh_src_def_symbol_resolver})
+endif()
+
+if(_yh_src_eff_symbol_hook)
     list(APPEND YUKIIHOOK_SOURCES
         "${CMAKE_CURRENT_LIST_DIR}/../src/symbol/linker_monitor.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/../src/symbol/symbol_hook.cpp"
@@ -104,6 +115,7 @@ endif()
 set(YUKIIHOOK_COMPILE_DEFINITIONS)
 foreach(_yh_pair IN ITEMS
     "YUKIIHOOK_ENABLE_SYMBOL_HOOK:symbol_hook"
+    "YUKIIHOOK_ENABLE_SYMBOL_RESOLVER:symbol_resolver"
     "YUKIIHOOK_ENABLE_DEBUGDATA_XZ:debugdata_xz"
     "YUKIIHOOK_ENABLE_BACKTRACER:backtracer"
     "YUKIIHOOK_ENABLE_PATTERN_SCAN:pattern_scan"
@@ -121,7 +133,9 @@ foreach(_yh_pair IN ITEMS
     string(REPLACE ":" ";" _yh_parts "${_yh_pair}")
     list(GET _yh_parts 0 _yh_opt)
     list(GET _yh_parts 1 _yh_key)
-    if(_yh_opt STREQUAL "YUKIIHOOK_ENABLE_DEBUGDATA_XZ" AND NOT _yh_src_eff_symbol_hook)
+    if(_yh_opt STREQUAL "YUKIIHOOK_ENABLE_SYMBOL_RESOLVER" AND _yh_src_eff_symbol_hook)
+        list(APPEND YUKIIHOOK_COMPILE_DEFINITIONS "YUKIIHOOK_ENABLE_SYMBOL_RESOLVER=1")
+    elseif(_yh_opt STREQUAL "YUKIIHOOK_ENABLE_DEBUGDATA_XZ" AND NOT _yh_src_eff_symbol_resolver)
         list(APPEND YUKIIHOOK_COMPILE_DEFINITIONS "YUKIIHOOK_ENABLE_DEBUGDATA_XZ=0")
     elseif(_yh_opt STREQUAL "YUKIIHOOK_ENABLE_TRAP_FALLBACK" AND
            DEFINED YUKIIHOOK_ENABLE_SIG_GUARD AND NOT YUKIIHOOK_ENABLE_SIG_GUARD)
@@ -141,10 +155,11 @@ endif()
 
 unset(_yh_src_profile)
 unset(_yh_src_eff_symbol_hook)
+unset(_yh_src_eff_symbol_resolver)
 foreach(_yh_key IN ITEMS
-    symbol_hook debugdata_xz backtracer pattern_scan listener instrument slot_interceptor
-    trap_fallback sve_preserve recorder dwarf_shadow_unwind sig_guard pthread_tsd raw_atfork
-    vma_naming)
+    symbol_hook symbol_resolver debugdata_xz backtracer pattern_scan listener instrument
+    slot_interceptor trap_fallback sve_preserve recorder dwarf_shadow_unwind sig_guard
+    pthread_tsd raw_atfork vma_naming)
     unset(_yh_src_def_${_yh_key})
 endforeach()
 

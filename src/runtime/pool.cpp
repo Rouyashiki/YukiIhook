@@ -21,7 +21,7 @@
 #include "internal/raw_sys.hpp"
 #include "internal/recorder.hpp"
 #include "internal/sig_guard.hpp"
-#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
+#if YUKIIHOOK_ENABLE_SYMBOL_RESOLVER
 #include "internal/sym_cache.hpp"
 #endif
 #include "internal/sync.hpp"
@@ -3816,7 +3816,7 @@ void sanitize_all_pools_after_fork_child(pid_t parent_tid, pid_t child_tid) noex
 }
 
 void invalidate_elf_gaps_in_range(uintptr_t start, size_t size, uint64_t instance_token) noexcept {
-#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
+#if YUKIIHOOK_ENABLE_SYMBOL_RESOLVER
   if (instance_token == 0U && size != 0U) {
     bounds_detail::ParsedVma vma{};
     if (bounds_detail::query_covering_vma(start, &vma) && vma.inode != 0ULL) {
@@ -3904,7 +3904,7 @@ int32_t enumerate_owned_mappings_internal(yukiihook_c_owned_mapping* out_records
     rec.size = snap.size;
     emit_one(rec);
   });
-#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
+#if YUKIIHOOK_ENABLE_SYMBOL_RESOLVER
   sym_cache::enumerate_cached_mappings([&](const arena::OwnedMappingSnapshot& snap) noexcept {
     yukiihook_c_owned_mapping rec{};
     rec.struct_size = sizeof(rec);
