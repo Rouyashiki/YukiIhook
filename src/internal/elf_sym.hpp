@@ -16,6 +16,13 @@
 
 namespace yukiihook::elf_sym {
 
+enum class EnumerationResult : uint8_t { kComplete, kStopped, kOutOfMemory };
+
+[[nodiscard]] constexpr int32_t enumeration_status(EnumerationResult result) noexcept {
+  return result == EnumerationResult::kOutOfMemory ? YUKIIHOOK_C_OUT_OF_MEMORY
+                                                   : YUKIIHOOK_C_SUCCESS;
+}
+
 struct ResolvedSymbol {
   void* address = nullptr;
   size_t symbol_size = 0;
@@ -53,7 +60,8 @@ class SymDedupTable {
   SymDedupTable& operator=(const SymDedupTable&) = delete;
   ~SymDedupTable();
 
-  [[nodiscard]] bool insert(uintptr_t raw_addr, const char* name) noexcept;
+  enum class InsertResult : uint8_t { kInserted, kDuplicate, kOutOfMemory };
+  [[nodiscard]] InsertResult insert(uintptr_t raw_addr, const char* name) noexcept;
 
  private:
   [[nodiscard]] bool rehash(size_t new_cap) noexcept;
@@ -90,19 +98,23 @@ inline constexpr uint32_t kAllKnownResolveFlags = YUKIIHOOK_C_RESOLVE_DEFAULT |
                                            const char* sym_name, const char* sym_version,
                                            uint32_t flags, ResolvedSymbol* out,
                                            bool include_objects = false) noexcept;
-void enumerate_dynsym_in_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size_t phnum,
-                               uint64_t instance_token, const char* image_name, uint32_t flags,
-                               yukiihook_c_symbol_visit_fn visitor, void* user_data,
-                               bool* stopped_out = nullptr) noexcept;
+[[nodiscard]] EnumerationResult enumerate_dynsym_in_image(uintptr_t load_bias,
+                                                          const ElfW(Phdr) * phdrs, size_t phnum,
+                                                          uint64_t instance_token,
+                                                          const char* image_name, uint32_t flags,
+                                                          yukiihook_c_symbol_visit_fn visitor,
+                                                          void* user_data) noexcept;
 [[nodiscard]] bool resolve_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs,
                                            size_t phnum, const char* image_name,
                                            const char* sym_name, const char* sym_version,
                                            uint32_t flags, ResolvedSymbol* out,
                                            bool include_objects = false) noexcept;
-void enumerate_in_loaded_image(uintptr_t load_bias, const ElfW(Phdr) * phdrs, size_t phnum,
-                               uint64_t instance_token, const char* image_name, uint32_t flags,
-                               yukiihook_c_symbol_visit_fn visitor, void* user_data,
-                               bool* stopped_out = nullptr) noexcept;
+[[nodiscard]] EnumerationResult enumerate_in_loaded_image(uintptr_t load_bias,
+                                                          const ElfW(Phdr) * phdrs, size_t phnum,
+                                                          uint64_t instance_token,
+                                                          const char* image_name, uint32_t flags,
+                                                          yukiihook_c_symbol_visit_fn visitor,
+                                                          void* user_data) noexcept;
 [[nodiscard]] int32_t resolve_symbol_global(const char* lib_name, const char* sym_name,
                                             const char* sym_version, uint32_t flags,
                                             ResolvedSymbol* out,

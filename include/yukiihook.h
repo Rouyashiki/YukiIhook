@@ -751,6 +751,11 @@ YUKIIHOOK_API int32_t yukiihook_c_scan_image_pattern(const char* lib_name, const
                                                      size_t capacity,
                                                      size_t* out_total) YUKIIHOOK_C_NOEXCEPT;
 
+// Arguments are borrowed for this call. The visitor must not throw. Return zero
+// to continue, or nonzero to stop successfully. Both enumeration APIs can
+// return YUKIIHOOK_C_OUT_OF_MEMORY after earlier visits. Discard partial
+// results if a complete list is required. NO_CACHE bypasses the shared ELF
+// cache but still permits temporary name, deduplication and XZ storage.
 typedef int (*yukiihook_c_symbol_visit_fn)(const yukiihook_c_symbol_info* info,
                                            const char* sym_name, const char* sym_version,
                                            void* user_data);

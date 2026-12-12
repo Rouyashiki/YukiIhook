@@ -138,7 +138,7 @@ struct BuilderState {
   DynBuildBuf str_buf{};
   bool has_debugdata_section = false;
   bool parsed_debugdata = false;
-  bool had_transient_failure = false;
+  CacheError error = CacheError::kNone;
   uintptr_t min_load_vaddr = UINTPTR_MAX;
   bool have_min_vaddr = false;
 
@@ -151,13 +151,12 @@ struct BuilderState {
 
 constexpr size_t kMaxCachedSymsPerElf = 524288U;
 constexpr size_t kMaxCachedStrBytes = size_t{32U} * 1024U * 1024U;
-constexpr size_t kMaxSymNameLen = 1024U;
+static_assert(kMaxCachedStrBytes <= UINT32_MAX);
 
 void append_symtab_entries_raw(const uint8_t* sym_bytes, size_t sym_count, const char* strtab,
                                size_t str_size, const uint8_t* sections, size_t section_count,
                                uint8_t source_bit, BuilderState* st) noexcept {
   for (size_t i = 0U; i != sym_count; ++i) {
-    if (st->count() >= kMaxCachedSymsPerElf || st->str_buf.len >= kMaxCachedStrBytes) break;
     ElfW(Sym) sym{};
     memcpy(&sym, sym_bytes + (i * sizeof(ElfW(Sym))), sizeof(sym));
     if (!is_enumerable_sym(sym.st_info) || sym.st_shndx == SHN_UNDEF ||
@@ -167,17 +166,18 @@ void append_symtab_entries_raw(const uint8_t* sym_bytes, size_t sym_count, const
     }
     const char* raw_name = strtab + sym.st_name;
     const size_t avail = str_size - sym.st_name;
-    const size_t max_scan = avail < kMaxSymNameLen ? avail : kMaxSymNameLen;
-    size_t nlen = 0U;
-    while (nlen < max_scan && raw_name[nlen] != '\0') ++nlen;
-    if (nlen == 0U || nlen >= kMaxSymNameLen || (nlen == avail && raw_name[nlen - 1U] != '\0')) {
-      continue;
+    const size_t nlen = strnlen(raw_name, avail);
+    if (nlen == 0U || nlen == avail || is_mapping_sym_name(raw_name)) continue;
+
+    // Include the terminator in the shared string budget. Never publish a prefix.
+    if (st->count() >= kMaxCachedSymsPerElf || nlen >= kMaxCachedStrBytes - st->str_buf.len) {
+      st->error = CacheError::kLimitExceeded;
+      return;
     }
-    if (is_mapping_sym_name(raw_name)) continue;
 
     size_t name_off = 0U;
-    if (!st->str_buf.append(raw_name, nlen + 1U, &name_off) || name_off > UINT32_MAX) {
-      st->had_transient_failure = true;
+    if (!st->str_buf.append(raw_name, nlen + 1U, &name_off)) {
+      st->error = CacheError::kOutOfMemory;
       break;
     }
     CachedSym csym{};
@@ -190,39 +190,21 @@ void append_symtab_entries_raw(const uint8_t* sym_bytes, size_t sym_count, const
     csym.other = sym.st_other;
     csym.source_mask = source_bit;
     if (!st->sym_buf.append(&csym, sizeof(csym))) {
-      st->had_transient_failure = true;
+      st->error = CacheError::kOutOfMemory;
       break;
     }
   }
 }
 
 #if YUKIIHOOK_ENABLE_DEBUGDATA_XZ
-void collect_syms_from_elf_bytes(const uint8_t* base, size_t size, uint8_t source_bit,
-                                 bool inspect_phdrs, bool want_debugdata,
-                                 BuilderState* st) noexcept {
+void collect_debugdata_symbols(const uint8_t* base, size_t size, BuilderState* st) noexcept {
   if (base == nullptr || size < sizeof(ElfW(Ehdr)) || st == nullptr) return;
   constexpr uint8_t kWantClass = sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32;
-  const uint8_t* debugdata_ptr = nullptr;
-  size_t debugdata_len = 0U;
 
-  (void)sig_guard::guarded_run([&]() noexcept {
+  const bool read_ok = sig_guard::guarded_run([&]() noexcept {
     ElfW(Ehdr) eh{};
     memcpy(&eh, base, sizeof(eh));
     if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_ident[EI_CLASS] != kWantClass) return;
-
-    if (inspect_phdrs && eh.e_phoff != 0U && eh.e_phentsize == sizeof(ElfW(Phdr)) &&
-        eh.e_phnum > 0U && eh.e_phnum <= 64U && static_cast<uint64_t>(eh.e_phoff) <= size &&
-        static_cast<uint64_t>(eh.e_phnum) * sizeof(ElfW(Phdr)) <=
-            size - static_cast<uint64_t>(eh.e_phoff)) {
-      for (unsigned i = 0U; i != eh.e_phnum; ++i) {
-        ElfW(Phdr) ph{};
-        memcpy(&ph, base + eh.e_phoff + (static_cast<size_t>(i) * sizeof(ElfW(Phdr))), sizeof(ph));
-        if (ph.p_type == PT_LOAD && ph.p_vaddr < st->min_load_vaddr) {
-          st->min_load_vaddr = static_cast<uintptr_t>(ph.p_vaddr);
-          st->have_min_vaddr = true;
-        }
-      }
-    }
 
     if (eh.e_shoff == 0U || eh.e_shentsize != sizeof(ElfW(Shdr)) || eh.e_shnum == 0U ||
         eh.e_shnum > 4096U || static_cast<uint64_t>(eh.e_shoff) > size ||
@@ -232,19 +214,7 @@ void collect_syms_from_elf_bytes(const uint8_t* base, size_t size, uint8_t sourc
     }
 
     const size_t shoff = static_cast<size_t>(eh.e_shoff);
-    const char* shstrtab = nullptr;
-    size_t shstr_len = 0U;
-    if (eh.e_shstrndx < eh.e_shnum) {
-      ElfW(Shdr) shs{};
-      memcpy(&shs, base + shoff + (static_cast<size_t>(eh.e_shstrndx) * sizeof(ElfW(Shdr))),
-             sizeof(shs));
-      if (shs.sh_offset <= size && shs.sh_size <= size - shs.sh_offset) {
-        shstrtab = reinterpret_cast<const char*>(base + shs.sh_offset);
-        shstr_len = static_cast<size_t>(shs.sh_size);
-      }
-    }
-
-    for (unsigned s = 0U; s != eh.e_shnum; ++s) {
+    for (unsigned s = 0U; s != eh.e_shnum && st->error == CacheError::kNone; ++s) {
       ElfW(Shdr) sh{};
       memcpy(&sh, base + shoff + (static_cast<size_t>(s) * sizeof(ElfW(Shdr))), sizeof(sh));
       if (sh.sh_type == SHT_SYMTAB && sh.sh_entsize == sizeof(ElfW(Sym)) &&
@@ -259,42 +229,11 @@ void collect_syms_from_elf_bytes(const uint8_t* base, size_t size, uint8_t sourc
         append_symtab_entries_raw(
             base + sh.sh_offset, static_cast<size_t>(sh.sh_size / sizeof(ElfW(Sym))),
             reinterpret_cast<const char*>(base + str_sh.sh_offset),
-            static_cast<size_t>(str_sh.sh_size), base + shoff, eh.e_shnum, source_bit, st);
-      } else if (source_bit == kSourceSymtab && shstrtab != nullptr && sh.sh_name < shstr_len &&
-                 sh.sh_offset <= size && sh.sh_size <= size - sh.sh_offset && sh.sh_size >= 24U) {
-        if (shstr_len - sh.sh_name >= 15U &&
-            memcmp(shstrtab + sh.sh_name, ".gnu_debugdata", 15U) == 0) {
-          st->has_debugdata_section = true;
-          debugdata_ptr = base + sh.sh_offset;
-          debugdata_len = static_cast<size_t>(sh.sh_size);
-        }
+            static_cast<size_t>(str_sh.sh_size), base + shoff, eh.e_shnum, kSourceDebugdata, st);
       }
     }
   });
-
-  if (source_bit == kSourceSymtab && want_debugdata) {
-    if (debugdata_ptr != nullptr && debugdata_len != 0U) {
-      xz_minidec::MappedBuffer inner_elf;
-      xz_minidec::XzScratchBuffers xz_scratch;
-      bool decompressed = false;
-      bool xz_oom = false;
-      const bool no_fault = sig_guard::guarded_run([&]() noexcept {
-        decompressed = xz_minidec::decompress_xz_preallocated(debugdata_ptr, debugdata_len,
-                                                              &inner_elf, &xz_scratch, &xz_oom);
-      });
-      if (no_fault && decompressed) {
-        collect_syms_from_elf_bytes(inner_elf.data, inner_elf.size, kSourceDebugdata, false, false,
-                                    st);
-        if (!st->had_transient_failure) st->parsed_debugdata = true;
-      } else if (!no_fault || xz_oom) {
-        st->had_transient_failure = true;
-      } else {
-        st->parsed_debugdata = true;
-      }
-    } else {
-      st->parsed_debugdata = true;
-    }
-  }
+  if (!read_ok) st->error = CacheError::kUnavailable;
 }
 #endif
 
@@ -303,9 +242,8 @@ void collect_syms_from_elf_fd(int fd, uint64_t slice_off, uint64_t slice_len, bo
   if (fd < 0 || slice_len < sizeof(ElfW(Ehdr)) || st == nullptr) return;
   constexpr uint8_t kWantClass = sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32;
   ElfW(Ehdr) eh{};
-  const ssize_t eh_read = raw_sys::sys_pread64(fd, &eh, sizeof(eh), slice_off);
-  if (eh_read != static_cast<ssize_t>(sizeof(eh))) {
-    st->had_transient_failure = true;
+  if (!raw_sys::sys_pread64_exact(fd, &eh, sizeof(eh), slice_off)) {
+    st->error = CacheError::kUnavailable;
     return;
   }
   if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_ident[EI_CLASS] != kWantClass) {
@@ -320,9 +258,9 @@ void collect_syms_from_elf_fd(int fd, uint64_t slice_off, uint64_t slice_len, bo
       ElfW(Phdr) ph{};
       const uint64_t ph_off =
           slice_off + static_cast<uint64_t>(eh.e_phoff) + (static_cast<uint64_t>(i) * sizeof(ph));
-      if (raw_sys::sys_pread64(fd, &ph, sizeof(ph), ph_off) != static_cast<ssize_t>(sizeof(ph))) {
-        st->had_transient_failure = true;
-        break;
+      if (!raw_sys::sys_pread64_exact(fd, &ph, sizeof(ph), ph_off)) {
+        st->error = CacheError::kUnavailable;
+        return;
       }
       if (ph.p_type == PT_LOAD && ph.p_vaddr < st->min_load_vaddr) {
         st->min_load_vaddr = static_cast<uintptr_t>(ph.p_vaddr);
@@ -340,7 +278,7 @@ void collect_syms_from_elf_fd(int fd, uint64_t slice_off, uint64_t slice_len, bo
 
   ScopedFileWindow shdr_win{};
   if (!shdr_win.map(fd, slice_off + eh.e_shoff, sh_table_bytes)) {
-    st->had_transient_failure = true;
+    st->error = shdr_win.oom ? CacheError::kOutOfMemory : CacheError::kUnavailable;
     return;
   }
 
@@ -349,14 +287,20 @@ void collect_syms_from_elf_fd(int fd, uint64_t slice_off, uint64_t slice_len, bo
   size_t shstr_len = 0U;
   if (eh.e_shstrndx < eh.e_shnum) {
     ElfW(Shdr) shs{};
-    bool shs_ok = false;
-    (void)sig_guard::guarded_run([&]() noexcept {
+    const bool shs_ok = sig_guard::guarded_run([&]() noexcept {
       memcpy(&shs, shdr_win.ptr + (static_cast<size_t>(eh.e_shstrndx) * sizeof(ElfW(Shdr))),
              sizeof(shs));
-      shs_ok = true;
     });
-    if (shs_ok && shs.sh_offset <= slice_len && shs.sh_size <= slice_len - shs.sh_offset &&
-        shs.sh_size > 0U && shstr_win.map(fd, slice_off + shs.sh_offset, shs.sh_size)) {
+    if (!shs_ok) {
+      st->error = CacheError::kUnavailable;
+      return;
+    }
+    if (shs.sh_offset <= slice_len && shs.sh_size <= slice_len - shs.sh_offset &&
+        shs.sh_size > 0U) {
+      if (!shstr_win.map(fd, slice_off + shs.sh_offset, shs.sh_size)) {
+        st->error = shstr_win.oom ? CacheError::kOutOfMemory : CacheError::kUnavailable;
+        return;
+      }
       shstrtab = reinterpret_cast<const char*>(shstr_win.ptr);
       shstr_len = shstr_win.size;
     }
@@ -365,7 +309,7 @@ void collect_syms_from_elf_fd(int fd, uint64_t slice_off, uint64_t slice_len, bo
   uint64_t debugdata_off = 0ULL;
   uint64_t debugdata_size = 0ULL;
 
-  for (unsigned s = 0U; s != eh.e_shnum; ++s) {
+  for (unsigned s = 0U; s != eh.e_shnum && st->error == CacheError::kNone; ++s) {
     ElfW(Shdr) sh{};
     bool sh_ok = false;
     (void)sig_guard::guarded_run([&]() noexcept {
@@ -373,7 +317,7 @@ void collect_syms_from_elf_fd(int fd, uint64_t slice_off, uint64_t slice_len, bo
       sh_ok = true;
     });
     if (!sh_ok) {
-      st->had_transient_failure = true;
+      st->error = CacheError::kUnavailable;
       break;
     }
 
@@ -389,7 +333,7 @@ void collect_syms_from_elf_fd(int fd, uint64_t slice_off, uint64_t slice_len, bo
       if (!str_ok || sh.sh_offset > slice_len || sh.sh_size > slice_len - sh.sh_offset ||
           str_sh.sh_offset > slice_len || str_sh.sh_size > slice_len - str_sh.sh_offset ||
           str_sh.sh_size == 0U) {
-        if (!str_ok) st->had_transient_failure = true;
+        if (!str_ok) st->error = CacheError::kUnavailable;
         continue;
       }
       ScopedFileWindow sym_win{};
@@ -401,20 +345,25 @@ void collect_syms_from_elf_fd(int fd, uint64_t slice_off, uint64_t slice_len, bo
                                         reinterpret_cast<const char*>(str_win.ptr), str_win.size,
                                         shdr_win.ptr, eh.e_shnum, kSourceSymtab, st);
             })) {
-          st->had_transient_failure = true;
+          st->error = CacheError::kUnavailable;
         }
       } else {
-        st->had_transient_failure = true;
+        st->error =
+            (sym_win.oom || str_win.oom) ? CacheError::kOutOfMemory : CacheError::kUnavailable;
       }
     } else if (shstrtab != nullptr && sh.sh_offset <= slice_len &&
                sh.sh_size <= slice_len - sh.sh_offset && sh.sh_size >= 24U) {
       bool is_dbg = false;
-      (void)sig_guard::guarded_run([&]() noexcept {
+      const bool name_ok = sig_guard::guarded_run([&]() noexcept {
         if (sh.sh_name < shstr_len && shstr_len - sh.sh_name >= 15U &&
             memcmp(shstrtab + sh.sh_name, ".gnu_debugdata", 15U) == 0) {
           is_dbg = true;
         }
       });
+      if (!name_ok) {
+        st->error = CacheError::kUnavailable;
+        return;
+      }
       if (is_dbg) {
         st->has_debugdata_section = true;
         debugdata_off = sh.sh_offset;
@@ -423,7 +372,7 @@ void collect_syms_from_elf_fd(int fd, uint64_t slice_off, uint64_t slice_len, bo
     }
   }
 
-  if (want_debugdata) {
+  if (want_debugdata && st->error == CacheError::kNone) {
 #if !YUKIIHOOK_ENABLE_DEBUGDATA_XZ
     (void)debugdata_off;
     (void)debugdata_size;
@@ -443,16 +392,15 @@ void collect_syms_from_elf_fd(int fd, uint64_t slice_off, uint64_t slice_len, bo
                                                                 &inner_elf, &xz_scratch, &xz_oom);
         });
         if (no_fault && decompressed) {
-          collect_syms_from_elf_bytes(inner_elf.data, inner_elf.size, kSourceDebugdata, false,
-                                      false, st);
-          if (!st->had_transient_failure) st->parsed_debugdata = true;
+          collect_debugdata_symbols(inner_elf.data, inner_elf.size, st);
+          if (st->error == CacheError::kNone) st->parsed_debugdata = true;
         } else if (!no_fault || xz_oom) {
-          st->had_transient_failure = true;
+          st->error = xz_oom ? CacheError::kOutOfMemory : CacheError::kUnavailable;
         } else {
           st->parsed_debugdata = true;
         }
       } else {
-        st->had_transient_failure = true;
+        st->error = dbg_win.oom ? CacheError::kOutOfMemory : CacheError::kUnavailable;
       }
     }
 #endif
@@ -519,7 +467,7 @@ void collect_syms_from_elf_fd(int fd, uint64_t slice_off, uint64_t slice_len, bo
     const char* nm = raw_strs + raw_syms[i].name_off;
     if (strchr(nm, '.') != nullptr) {
       const uint32_t idx32 = static_cast<uint32_t>(i);
-      if (!clone_idx_buf.append(&idx32, sizeof(idx32))) break;
+      if (!clone_idx_buf.append(&idx32, sizeof(idx32))) return nullptr;
     }
   }
   const size_t clone_count = clone_idx_buf.len / sizeof(uint32_t);
@@ -603,7 +551,8 @@ class CacheRegistry {
   [[nodiscard]] ScopedBlobRef get_or_build(const char* raw_path, uint64_t known_slice_offset,
                                            bool have_known_slice_offset, bool want_debugdata,
                                            uint64_t expected_inode, uint32_t expected_dev_major,
-                                           uint32_t expected_dev_minor) noexcept {
+                                           uint32_t expected_dev_minor,
+                                           CacheError& error) noexcept {
     if (raw_path == nullptr || raw_path[0] != '/') return {};
 
     char file_path[1024]{};
@@ -667,7 +616,7 @@ class CacheRegistry {
       key.slice_offset = 0ULL;
     }
 
-    {
+    if (key.inode != 0ULL) {
       arena::LockGuard<arena::InternalMutex> lock(mutex_);
       for (size_t i = 0U; i != kMaxSlots; ++i) {
         CacheBlob* b = slots_[i].blob;
@@ -688,33 +637,37 @@ class CacheRegistry {
     }
 
     if (!have_slice_off) {
-      if (!find_apk_stored_entry(fd, full_size, zip_entry, &slice_off, &slice_len)) {
+      bool oom = false;
+      if (!find_apk_stored_entry(fd, full_size, zip_entry, &slice_off, &slice_len, &oom)) {
+        if (oom) error = CacheError::kOutOfMemory;
         (void)raw_sys::sys_close(fd);
         return {};
       }
       key.slice_offset = slice_off;
 
-      arena::LockGuard<arena::InternalMutex> lock(mutex_);
-      for (size_t i = 0U; i != kMaxSlots; ++i) {
-        CacheBlob* b = slots_[i].blob;
-        if (b == nullptr || !same_file_meta(b->key, key) ||
-            b->key.slice_offset != key.slice_offset) {
-          continue;
+      if (key.inode != 0ULL) {
+        arena::LockGuard<arena::InternalMutex> lock(mutex_);
+        for (size_t i = 0U; i != kMaxSlots; ++i) {
+          CacheBlob* b = slots_[i].blob;
+          if (b == nullptr || !same_file_meta(b->key, key) ||
+              b->key.slice_offset != key.slice_offset) {
+            continue;
+          }
+          if (want_debugdata && b->has_debugdata_section && !b->parsed_debugdata) break;
+          if (b->key.zip_entry[0] == '\0') {
+            memcpy(b->key.zip_entry, key.zip_entry, sizeof(b->key.zip_entry));
+          }
+          slots_[i].lru_tick = ++tick_;
+          retain_blob(b);
+          (void)raw_sys::sys_close(fd);
+          return ScopedBlobRef(b);
         }
-        if (want_debugdata && b->has_debugdata_section && !b->parsed_debugdata) break;
-        if (b->key.zip_entry[0] == '\0') {
-          memcpy(b->key.zip_entry, key.zip_entry, sizeof(b->key.zip_entry));
-        }
-        slots_[i].lru_tick = ++tick_;
-        retain_blob(b);
-        (void)raw_sys::sys_close(fd);
-        return ScopedBlobRef(b);
       }
     }
 
     if (zip_entry[0] == '\0') {
       uint8_t magic[4]{};
-      if (raw_sys::sys_pread64(fd, magic, 4U, slice_off) != 4 ||
+      if (!raw_sys::sys_pread64_exact(fd, magic, 4U, slice_off) ||
           memcmp(magic, ELFMAG, SELFMAG) != 0) {
         (void)raw_sys::sys_close(fd);
         return {};
@@ -725,8 +678,9 @@ class CacheRegistry {
     collect_syms_from_elf_fd(fd, slice_off, slice_len, want_debugdata, &builder);
     (void)raw_sys::sys_close(fd);
 
-    if (builder.had_transient_failure) {
-      return ScopedBlobRef(nullptr);
+    if (builder.error != CacheError::kNone) {
+      error = builder.error;
+      return {};
     }
 
     CacheBlob* to_release[kMaxSlots]{};
@@ -734,18 +688,21 @@ class CacheRegistry {
     CacheBlob* built = nullptr;
     {
       arena::LockGuard<arena::InternalMutex> lock(mutex_);
-      for (size_t i = 0U; i != kMaxSlots; ++i) {
-        CacheBlob* b = slots_[i].blob;
-        if (b == nullptr || !same_key(b->key, key)) continue;
-        if (!want_debugdata || !b->has_debugdata_section || b->parsed_debugdata) {
-          slots_[i].lru_tick = ++tick_;
-          retain_blob(b);
-          return ScopedBlobRef(b);
+      if (key.inode != 0ULL) {
+        for (size_t i = 0U; i != kMaxSlots; ++i) {
+          CacheBlob* b = slots_[i].blob;
+          if (b == nullptr || !same_key(b->key, key)) continue;
+          if (!want_debugdata || !b->has_debugdata_section || b->parsed_debugdata) {
+            slots_[i].lru_tick = ++tick_;
+            retain_blob(b);
+            return ScopedBlobRef(b);
+          }
         }
       }
 
       built = finalize_cache_blob(builder, key, next_generation_++);
-      if (built != nullptr) {
+      if (built == nullptr) error = CacheError::kOutOfMemory;
+      if (built != nullptr && key.inode != 0ULL) {
         for (size_t i = 0U; i != kMaxSlots; ++i) {
           CacheBlob* b = slots_[i].blob;
           if (b == nullptr || !same_key(b->key, key)) continue;
@@ -889,7 +846,8 @@ CacheRegistry g_cache_registry{};
 }  // namespace
 
 bool find_apk_stored_entry(int apk_fd, uint64_t apk_size, const char* entry_name,
-                           uint64_t* offset_out, uint64_t* size_out) noexcept {
+                           uint64_t* offset_out, uint64_t* size_out, bool* oom_out) noexcept {
+  if (oom_out) *oom_out = false;
   if (apk_fd < 0 || entry_name == nullptr || apk_size < 22ULL) return false;
   const size_t entry_len = strlen(entry_name);
   if (entry_len == 0U || entry_len > 1024U) return false;
@@ -900,7 +858,10 @@ bool find_apk_stored_entry(int apk_fd, uint64_t apk_size, const char* entry_name
   const size_t map_bytes = (tail_len + ps - 1U) & ~(ps - 1U);
   void* buf_mem = raw_sys::sys_mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE,
                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0U);
-  if (buf_mem == MAP_FAILED) return false;
+  if (buf_mem == MAP_FAILED) {
+    if (oom_out) *oom_out = true;
+    return false;
+  }
   auto* tail = static_cast<uint8_t*>(buf_mem);
 
   bool found = false;
@@ -1006,6 +967,8 @@ bool find_apk_stored_entry(int apk_fd, uint64_t apk_size, const char* entry_name
             }
           }
           (void)raw_sys::sys_munmap(cd_mem, cd_map_bytes);
+        } else if (oom_out) {
+          *oom_out = true;
         }
       }
     }
@@ -1035,10 +998,13 @@ void sanitize_after_fork_child() noexcept { detail::g_cache_registry.sanitize_af
 ScopedBlobRef acquire_cached_elf(const char* raw_path, uint64_t known_slice_offset,
                                  bool have_known_slice_offset, bool want_debugdata,
                                  uint64_t expected_inode, uint32_t expected_dev_major,
-                                 uint32_t expected_dev_minor) noexcept {
-  return detail::g_cache_registry.get_or_build(
+                                 uint32_t expected_dev_minor, CacheError* error_out) noexcept {
+  CacheError error = CacheError::kUnavailable;
+  auto result = detail::g_cache_registry.get_or_build(
       raw_path, known_slice_offset, have_known_slice_offset, want_debugdata, expected_inode,
-      expected_dev_major, expected_dev_minor);
+      expected_dev_major, expected_dev_minor, error);
+  if (error_out != nullptr) *error_out = result ? CacheError::kNone : error;
+  return result;
 }
 
 void invalidate_cached_inode(uint32_t dev_major, uint32_t dev_minor, uint64_t inode) noexcept {

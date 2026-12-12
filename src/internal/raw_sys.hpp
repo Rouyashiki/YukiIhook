@@ -480,14 +480,18 @@ struct RawFileIdentity {
 }
 
 [[nodiscard]] inline void* sys_mmap(void* addr, size_t length, int prot, int flags, int fd,
-                                    uint64_t offset) noexcept {
+                                    uint64_t offset, bool* oom_out = nullptr) noexcept {
+  if (oom_out) *oom_out = false;
   if (length == 0) return MAP_FAILED;
 #if defined(__linux__) && (defined(__aarch64__) || defined(__x86_64__))
   const long rc =
       raw_call6(__NR_mmap, reinterpret_cast<uintptr_t>(addr), length, static_cast<uintptr_t>(prot),
                 static_cast<uintptr_t>(flags), static_cast<uintptr_t>(static_cast<long>(fd)),
                 static_cast<uintptr_t>(offset));
-  if (is_syscall_error(rc)) return MAP_FAILED;
+  if (is_syscall_error(rc)) {
+    if (oom_out) *oom_out = rc == -ENOMEM;
+    return MAP_FAILED;
+  }
   return reinterpret_cast<void*>(static_cast<uintptr_t>(rc));
 #elif defined(__linux__) && defined(__arm__)
   if ((offset & 0xfffULL) != 0ULL) return MAP_FAILED;
@@ -497,10 +501,15 @@ struct RawFileIdentity {
       raw_call6(__NR_mmap2, reinterpret_cast<uintptr_t>(addr), length, static_cast<uintptr_t>(prot),
                 static_cast<uintptr_t>(flags), static_cast<uintptr_t>(static_cast<long>(fd)),
                 static_cast<uintptr_t>(pgoff));
-  if (is_syscall_error(rc)) return MAP_FAILED;
+  if (is_syscall_error(rc)) {
+    if (oom_out) *oom_out = rc == -ENOMEM;
+    return MAP_FAILED;
+  }
   return reinterpret_cast<void*>(static_cast<uintptr_t>(rc));
 #else
-  return mmap(addr, length, prot, flags, fd, static_cast<off_t>(offset));
+  void* result = mmap(addr, length, prot, flags, fd, static_cast<off_t>(offset));
+  if (oom_out && result == MAP_FAILED) *oom_out = errno == ENOMEM;
+  return result;
 #endif
 }
 

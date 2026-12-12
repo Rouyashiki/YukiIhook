@@ -189,11 +189,24 @@ multiplexing a single 8-byte cave across `±16 MiB`), `A32_FAR_ABS`,
   - `yukiihook_c_enumerate_image_symbols` (`yukiihook::enumerate_image_symbols`):
     Single-image symbol iteration on a caller-supplied
     `yukiihook_c_image_view`, deduplicated across `.dynsym`, `.symtab` and
-    `.gnu_debugdata`. `.dynsym` is available even in `LITE`; `.symtab`,
-    `.gnu_debugdata` and `YUKIIHOOK_C_RESOLVE_NO_CACHE` require
-    `YUKIIHOOK_C_FEATURE_SYMBOL_RESOLVER`. `YUKIIHOOK_C_RESOLVE_PROVIDER` and
+    `.gnu_debugdata`. In-memory `.dynsym` iteration accepts
+    `YUKIIHOOK_C_RESOLVE_NO_CACHE` in all profiles, including `LITE`.
+    File-backed `.symtab` and `.gnu_debugdata` require
+    `YUKIIHOOK_C_FEATURE_SYMBOL_RESOLVER`. Decoding compressed data also needs
+    `YUKIIHOOK_ENABLE_DEBUGDATA_XZ`. With `NO_CACHE`, temporary file data lasts
+    only for this call and does not populate the persistent cache.
+    `YUKIIHOOK_C_RESOLVE_PROVIDER` and
     `YUKIIHOOK_C_RESOLVE_ALLOW_CLONE_SUFFIX` are rejected with
     `YUKIIHOOK_C_INVALID_ARGUMENT`.
+    The C++ visitor template requires a `noexcept` callable accepting
+    `(const SymbolInfo&, const char*, const char*)` and returning `bool`.
+    Return `true` to continue or `false` to stop. The C function pointer overload
+    uses zero to continue and nonzero to stop. Callers must keep exceptions
+    inside that callback. Copy any strings needed beyond the callback. Symbol
+    and version names are copied through their terminators within the ELF string
+    table. If temporary storage runs out, enumeration returns
+    `YUKIIHOOK_C_OUT_OF_MEMORY` and previously delivered entries remain partial
+    results.
   - `yukiihook_c_resolve_address` (`yukiihook::resolve_address`): Enhanced
     `dladdr` replacement with PAC stripping, private-module support, and exact
     `[sym, sym + size)` > exact-start > bounded-preceding symbol scoring.

@@ -113,7 +113,8 @@ struct LoadSegments {
 namespace detail {
 
 [[nodiscard]] bool find_apk_stored_entry(int apk_fd, uint64_t apk_size, const char* entry_name,
-                                         uint64_t* offset_out, uint64_t* size_out) noexcept;
+                                         uint64_t* offset_out, uint64_t* size_out,
+                                         bool* oom_out = nullptr) noexcept;
 
 struct FileIdentity {
   uint32_t dev_major = 0;
@@ -193,6 +194,7 @@ class ScopedBlobRef {
 };
 
 struct ScopedFileWindow {
+  bool oom = false;
   void* map_base = MAP_FAILED;
   size_t map_len = 0U;
   const uint8_t* ptr = nullptr;
@@ -218,7 +220,7 @@ struct ScopedFileWindow {
     const size_t intra = static_cast<size_t>(abs_offset - page_off);
     if (byte_len > SIZE_MAX - intra) return false;
     const size_t total = intra + static_cast<size_t>(byte_len);
-    void* mem = raw_sys::sys_mmap(nullptr, total, PROT_READ, MAP_PRIVATE, fd, page_off);
+    void* mem = raw_sys::sys_mmap(nullptr, total, PROT_READ, MAP_PRIVATE, fd, page_off, &oom);
     if (mem == MAP_FAILED) return false;
     map_base = mem;
     map_len = total;
@@ -236,12 +238,17 @@ void enumerate_cached_mappings_raw(EnumerateMappingsFn visit, void* ctx) noexcep
 using ScopedBlobRef = detail::ScopedBlobRef;
 using CacheBlob = detail::CacheBlob;
 
+// File-backed mapping failures can also be I/O errors. Only ENOMEM counts
+// as allocation failure for those mappings.
+enum class CacheError { kNone, kUnavailable, kOutOfMemory, kLimitExceeded };
+
 void sanitize_after_fork_child() noexcept;
 [[nodiscard]] ScopedBlobRef acquire_cached_elf(const char* raw_path, uint64_t known_slice_offset,
                                                bool have_known_slice_offset, bool want_debugdata,
                                                uint64_t expected_inode = 0ULL,
                                                uint32_t expected_dev_major = 0U,
-                                               uint32_t expected_dev_minor = 0U) noexcept;
+                                               uint32_t expected_dev_minor = 0U,
+                                               CacheError* error_out = nullptr) noexcept;
 void invalidate_cached_inode(uint32_t dev_major, uint32_t dev_minor, uint64_t inode) noexcept;
 void flush_all_cached_elfs() noexcept;
 

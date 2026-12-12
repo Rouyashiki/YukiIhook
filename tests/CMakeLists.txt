@@ -41,6 +41,51 @@ endif()
 
 # Single static internal library for white-box unit and fuzz targets.
 include("${YUKIIHOOK_ROOT}/cmake/YukiIhookSources.cmake")
+if(YUKIIHOOK_ENABLE_DEBUGDATA_XZ AND (YUKIIHOOK_ENABLE_SYMBOL_RESOLVER OR YUKIIHOOK_ENABLE_SYMBOL_HOOK))
+    add_executable(xz_allocation xz_allocation.cpp)
+    target_include_directories(xz_allocation PRIVATE "${YUKIIHOOK_ROOT}/src")
+    target_compile_features(xz_allocation PRIVATE cxx_std_17)
+    target_compile_options(xz_allocation PRIVATE ${_yh_test_cxx_flags} -fno-exceptions -fno-rtti)
+    add_test(NAME xz_allocation COMMAND xz_allocation)
+endif()
+
+if(NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_yh_elf_files OFF)
+    if(YUKIIHOOK_ENABLE_SYMBOL_RESOLVER OR YUKIIHOOK_ENABLE_SYMBOL_HOOK)
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        set(_yh_elf_files ${Python3_Interpreter_FOUND})
+    endif()
+    # Keep fault counters local to each executable. The in-memory fixture needs no file reader.
+    function(yukiihook_add_elf_test name)
+        add_executable(${name} ${name}.cpp ${ARGN} "${YUKIIHOOK_ROOT}/src/runtime/sig_guard.cpp")
+        target_compile_features(${name} PRIVATE cxx_std_17)
+        target_include_directories(${name} PRIVATE "${YUKIIHOOK_ROOT}/src" "${YUKIIHOOK_ROOT}/include")
+        set(defs ${YUKIIHOOK_COMPILE_DEFINITIONS})
+        list(FILTER defs EXCLUDE REGEX "^YUKIIHOOK_ENABLE_SIG_GUARD=")
+        target_compile_definitions(${name} PRIVATE ${defs} YUKIIHOOK_STATIC=1 YUKIIHOOK_ENABLE_SIG_GUARD=0
+            YUKIIHOOK_TEST_ELF_FILES=$<BOOL:${_yh_elf_files}>)
+        target_compile_options(${name} PRIVATE ${_yh_test_cxx_flags} -fno-exceptions -fno-rtti
+            -include "${CMAKE_CURRENT_SOURCE_DIR}/elf_cache_faults.hpp")
+        target_link_libraries(${name} PRIVATE Threads::Threads)
+        if(_yh_elf_files)
+            target_sources(${name} PRIVATE
+                "${YUKIIHOOK_ROOT}/src/elf/sym_cache.cpp"
+                "${YUKIIHOOK_ROOT}/src/elf/xz_minidec.cpp"
+                "${YUKIIHOOK_ROOT}/src/runtime/arena.cpp")
+            add_test(NAME ${name} COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/elf_cache.py"
+                $<TARGET_FILE:${name}> "${CMAKE_SIZEOF_VOID_P}" $<BOOL:${YUKIIHOOK_ENABLE_DEBUGDATA_XZ}>)
+        else()
+            add_test(NAME ${name} COMMAND ${name})
+        endif()
+    endfunction()
+    if(_yh_elf_files)
+        yukiihook_add_elf_test(elf_cache)
+    endif()
+    yukiihook_add_elf_test(elf_enumeration "${YUKIIHOOK_ROOT}/src/elf/bounds.cpp")
+    target_compile_options(elf_enumeration PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(elf_enumeration PRIVATE -Wl,--gc-sections)
+endif()
+
 add_library(yukiihook_internal STATIC EXCLUDE_FROM_ALL ${YUKIIHOOK_SOURCES})
 set_target_properties(yukiihook_internal PROPERTIES
     CXX_STANDARD 17

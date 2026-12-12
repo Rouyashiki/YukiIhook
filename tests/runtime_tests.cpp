@@ -1226,9 +1226,12 @@ void test_xz_sym_cache_elf_and_bounds() {
 #if YUKIIHOOK_ENABLE_SYMBOL_RESOLVER
   {
     yukiihook::elf_sym::detail::SymDedupTable dedup;
+    using Insert = decltype(dedup)::InsertResult;
     for (size_t i = 1U; i <= 70000U; ++i)
-      TEST_CHECK(dedup.insert(static_cast<uintptr_t>(0x10000U + i * 4U), "sym_dedup"));
-    TEST_CHECK(!dedup.insert(static_cast<uintptr_t>(0x10000U + 4U), "sym_dedup"));
+      TEST_CHECK(dedup.insert(static_cast<uintptr_t>(0x10000U + i * 4U), "sym_dedup") ==
+                 Insert::kInserted);
+    TEST_CHECK(dedup.insert(static_cast<uintptr_t>(0x10000U + 4U), "sym_dedup") ==
+               Insert::kDuplicate);
   }
 #endif
 

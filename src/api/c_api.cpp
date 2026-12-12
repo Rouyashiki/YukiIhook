@@ -1487,20 +1487,21 @@ YUKIIHOOK_API int32_t yukiihook_c_enumerate_image_symbols(const yukiihook_c_imag
                                              phdrs, phdr_bytes)) {
     return YUKIIHOOK_C_INVALID_ARGUMENT;
   }
-  bool stopped = false;
+  using yukiihook::elf_sym::EnumerationResult;
+  EnumerationResult result = EnumerationResult::kComplete;
   if (dynsym_only) {
-    yukiihook::elf_sym::enumerate_dynsym_in_image(
+    result = yukiihook::elf_sym::enumerate_dynsym_in_image(
         view->load_bias, phdrs, view->program_header_count, view->instance_token, view->name,
-        resolve_flags, visitor, user_data, &stopped);
+        resolve_flags, visitor, user_data);
   }
 #if YUKIIHOOK_ENABLE_SYMBOL_RESOLVER
   else {
-    yukiihook::elf_sym::enumerate_in_loaded_image(
+    result = yukiihook::elf_sym::enumerate_in_loaded_image(
         view->load_bias, phdrs, view->program_header_count, view->instance_token, view->name,
-        resolve_flags, visitor, user_data, &stopped);
+        resolve_flags, visitor, user_data);
   }
 #endif
-  return YUKIIHOOK_C_SUCCESS;
+  return yukiihook::elf_sym::enumeration_status(result);
 }
 
 YUKIIHOOK_API int32_t yukiihook_c_resolve_address(const void* address, uint32_t resolve_flags,
