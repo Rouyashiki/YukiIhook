@@ -41,6 +41,12 @@ endif()
 
 # Single static internal library for white-box unit and fuzz targets.
 include("${YUKIIHOOK_ROOT}/cmake/YukiIhookSources.cmake")
+foreach(unit IN LISTS YUKIIHOOK_SOURCES)
+    get_source_file_property(options "${unit}" COMPILE_OPTIONS)
+    if(NOT "-fno-exceptions" IN_LIST options OR NOT options MATCHES "no_exceptions[.]hpp")
+        message(FATAL_ERROR "Missing source-level exception policy for ${unit}")
+    endif()
+endforeach()
 if(YUKIIHOOK_ENABLE_DEBUGDATA_XZ AND (YUKIIHOOK_ENABLE_SYMBOL_RESOLVER OR YUKIIHOOK_ENABLE_SYMBOL_HOOK))
     add_executable(xz_allocation xz_allocation.cpp)
     target_include_directories(xz_allocation PRIVATE "${YUKIIHOOK_ROOT}/src")
@@ -50,6 +56,30 @@ if(YUKIIHOOK_ENABLE_DEBUGDATA_XZ AND (YUKIIHOOK_ENABLE_SYMBOL_RESOLVER OR YUKIIH
 endif()
 
 if(NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        foreach(_api IN ITEMS image symbol)
+            foreach(_mode IN ITEMS noexcept throwing conversion)
+                foreach(_eh IN ITEMS -fno-exceptions -fexceptions)
+                    set(_case "${_api}_visitor_${_mode}")
+                    if(_eh STREQUAL "-fexceptions")
+                        string(APPEND _case "_host_eh")
+                    endif()
+                    add_test(NAME ${_case} COMMAND "${CMAKE_CXX_COMPILER}"
+                        -std=c++17 ${_eh} -fno-rtti -fsyntax-only -DYUKIIHOOK_STATIC=1
+                        "-I${YUKIIHOOK_ROOT}/include"
+                        "-DYH_TEST_BY_NAME=$<STREQUAL:${_api},symbol>"
+                        "-DYH_TEST_THROWING=$<STREQUAL:${_mode},throwing>"
+                        "-DYH_TEST_CONVERSION=$<STREQUAL:${_mode},conversion>"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/image_visitor.cpp")
+                    if(NOT _mode STREQUAL "noexcept")
+                        set_tests_properties(${_case} PROPERTIES
+                            PASS_REGULAR_EXPRESSION "symbol visitor must be noexcept")
+                    endif()
+                endforeach()
+            endforeach()
+        endforeach()
+    endif()
+
     set(_yh_elf_files OFF)
     if(YUKIIHOOK_ENABLE_SYMBOL_RESOLVER OR YUKIIHOOK_ENABLE_SYMBOL_HOOK)
         find_package(Python3 COMPONENTS Interpreter QUIET)

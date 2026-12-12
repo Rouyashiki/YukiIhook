@@ -198,15 +198,18 @@ multiplexing a single 8-byte cave across `±16 MiB`), `A32_FAR_ABS`,
     `YUKIIHOOK_C_RESOLVE_PROVIDER` and
     `YUKIIHOOK_C_RESOLVE_ALLOW_CLONE_SUFFIX` are rejected with
     `YUKIIHOOK_C_INVALID_ARGUMENT`.
-    The C++ visitor template requires a `noexcept` callable accepting
-    `(const SymbolInfo&, const char*, const char*)` and returning `bool`.
-    Return `true` to continue or `false` to stop. The C function pointer overload
-    uses zero to continue and nonzero to stop. Callers must keep exceptions
-    inside that callback. Copy any strings needed beyond the callback. Symbol
-    and version names are copied through their terminators within the ELF string
-    table. If temporary storage runs out, enumeration returns
-    `YUKIIHOOK_C_OUT_OF_MEMORY` and previously delivered entries remain partial
-    results.
+  - Both enumeration templates require a `noexcept` visitor accepting
+    `(const SymbolInfo&, const char*, const char*)`. Its result must convert
+    implicitly to `bool` without throwing. Return `true` to continue or `false`
+    to stop. This also applies when the host enables exceptions. Visitors
+    that previously relied on `enumerate_symbols` rethrowing must handle any
+    exceptions internally and declare the callback `noexcept`.
+    The C function pointer overloads use zero to continue and nonzero to stop.
+    Callers must keep exceptions inside those callbacks. Copy any strings
+    needed beyond the callback. Symbol and version names are copied through
+    their terminators within the ELF string table. If temporary storage runs
+    out, enumeration returns `YUKIIHOOK_C_OUT_OF_MEMORY` and previously
+    delivered entries remain partial results.
   - `yukiihook_c_resolve_address` (`yukiihook::resolve_address`): Enhanced
     `dladdr` replacement with PAC stripping, private-module support, and exact
     `[sym, sym + size)` > exact-start > bounded-preceding symbol scoring.

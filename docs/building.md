@@ -69,6 +69,10 @@ target_include_directories(your_target PRIVATE ${YUKIIHOOK_INCLUDE_DIRS})
 target_compile_definitions(your_target PRIVATE ${YUKIIHOOK_EMBED_DEFINITIONS})
 ```
 
+Include this manifest in the directory that creates the target. It applies
+`-fno-exceptions` only to the YukiIhook source files. Host files keep their
+own compiler options.
+
 ### Self-Unmapping / Anonymous Host Retirement
 
 Hosts that unload or `munmap` their own image (for example, anonymous loaders

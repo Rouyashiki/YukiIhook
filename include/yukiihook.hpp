@@ -13,10 +13,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <new>
-#if defined(__cpp_exceptions)
-#include <exception>
-#endif
 #include <type_traits>
 #include <utility>
 
@@ -2186,6 +2184,25 @@ struct BacktraceFrameFlags {
   static constexpr uint32_t kTrampolineMapped = YUKIIHOOK_C_BT_FRAME_TRAMPOLINE_MAPPED;
 };
 
+namespace detail {
+template <typename Fn>
+struct SymbolVisitor {
+  static_assert(std::is_nothrow_invocable_r_v<bool, Fn&, const yukiihook_c_symbol_info&,
+                                              const char*, const char*>,
+                "symbol visitor must be noexcept including conversion to bool");
+  std::remove_reference_t<Fn>* fn;
+
+  static int visit(const yukiihook_c_symbol_info* info, const char* name, const char* ver,
+                   void* raw) noexcept {
+    auto* ctx = static_cast<SymbolVisitor*>(raw);
+    // Match the implicit conversion checked by is_nothrow_invocable_r.
+    const bool visit_next =
+        (*ctx->fn)(*info, name != nullptr ? name : "", ver != nullptr ? ver : "");
+    return visit_next ? 0 : 1;
+  }
+};
+}  // namespace detail
+
 [[nodiscard]] inline Error enumerate_symbols(
     const char* lib_name, yukiihook_c_symbol_visit_fn visitor, void* user_data = nullptr,
     uint32_t resolve_flags = YUKIIHOOK_C_RESOLVE_DEFAULT) noexcept {
@@ -2198,45 +2215,10 @@ template <typename Fn,
                            int> = 0>
 [[nodiscard]] inline Error enumerate_symbols(
     const char* lib_name, Fn&& visitor,
-    uint32_t resolve_flags =
-        YUKIIHOOK_C_RESOLVE_DEFAULT) noexcept(std::
-                                                  is_nothrow_invocable_v<
-                                                      Fn&, const yukiihook_c_symbol_info&,
-                                                      const char*, const char*>) {
-  struct Thunk {
-    std::remove_reference_t<Fn>* fn;
-#if defined(__cpp_exceptions)
-    std::exception_ptr ex;
-#endif
-  } ctx{&visitor
-#if defined(__cpp_exceptions)
-        ,
-        nullptr
-#endif
-  };
-  const auto rc = static_cast<Error>(yukiihook_c_enumerate_symbols(
-      lib_name, resolve_flags,
-      [](const yukiihook_c_symbol_info* info, const char* name, const char* ver,
-         void* raw) noexcept -> int {
-        auto* c = static_cast<Thunk*>(raw);
-#if defined(__cpp_exceptions)
-        try {
-          return (*c->fn)(*info, name != nullptr ? name : "", ver != nullptr ? ver : "") ? 0 : 1;
-        } catch (...) {
-          c->ex = std::current_exception();
-          return 1;
-        }
-#else
-        return (*c->fn)(*info, name != nullptr ? name : "", ver != nullptr ? ver : "") ? 0 : 1;
-#endif
-      },
-      &ctx));
-#if defined(__cpp_exceptions)
-  if (ctx.ex != nullptr) {
-    std::rethrow_exception(ctx.ex);
-  }
-#endif
-  return rc;
+    uint32_t resolve_flags = YUKIIHOOK_C_RESOLVE_DEFAULT) noexcept {
+  detail::SymbolVisitor<Fn> ctx{std::addressof(visitor)};
+  return static_cast<Error>(yukiihook_c_enumerate_symbols(
+      lib_name, resolve_flags, decltype(ctx)::visit, std::addressof(ctx)));
 }
 
 [[nodiscard]] inline Error enumerate_image_symbols(
@@ -2252,20 +2234,9 @@ template <typename Fn,
 [[nodiscard]] inline Error enumerate_image_symbols(
     const ImageView& view, Fn&& visitor,
     uint32_t resolve_flags = YUKIIHOOK_C_RESOLVE_DYNSYM) noexcept {
-  static_assert(std::is_nothrow_invocable_r_v<bool, Fn&, const yukiihook_c_symbol_info&,
-                                              const char*, const char*>,
-                "enumerate_image_symbols visitor must be noexcept and return bool");
-  struct Thunk {
-    std::remove_reference_t<Fn>* fn;
-  } ctx{&visitor};
+  detail::SymbolVisitor<Fn> ctx{std::addressof(visitor)};
   return static_cast<Error>(yukiihook_c_enumerate_image_symbols(
-      &view, resolve_flags,
-      [](const yukiihook_c_symbol_info* info, const char* name, const char* ver,
-         void* raw) noexcept -> int {
-        auto* c = static_cast<Thunk*>(raw);
-        return (*c->fn)(*info, name != nullptr ? name : "", ver != nullptr ? ver : "") ? 0 : 1;
-      },
-      &ctx));
+      &view, resolve_flags, decltype(ctx)::visit, std::addressof(ctx)));
 }
 
 [[nodiscard]] inline Result<AddressInfo> resolve_address(

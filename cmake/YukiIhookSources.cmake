@@ -112,6 +112,23 @@ if(_yh_src_eff_symbol_hook)
     )
 endif()
 
+# Keep host translation units independent when sources share a target.
+if(NOT CMAKE_SCRIPT_MODE_FILE)
+    set(_yh_no_exceptions_options -fno-exceptions
+        "$<$<COMPILE_LANGUAGE:CXX>:-include${CMAKE_CURRENT_LIST_DIR}/../src/no_exceptions.hpp>")
+    set_property(SOURCE ${YUKIIHOOK_SOURCES} APPEND PROPERTY COMPILE_OPTIONS
+        ${_yh_no_exceptions_options})
+endif()
+
+function(yukiihook_apply_embedded_source_options target)
+    if(TARGET "${target}" AND DEFINED YUKIIHOOK_SOURCES)
+        set_property(SOURCE ${YUKIIHOOK_SOURCES} TARGET_DIRECTORY "${target}" APPEND PROPERTY
+            COMPILE_OPTIONS
+            -fno-exceptions
+            "$<$<COMPILE_LANGUAGE:CXX>:-include${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/no_exceptions.hpp>")
+    endif()
+endfunction()
+
 set(YUKIIHOOK_COMPILE_DEFINITIONS)
 foreach(_yh_pair IN ITEMS
     "YUKIIHOOK_ENABLE_SYMBOL_HOOK:symbol_hook"

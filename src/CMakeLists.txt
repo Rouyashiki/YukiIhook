@@ -32,7 +32,7 @@ endif()
 
 target_compile_options(yukiihook PRIVATE
     ${YUKIIHOOK_COMPILE_OPTIONS}
-    -fno-exceptions
+    ${_yh_no_exceptions_options}
     -fno-rtti
     "$<$<COMPILE_LANGUAGE:CXX>:-fno-threadsafe-statics>"
     -funwind-tables
@@ -75,8 +75,9 @@ set(_yukiihook_no_unwind_sources
 if(NOT YUKIIHOOK_ENABLE_DWARF_SHADOW_UNWIND AND NOT YUKIIHOOK_ENABLE_BACKTRACER)
     list(APPEND _yukiihook_no_unwind_sources "${PROJECT_SOURCE_DIR}/src/engine/thread_table.cpp")
 endif()
-set_source_files_properties(${_yukiihook_no_unwind_sources} PROPERTIES
-    COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:-fno-unwind-tables>;$<$<NOT:$<CONFIG:Debug>>:-fno-asynchronous-unwind-tables>")
+set_property(SOURCE ${_yukiihook_no_unwind_sources} APPEND PROPERTY COMPILE_OPTIONS
+    "$<$<NOT:$<CONFIG:Debug>>:-fno-unwind-tables>"
+    "$<$<NOT:$<CONFIG:Debug>>:-fno-asynchronous-unwind-tables>")
 
 if(YUKIIHOOK_LTO)
     set(_yukiihook_lto_flag "-flto=full")
