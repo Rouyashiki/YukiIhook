@@ -41,6 +41,7 @@ BackendRegistry& backend_registry() noexcept {
 
 std::atomic<yukiihook_c_patch_checked_fn> g_public_userspace_patch_fn{nullptr};
 std::atomic<bool> g_active_backend_allows_userspace_quiesce{true};
+std::atomic<uint32_t> g_quiescer_oom_suppressed{0U};
 
 [[nodiscard]] yukiihook_c_patch_backend default_userspace_backend() noexcept {
   yukiihook_c_patch_backend backend{};
@@ -51,16 +52,20 @@ std::atomic<bool> g_active_backend_allows_userspace_quiesce{true};
   backend.user_data = nullptr;
   backend.capabilities = YUKIIHOOK_C_BACKEND_CAP_NONE;
   backend.reserved = 0U;
+  backend.pause_blocked_peers = nullptr;
+  backend.resume_blocked_peers = nullptr;
   return backend;
 }
 
 constexpr size_t kBackendSizeV1Base = offsetof(yukiihook_c_patch_backend, capabilities);
+constexpr size_t kBackendSizeV2Base = offsetof(yukiihook_c_patch_backend, pause_blocked_peers);
 constexpr uint32_t kKnownBackendCaps =
     YUKIIHOOK_C_BACKEND_CAP_CROSS_PAGE | YUKIIHOOK_C_BACKEND_CAP_NO_USERSPACE_QUIESCE |
     YUKIIHOOK_C_BACKEND_CAP_KERNEL_ICACHE_SYNC | YUKIIHOOK_C_BACKEND_CAP_NO_COW;
 
 [[nodiscard]] bool valid_backend_size(uint32_t struct_size) noexcept {
-  return struct_size == kBackendSizeV1Base || struct_size == sizeof(yukiihook_c_patch_backend);
+  return struct_size == kBackendSizeV1Base || struct_size == kBackendSizeV2Base ||
+         struct_size == sizeof(yukiihook_c_patch_backend);
 }
 
 [[nodiscard]] int32_t normalize_backend(const yukiihook_c_patch_backend& input,
@@ -73,10 +78,13 @@ constexpr uint32_t kKnownBackendCaps =
   normalized.struct_size = sizeof(normalized);
   if ((normalized.capabilities & ~kKnownBackendCaps) != 0U || normalized.reserved != 0U)
     return YUKIIHOOK_C_INVALID_ARGUMENT;
+  if ((normalized.pause_blocked_peers != nullptr) != (normalized.resume_blocked_peers != nullptr))
+    return YUKIIHOOK_C_INVALID_ARGUMENT;
 
   switch (normalized.kind) {
     case YUKIIHOOK_C_BACKEND_USERSPACE:
-      if (normalized.capabilities != YUKIIHOOK_C_BACKEND_CAP_NONE)
+      if (normalized.capabilities != YUKIIHOOK_C_BACKEND_CAP_NONE ||
+          normalized.pause_blocked_peers != nullptr || normalized.resume_blocked_peers != nullptr)
         return YUKIIHOOK_C_INVALID_ARGUMENT;
       if (normalized.patch_checked == nullptr ||
           normalized.patch_checked == g_public_userspace_patch_fn.load(std::memory_order_acquire)) {
@@ -91,7 +99,8 @@ constexpr uint32_t kKnownBackendCaps =
       return YUKIIHOOK_C_SUCCESS;
     case YUKIIHOOK_C_BACKEND_AUTO:
       if (normalized.patch_checked != nullptr || normalized.discard_cow != nullptr ||
-          normalized.capabilities != YUKIIHOOK_C_BACKEND_CAP_NONE)
+          normalized.capabilities != YUKIIHOOK_C_BACKEND_CAP_NONE ||
+          normalized.pause_blocked_peers != nullptr || normalized.resume_blocked_peers != nullptr)
         return YUKIIHOOK_C_INVALID_ARGUMENT;
       *out = default_userspace_backend();
       return YUKIIHOOK_C_SUCCESS;
@@ -291,6 +300,8 @@ struct PatchBackendTlsState {
   PreQuiesceBtiCache bti_cache{};
 #endif
   bool xom_flushed = false;
+  bool has_quiescer_override = false;
+  ActivePeerQuiescer quiescer_override{};
 };
 
 inline void cleanup_patch_backend_tls(PatchBackendTlsState& st) noexcept {
@@ -512,6 +523,62 @@ int32_t get_active_backend(yukiihook_c_patch_backend* out_backend) noexcept {
   return YUKIIHOOK_C_SUCCESS;
 }
 
+ScopedPeerQuiescerOverride::ScopedPeerQuiescerOverride(
+    ActivePeerQuiescer override_quiescer) noexcept {
+  PatchBackendTlsState* tls = patch_backend_tls_table().get_or_create();
+  if (tls == nullptr) {
+    g_quiescer_oom_suppressed.fetch_add(1U, std::memory_order_acq_rel);
+    oom_suppressed_ = true;
+    owner_pid_ = raw_sys::sys_getpid();
+    return;
+  }
+  active_ = true;
+  prev_has_override_ = tls->has_quiescer_override;
+  prev_override_ = tls->quiescer_override;
+  tls->has_quiescer_override = true;
+  tls->quiescer_override = override_quiescer.valid() ? override_quiescer : ActivePeerQuiescer{};
+}
+
+ScopedPeerQuiescerOverride::ScopedPeerQuiescerOverride(
+    const yukiihook_c_patch_backend& backend) noexcept
+    : ScopedPeerQuiescerOverride(peer_quiescer_from_backend(backend)) {}
+
+ScopedPeerQuiescerOverride::~ScopedPeerQuiescerOverride() noexcept {
+  if (oom_suppressed_) {
+    if (owner_pid_ <= 0 || owner_pid_ == raw_sys::sys_getpid()) {
+      g_quiescer_oom_suppressed.fetch_sub(1U, std::memory_order_acq_rel);
+    }
+    return;
+  }
+  if (!active_) return;
+  if (PatchBackendTlsState* tls = patch_backend_tls_table().find_current()) {
+    tls->has_quiescer_override = prev_has_override_;
+    tls->quiescer_override = prev_override_;
+  }
+}
+
+void adjust_peer_quiescer_oom_suppressed_for_test(int32_t delta) noexcept {
+  if (delta > 0) {
+    g_quiescer_oom_suppressed.fetch_add(static_cast<uint32_t>(delta), std::memory_order_acq_rel);
+  } else if (delta < 0) {
+    g_quiescer_oom_suppressed.fetch_sub(static_cast<uint32_t>(-delta), std::memory_order_acq_rel);
+  }
+}
+
+ActivePeerQuiescer resolve_active_peer_quiescer() noexcept {
+  if (const PatchBackendTlsState* tls = patch_backend_tls_table().find_current()) {
+    if (tls->has_quiescer_override) return tls->quiescer_override;
+  } else if (g_quiescer_oom_suppressed.load(std::memory_order_acquire) != 0U) {
+    return {};
+  }
+  BackendRegistry& reg = backend_registry();
+  arena::LockGuard<arena::InternalMutex> lock(reg.mutex);
+  if (!reg.initialized || reg.active.kind == YUKIIHOOK_C_BACKEND_USERSPACE) return {};
+  if (reg.active.pause_blocked_peers == nullptr || reg.active.resume_blocked_peers == nullptr)
+    return {};
+  return {reg.active.pause_blocked_peers, reg.active.resume_blocked_peers, reg.active.user_data};
+}
+
 int32_t resolve_backend(const yukiihook_c_patch_backend* override_backend,
                         yukiihook_c_patch_backend* resolved_out) noexcept {
   if (resolved_out == nullptr) return YUKIIHOOK_C_NULL_POINTER;
@@ -522,8 +589,13 @@ int32_t resolve_backend(const yukiihook_c_patch_backend* override_backend,
   if (!valid_backend_size(override_backend->struct_size)) return YUKIIHOOK_C_INVALID_ARGUMENT;
   if (override_backend->kind == YUKIIHOOK_C_BACKEND_AUTO &&
       override_backend->patch_checked == nullptr && override_backend->discard_cow == nullptr) {
-    if (override_backend->struct_size >= sizeof(yukiihook_c_patch_backend) &&
+    if (override_backend->struct_size >= kBackendSizeV2Base &&
         (override_backend->capabilities != 0U || override_backend->reserved != 0U)) {
+      return YUKIIHOOK_C_INVALID_ARGUMENT;
+    }
+    if (override_backend->struct_size >= sizeof(yukiihook_c_patch_backend) &&
+        (override_backend->pause_blocked_peers != nullptr ||
+         override_backend->resume_blocked_peers != nullptr)) {
       return YUKIIHOOK_C_INVALID_ARGUMENT;
     }
     resolved_out->struct_size = sizeof(*resolved_out);
@@ -890,6 +962,7 @@ uint8_t patch_bytes_checked(const yukiihook_c_patch_backend& backend, uintptr_t 
 #endif
 
   QuiesceGuard quiesce;
+  ScopedPeerQuiescerOverride quiescer_scope(backend);
   if (!single_thread) {
     if (need_tango_quiesced_sync && !tango_sync_plan->allow_multithread) {
       // Allow a just-joined thread's kernel task_struct to finish reaping from /proc/self/task.
@@ -1026,7 +1099,9 @@ bool discard_cow_checked(const yukiihook_c_patch_backend& backend, uintptr_t add
         (!within_page(addr, len) || !single_word_atomic || !cmodx_safe_word || len > 4U ||
          (guard_start < guard_end && guard_end > addr + len));
     if (need_userspace_quiesce) {
+      prewarm_patch_backend_tls();
       arena::LockGuard<arena::InternalRecursiveMutex> lock_guard(userspace_patch_lock());
+      ScopedPeerQuiescerOverride quiescer_scope(backend);
       QuiesceGuard quiesce;
       const uintptr_t gs = guard_start < guard_end ? guard_start : addr;
       const uintptr_t ge = guard_start < guard_end ? guard_end : (addr + len);
@@ -1081,6 +1156,7 @@ bool patch_backend_sanitize_after_fork_child() noexcept {
   backend_registry().mutex.reset_after_fork();
   userspace_patch_lock().reset_after_fork();
   g_batch_quiesced_tid.store(0, std::memory_order_release);
+  g_quiescer_oom_suppressed.store(0U, std::memory_order_release);
   bool queued_any = false;
 #if defined(__aarch64__)
   // Detach dead BTI cache overflow mappings (allocated via raw sys_mmap) onto an intrusive list
@@ -1133,10 +1209,10 @@ int32_t patch_backend_trim_idle_storage(bool single_threaded) noexcept {
   patch_backend_drain_deferred_fork_cleanup();
   const bool ok = patch_backend_tls_table().trim_idle_storage_if(
       single_threaded, [](const PatchBackendTlsState& st) noexcept {
+        if (st.has_quiescer_override) return false;
 #if defined(__aarch64__)
         return st.bti_cache.count == 0U && st.bti_cache.overflow == nullptr;
 #else
-        (void)st;
         return true;
 #endif
       });

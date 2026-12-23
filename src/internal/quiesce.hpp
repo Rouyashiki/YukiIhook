@@ -14,6 +14,7 @@
 
 #include "internal/arena.hpp"
 #include "internal/config.hpp"
+#include "yukiihook.h"
 
 #pragma GCC visibility push(hidden)
 
@@ -130,6 +131,12 @@ QuiesceState& state();
 [[nodiscard]] bool ensure_paused_capacity_locked(QuiesceState& st, uint32_t min_cap) noexcept;
 void release_dynamic_paused_locked(QuiesceState& st) noexcept;
 void apply_pc_redirect(void* raw_uctx, uintptr_t dst_pc, uint32_t flags) noexcept;
+void quiesce_handler(int, siginfo_t* info, void* uctx);
+[[nodiscard]] uint64_t quiesce_handler_entries() noexcept;
+[[nodiscard]] bool is_known_non_primary_stack_vma(const char* path) noexcept;
+[[nodiscard]] bool is_verified_android_primary_stack_vma(const char* path) noexcept;
+[[nodiscard]] bool query_peer_sig_blk(pid_t tid, uint64_t* out_sig_blk,
+                                      char* out_state = nullptr) noexcept;
 [[nodiscard]] bool is_peer_sleeping_with_sig_blocked(pid_t tid, int sig) noexcept;
 [[nodiscard]] bool tid_alive(pid_t pid, pid_t tid);
 
@@ -177,15 +184,21 @@ class QuiesceGuard {
                                                      const quiesce_detail::GuardRange* ranges,
                                                      size_t range_count) noexcept;
   [[nodiscard]] bool acquire_impl(const quiesce_detail::GuardRange* ranges, size_t range_count);
-  static bool resume_peers(uint32_t epoch, bool all_entered, bool uninstall_handler);
+  void release_external_peers() noexcept;
+  bool resume_peers(uint32_t epoch, bool all_entered, bool uninstall_handler);
 
   bool locked_ = false;
   bool acquired_ = false;
   bool paused_ = false;
   bool all_entered_ = false;
   bool migrations_committed_ = false;
+  bool ext_active_ = false;
   int sig_ = -1;
+  pid_t owner_pid_ = 0;
   uint32_t epoch_ = 0U;
+  uint64_t ext_session_ = 0ULL;
+  yukiihook_c_resume_peers_fn ext_resume_ = nullptr;
+  void* ext_user_data_ = nullptr;
   quiesce_detail::PendingMigrationBuffer pending_migrations_{};
 };
 

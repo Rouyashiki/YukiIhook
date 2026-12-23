@@ -14,6 +14,7 @@
 
 #if defined(__linux__)
 #include <dirent.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <link.h>
@@ -21,15 +22,25 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/ptrace.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__aarch64__) || defined(__arm__)
+#include <asm/ptrace.h>
+#elif defined(__x86_64__)
+#include <sys/user.h>
+#endif
 #endif
 
 #include "internal/arena.hpp"
 #include "internal/arm32_deflector.hpp"
 #include "internal/bounds.hpp"
 #include "internal/elf_sym.hpp"
+#include "internal/engine.hpp"
 #include "internal/fork_guard.hpp"
 #include "internal/insn_decode.hpp"
 #include "internal/patch_backend.hpp"
@@ -621,6 +632,908 @@ void test_quiesce_and_patch_backend(bool under_qemu) {
   yukiihook::set_pauth_lr_override_for_test(1);
   TEST_CHECK(yukiihook::process_pauth_lr_enabled());
   yukiihook::set_pauth_lr_override_for_test(-1);
+}
+
+bool read_task_sig_pnd(pid_t tid, uint64_t* out_pnd) {
+  char path[64]{};
+  std::snprintf(path, sizeof(path), "/proc/self/task/%d/status", static_cast<int>(tid));
+  FILE* f = std::fopen(path, "r");
+  if (f == nullptr) return false;
+  char line[256]{};
+  bool found = false;
+  while (std::fgets(line, sizeof(line), f) != nullptr) {
+    if (std::strncmp(line, "SigPnd:\t", 8U) == 0) {
+      *out_pnd = std::strtoull(line + 8U, nullptr, 16);
+      found = true;
+      break;
+    }
+  }
+  std::fclose(f);
+  return found;
+}
+
+bool sock_write_all(int fd, const void* buf, size_t len) {
+  const auto* p = static_cast<const uint8_t*>(buf);
+  while (len != 0U) {
+    const ssize_t n = write(fd, p, len);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    p += static_cast<size_t>(n);
+    len -= static_cast<size_t>(n);
+  }
+  return true;
+}
+
+bool sock_read_all(int fd, void* buf, size_t len) {
+  auto* p = static_cast<uint8_t*>(buf);
+  while (len != 0U) {
+    const ssize_t n = read(fd, p, len);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    p += static_cast<size_t>(n);
+    len -= static_cast<size_t>(n);
+  }
+  return true;
+}
+
+bool helper_read_frame(pid_t tid, yukiihook_c_paused_peer_frame* out) {
+  *out = {};
+  out->tid = tid;
+#if defined(__aarch64__)
+  struct user_pt_regs regs{};
+  struct iovec iov{&regs, sizeof(regs)};
+  if (ptrace(PTRACE_GETREGSET, tid, reinterpret_cast<void*>(NT_PRSTATUS), &iov) != 0 ||
+      iov.iov_len < sizeof(regs)) {
+    return false;
+  }
+  out->pc = static_cast<uintptr_t>(regs.pc);
+  out->sp = static_cast<uintptr_t>(regs.sp);
+  out->lr = static_cast<uintptr_t>(regs.regs[30]);
+  out->arch_flags = static_cast<uint64_t>(regs.pstate);
+  return true;
+#elif defined(__arm__)
+  struct pt_regs regs{};
+  struct iovec iov{&regs, sizeof(regs)};
+  if (ptrace(PTRACE_GETREGSET, tid, reinterpret_cast<void*>(NT_PRSTATUS), &iov) != 0 ||
+      iov.iov_len < sizeof(regs)) {
+    return false;
+  }
+  out->pc = static_cast<uintptr_t>(regs.ARM_pc & ~1UL);
+  out->sp = static_cast<uintptr_t>(regs.ARM_sp);
+  out->lr = static_cast<uintptr_t>(regs.ARM_lr & ~1UL);
+  out->arch_flags = static_cast<uint64_t>(regs.ARM_cpsr);
+  return true;
+#elif defined(__x86_64__)
+  struct user_regs_struct regs{};
+  struct iovec iov{&regs, sizeof(regs)};
+  if (ptrace(PTRACE_GETREGSET, tid, reinterpret_cast<void*>(NT_PRSTATUS), &iov) != 0 ||
+      iov.iov_len < sizeof(regs)) {
+    return false;
+  }
+  out->pc = static_cast<uintptr_t>(regs.rip);
+  out->sp = static_cast<uintptr_t>(regs.rsp);
+  out->arch_flags = static_cast<uint64_t>(regs.eflags);
+  return true;
+#else
+  (void)tid;
+  return false;
+#endif
+}
+
+struct ExtPtraceHelper {
+  pid_t child = -1;
+  int sock = -1;
+  std::atomic<uint32_t> pause_calls{0U};
+  std::atomic<uint32_t> resume_calls{0U};
+
+  void start() {
+    int fds[2]{-1, -1};
+    TEST_CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) == 0);
+    const pid_t pid = fork();
+    TEST_CHECK(pid >= 0);
+    if (pid == 0) {
+      close(fds[0]);
+      const int cfd = fds[1];
+      uint32_t count = 0U;
+      while (sock_read_all(cfd, &count, sizeof(count))) {
+        if (count == 0U || count > 64U) _exit(2);
+        std::vector<int32_t> tids(count);
+        if (!sock_read_all(cfd, tids.data(), count * sizeof(int32_t))) _exit(2);
+        std::vector<yukiihook_c_paused_peer_frame> frames(count);
+        std::vector<std::pair<int32_t, int>> attached;
+        bool ok = true;
+        for (uint32_t i = 0U; i != count; ++i) {
+          const pid_t tid = tids[i];
+          if (ptrace(PTRACE_SEIZE, tid, nullptr, nullptr) != 0) {
+            ok = false;
+            break;
+          }
+          attached.emplace_back(tid, 0);
+          if (ptrace(PTRACE_INTERRUPT, tid, nullptr, nullptr) != 0) {
+            ok = false;
+            break;
+          }
+          int status = 0;
+          bool stopped = false;
+          for (int k = 0; k < 1000; ++k) {
+            const pid_t r = wait4(tid, &status, __WALL | WNOHANG, nullptr);
+            if (r == tid) {
+              if (WIFSTOPPED(status)) {
+                if ((status >> 16) != PTRACE_EVENT_STOP) {
+                  attached.back().second = WSTOPSIG(status);
+                }
+                if (!helper_read_frame(tid, &frames[i])) ok = false;
+                stopped = true;
+                break;
+              }
+              ok = false;
+              break;
+            }
+            if (r < 0 && errno != EINTR) {
+              ok = false;
+              break;
+            }
+            usleep(200);
+          }
+          if (!stopped || !ok) {
+            ok = false;
+            break;
+          }
+        }
+        auto detach_all = [&]() {
+          for (auto it = attached.rbegin(); it != attached.rend(); ++it) {
+            (void)ptrace(PTRACE_DETACH, it->first, nullptr,
+                         reinterpret_cast<void*>(static_cast<uintptr_t>(it->second)));
+          }
+          attached.clear();
+        };
+        uint8_t ok_byte = ok ? 1U : 0U;
+        if (!sock_write_all(cfd, &ok_byte, 1U)) {
+          detach_all();
+          _exit(3);
+        }
+        if (!ok) {
+          detach_all();
+          continue;
+        }
+        if (!sock_write_all(cfd, frames.data(), count * sizeof(frames[0]))) {
+          detach_all();
+          _exit(3);
+        }
+        uint8_t cmd = 0U;
+        (void)sock_read_all(cfd, &cmd, 1U);
+        detach_all();
+        uint8_t ack = 1U;
+        if (!sock_write_all(cfd, &ack, 1U)) _exit(3);
+      }
+      close(cfd);
+      _exit(0);
+    }
+    close(fds[1]);
+    child = pid;
+    sock = fds[0];
+#ifdef PR_SET_PTRACER
+    (void)prctl(PR_SET_PTRACER, child, 0, 0, 0);
+#endif
+  }
+
+  void stop() {
+    if (sock >= 0) {
+      close(sock);
+      sock = -1;
+    }
+    if (child > 0) {
+      int st = 0;
+      (void)waitpid(child, &st, 0);
+      child = -1;
+    }
+  }
+
+  static int pause_cb(const int32_t* tids, size_t count, yukiihook_c_paused_peer_frame* out_frames,
+                      uint64_t* out_session, void* user_data) {
+    auto* self = static_cast<ExtPtraceHelper*>(user_data);
+    self->pause_calls.fetch_add(1U, std::memory_order_relaxed);
+    const uint32_t cnt = static_cast<uint32_t>(count);
+    uint8_t ok = 0U;
+    if (!sock_write_all(self->sock, &cnt, sizeof(cnt)) ||
+        !sock_write_all(self->sock, tids, count * sizeof(int32_t)) ||
+        !sock_read_all(self->sock, &ok, 1U) || ok == 0U ||
+        !sock_read_all(self->sock, out_frames, count * sizeof(yukiihook_c_paused_peer_frame))) {
+      return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+    }
+    *out_session = 1ULL;
+    return YUKIIHOOK_C_SUCCESS;
+  }
+
+  static void resume_cb(uint64_t session, void* user_data) {
+    auto* self = static_cast<ExtPtraceHelper*>(user_data);
+    if (session == 0ULL) return;
+    self->resume_calls.fetch_add(1U, std::memory_order_relaxed);
+    const uint8_t cmd = 1U;
+    uint8_t ack = 0U;
+    TEST_CHECK(sock_write_all(self->sock, &cmd, 1U));
+    TEST_CHECK(sock_read_all(self->sock, &ack, 1U) && ack == 1U);
+  }
+};
+
+extern "C" __attribute__((noinline)) int yh_ext_quiesce_target(int x) {
+  volatile int v = x;
+  v = v * 3;
+  v = v + 7;
+  v = v ^ 0x55;
+  v = v + 11;
+  return v;
+}
+
+extern "C" __attribute__((noinline)) int yh_ext_quiesce_target2(int x) {
+  volatile int v = x + 3;
+  v = v * 5;
+  v = v ^ 0x33;
+  v = v + 17;
+  return v;
+}
+
+#if defined(__aarch64__) || defined(__arm__)
+using ExtQuiesceFn = int (*)(int);
+ExtQuiesceFn g_ext_quiesce_orig = nullptr;
+ExtQuiesceFn g_ext_quiesce_orig2 = nullptr;
+
+int yh_ext_quiesce_replacement(int x) { return g_ext_quiesce_orig(x) + 1000; }
+int yh_ext_quiesce_replacement2(int x) { return g_ext_quiesce_orig2(x) + 2000; }
+
+#if YUKIIHOOK_ENABLE_LISTENER
+extern "C"
+    __attribute__((noinline)) int yh_ext_quiesce_listener_target(int x,
+                                                                 std::atomic<pid_t>* ready_tid,
+                                                                 uint32_t* stop_word) {
+  uint64_t rt_mask = 0ULL;
+  for (int s = SIGRTMIN; s <= SIGRTMAX; ++s) {
+    if (s >= 1 && s <= 64) rt_mask |= (uint64_t{1} << static_cast<unsigned>(s - 1));
+  }
+  uint64_t prev_mask = 0ULL;
+  (void)syscall(__NR_rt_sigprocmask, SIG_BLOCK, &rt_mask, &prev_mask, sizeof(rt_mask));
+  ready_tid->store(yukiihook::raw_sys::sys_gettid(), std::memory_order_release);
+  while (__atomic_load_n(stop_word, __ATOMIC_ACQUIRE) == 0U) {
+    yukiihook::raw_sys::sys_futex_wait_private(stop_word, 0U);
+  }
+  (void)syscall(__NR_rt_sigprocmask, SIG_SETMASK, &prev_mask, nullptr, sizeof(prev_mask));
+  volatile int v = x + 42;
+  return v;
+}
+#endif
+#endif
+
+void test_partial_rt_blocked_signal_rotation() {
+  const int blocked_sig = SIGRTMAX - 2;
+  if (blocked_sig <= SIGRTMIN) return;
+  TEST_CHECK(wait_quiesce_idle());
+  std::atomic<pid_t> mtid{0};
+  alignas(4) uint32_t stop_word = 0U;
+  std::thread peer([&]() {
+    uint64_t mask = uint64_t{1} << static_cast<unsigned>(blocked_sig - 1);
+    TEST_CHECK(syscall(__NR_rt_sigprocmask, SIG_BLOCK, &mask, nullptr, sizeof(mask)) == 0);
+    mtid.store(yukiihook::raw_sys::sys_gettid(), std::memory_order_release);
+    while (__atomic_load_n(&stop_word, __ATOMIC_ACQUIRE) == 0U) {
+      yukiihook::raw_sys::sys_futex_wait_private(&stop_word, 0U);
+    }
+  });
+  pid_t ptid = 0;
+  while ((ptid = mtid.load(std::memory_order_acquire)) == 0) sched_yield();
+  bool sleeping = false;
+  for (int i = 0; i < 200 && !sleeping; ++i) {
+    sleeping = yukiihook::quiesce_detail::is_peer_sleeping_with_sig_blocked(ptid, blocked_sig);
+    if (!sleeping) usleep(1000);
+  }
+  TEST_CHECK(sleeping);
+  {
+    yukiihook::QuiesceGuard g;
+    TEST_CHECK(g.acquire(0x10000U, 0x10008U));
+    TEST_CHECK(yukiihook::quiesce_detail::state().installed_sig != blocked_sig);
+  }
+  __atomic_store_n(&stop_word, 1U, __ATOMIC_RELEASE);
+  yukiihook::raw_sys::sys_futex_wake_private(&stop_word, 1);
+  peer.join();
+  TEST_CHECK(wait_quiesce_idle());
+
+  // With one peer masking all RT signals and another masking only the currently installed signal,
+  // rotation must still avoid the partially blocked signal and route only the all-RT-blocked peer
+  // to the external quiescer.
+  const int prev_sig = yukiihook::quiesce_detail::state().installed_sig > 0
+                           ? yukiihook::quiesce_detail::state().installed_sig
+                           : blocked_sig;
+  struct PartialRotateCtx {
+    std::atomic<pid_t> all_tid{0};
+    std::atomic<pid_t> part_tid{0};
+    std::atomic<uint32_t> pauses{0U};
+    std::atomic<uint32_t> resumes{0U};
+    std::atomic<bool> saw_all{false};
+    std::atomic<bool> saw_part{false};
+  } pctx;
+  alignas(4) uint32_t stop_word2 = 0U;
+  std::thread all_rt_peer([&]() {
+    uint64_t rt_mask = 0ULL;
+    for (int s = SIGRTMIN; s <= SIGRTMAX; ++s) {
+      if (s >= 1 && s <= 64) rt_mask |= (uint64_t{1} << static_cast<unsigned>(s - 1));
+    }
+    TEST_CHECK(syscall(__NR_rt_sigprocmask, SIG_BLOCK, &rt_mask, nullptr, sizeof(rt_mask)) == 0);
+    pctx.all_tid.store(yukiihook::raw_sys::sys_gettid(), std::memory_order_release);
+    while (__atomic_load_n(&stop_word2, __ATOMIC_ACQUIRE) == 0U) {
+      yukiihook::raw_sys::sys_futex_wait_private(&stop_word2, 0U);
+    }
+  });
+  std::thread partial_peer([&]() {
+    uint64_t mask = uint64_t{1} << static_cast<unsigned>(prev_sig - 1);
+    TEST_CHECK(syscall(__NR_rt_sigprocmask, SIG_BLOCK, &mask, nullptr, sizeof(mask)) == 0);
+    pctx.part_tid.store(yukiihook::raw_sys::sys_gettid(), std::memory_order_release);
+    while (__atomic_load_n(&stop_word2, __ATOMIC_ACQUIRE) == 0U) {
+      yukiihook::raw_sys::sys_futex_wait_private(&stop_word2, 0U);
+    }
+  });
+  pid_t atid = 0, part_tid = 0;
+  while ((atid = pctx.all_tid.load(std::memory_order_acquire)) == 0) sched_yield();
+  while ((part_tid = pctx.part_tid.load(std::memory_order_acquire)) == 0) sched_yield();
+  bool both_sleeping = false;
+  for (int i = 0; i < 200 && !both_sleeping; ++i) {
+    both_sleeping =
+        yukiihook::quiesce_detail::is_peer_sleeping_with_sig_blocked(atid, prev_sig) &&
+        yukiihook::quiesce_detail::is_peer_sleeping_with_sig_blocked(part_tid, prev_sig);
+    if (!both_sleeping) usleep(1000);
+  }
+  TEST_CHECK(both_sleeping);
+  auto part_pause = [](const int32_t* tids, size_t count, yukiihook_c_paused_peer_frame* out_frames,
+                       uint64_t* out_session, void* user_data) -> int {
+    auto* c = static_cast<PartialRotateCtx*>(user_data);
+    c->pauses.fetch_add(1U, std::memory_order_relaxed);
+    for (size_t i = 0U; i != count; ++i) {
+      if (tids[i] == c->all_tid.load(std::memory_order_relaxed)) c->saw_all.store(true);
+      if (tids[i] == c->part_tid.load(std::memory_order_relaxed)) c->saw_part.store(true);
+      out_frames[i] = {};
+      out_frames[i].tid = tids[i];
+      out_frames[i].pc = 0x1000U;
+    }
+    *out_session = 66ULL;
+    return YUKIIHOOK_C_SUCCESS;
+  };
+  auto part_resume = [](uint64_t session, void* user_data) {
+    TEST_CHECK(session == 66ULL);
+    static_cast<PartialRotateCtx*>(user_data)->resumes.fetch_add(1U, std::memory_order_relaxed);
+  };
+  yukiihook_c_patch_backend part_be{};
+  part_be.struct_size = sizeof(part_be);
+  part_be.kind = YUKIIHOOK_C_BACKEND_KERNEL;
+  part_be.patch_checked = yukiihook_c_userspace_patch_checked;
+  part_be.user_data = &pctx;
+  part_be.pause_blocked_peers = part_pause;
+  part_be.resume_blocked_peers = part_resume;
+  TEST_CHECK(yukiihook_c_set_backend(&part_be) == YUKIIHOOK_C_SUCCESS);
+  {
+    yukiihook::QuiesceGuard g;
+    TEST_CHECK(g.acquire(0x10000U, 0x10008U));
+    TEST_CHECK(yukiihook::quiesce_detail::state().installed_sig != prev_sig);
+  }
+  TEST_CHECK(pctx.pauses.load() >= 1U && pctx.resumes.load() == pctx.pauses.load());
+  TEST_CHECK(pctx.saw_all.load() && !pctx.saw_part.load());
+  TEST_CHECK(yukiihook_c_set_backend(nullptr) == YUKIIHOOK_C_SUCCESS);
+  __atomic_store_n(&stop_word2, 1U, __ATOMIC_RELEASE);
+  yukiihook::raw_sys::sys_futex_wake_private(&stop_word2, 2);
+  all_rt_peer.join();
+  partial_peer.join();
+  TEST_CHECK(wait_quiesce_idle());
+}
+
+void test_external_quiescer_contracts(bool under_qemu) {
+  auto dummy_patch = [](uintptr_t addr, const void* exp, const void* rep, size_t len,
+                        uint32_t flags, void*) -> uint8_t {
+    return yukiihook_c_userspace_patch_checked(addr, exp, rep, len, flags, nullptr);
+  };
+  auto dummy_pause = [](const int32_t*, size_t, yukiihook_c_paused_peer_frame*, uint64_t*,
+                        void*) -> int { return YUKIIHOOK_C_CONCURRENT_UNSAFE; };
+  auto dummy_resume = [](uint64_t, void*) {};
+
+  // Reject unpaired callbacks and userspace/auto backends carrying external quiescers.
+  yukiihook_c_patch_backend bad_be{};
+  bad_be.struct_size = sizeof(bad_be);
+  bad_be.kind = YUKIIHOOK_C_BACKEND_KERNEL;
+  bad_be.patch_checked = dummy_patch;
+  bad_be.pause_blocked_peers = dummy_pause;
+  TEST_CHECK(yukiihook_c_set_backend(&bad_be) == YUKIIHOOK_C_INVALID_ARGUMENT);
+  bad_be.pause_blocked_peers = nullptr;
+  bad_be.resume_blocked_peers = dummy_resume;
+  TEST_CHECK(yukiihook_c_set_backend(&bad_be) == YUKIIHOOK_C_INVALID_ARGUMENT);
+  bad_be.kind = YUKIIHOOK_C_BACKEND_USERSPACE;
+  bad_be.pause_blocked_peers = dummy_pause;
+  TEST_CHECK(yukiihook_c_set_backend(&bad_be) == YUKIIHOOK_C_INVALID_ARGUMENT);
+  bad_be.kind = YUKIIHOOK_C_BACKEND_AUTO;
+  bad_be.patch_checked = nullptr;
+  TEST_CHECK(yukiihook_c_set_backend(&bad_be) == YUKIIHOOK_C_INVALID_ARGUMENT);
+
+  // V2-sized backend descriptors remain valid.
+  yukiihook_c_patch_backend v2_be{};
+  v2_be.struct_size =
+      static_cast<uint32_t>(offsetof(yukiihook_c_patch_backend, pause_blocked_peers));
+  v2_be.kind = YUKIIHOOK_C_BACKEND_KERNEL;
+  v2_be.patch_checked = dummy_patch;
+  TEST_CHECK(yukiihook_c_set_backend(&v2_be) == YUKIIHOOK_C_SUCCESS);
+  TEST_CHECK(yukiihook_c_set_backend(nullptr) == YUKIIHOOK_C_SUCCESS);
+
+  // Stack VMA classification contracts for external ptrace frames (P2-1).
+  TEST_CHECK(yukiihook::quiesce_detail::is_verified_android_primary_stack_vma("[stack]"));
+  TEST_CHECK(yukiihook::quiesce_detail::is_verified_android_primary_stack_vma("[stack:1234]"));
+  TEST_CHECK(yukiihook::quiesce_detail::is_verified_android_primary_stack_vma(
+      "[anon:stack_and_tls:1234]"));
+  TEST_CHECK(!yukiihook::quiesce_detail::is_verified_android_primary_stack_vma(""));
+  TEST_CHECK(!yukiihook::quiesce_detail::is_verified_android_primary_stack_vma(nullptr));
+  TEST_CHECK(!yukiihook::quiesce_detail::is_verified_android_primary_stack_vma("[heap]"));
+  TEST_CHECK(
+      !yukiihook::quiesce_detail::is_verified_android_primary_stack_vma("[anon:signal stack]"));
+  TEST_CHECK(
+      !yukiihook::quiesce_detail::is_verified_android_primary_stack_vma("[anon:scudo:primary]"));
+  TEST_CHECK(
+      !yukiihook::quiesce_detail::is_verified_android_primary_stack_vma("[anon:libc_malloc]"));
+  TEST_CHECK(yukiihook::quiesce_detail::is_known_non_primary_stack_vma("[heap]"));
+  TEST_CHECK(yukiihook::quiesce_detail::is_known_non_primary_stack_vma("[anon:scudo:primary]"));
+  TEST_CHECK(yukiihook::quiesce_detail::is_known_non_primary_stack_vma("[anon:libc_malloc]"));
+  TEST_CHECK(yukiihook::quiesce_detail::is_known_non_primary_stack_vma("[anon:signal stack]"));
+  TEST_CHECK(yukiihook::quiesce_detail::is_known_non_primary_stack_vma("[anon:altstack]"));
+  TEST_CHECK(!yukiihook::quiesce_detail::is_known_non_primary_stack_vma("[stack]"));
+  TEST_CHECK(
+      !yukiihook::quiesce_detail::is_known_non_primary_stack_vma("[anon:stack_and_tls:1234]"));
+  TEST_CHECK(!yukiihook::quiesce_detail::is_known_non_primary_stack_vma(""));
+  TEST_CHECK(!yukiihook::quiesce_detail::is_known_non_primary_stack_vma(nullptr));
+
+  // TLS OOM suppression must fail closed when a thread lacks a TLS override slot (P3-1).
+  {
+    yukiihook_c_patch_backend oom_be{};
+    oom_be.struct_size = sizeof(oom_be);
+    oom_be.kind = YUKIIHOOK_C_BACKEND_KERNEL;
+    oom_be.patch_checked = dummy_patch;
+    oom_be.pause_blocked_peers = dummy_pause;
+    oom_be.resume_blocked_peers = dummy_resume;
+    TEST_CHECK(yukiihook_c_set_backend(&oom_be) == YUKIIHOOK_C_SUCCESS);
+    yukiihook::detail::adjust_peer_quiescer_oom_suppressed_for_test(1);
+    std::atomic<bool> saw_valid_suppressed{true};
+    std::thread t1([&]() {
+      saw_valid_suppressed.store(yukiihook::detail::resolve_active_peer_quiescer().valid(),
+                                 std::memory_order_release);
+    });
+    t1.join();
+    TEST_CHECK(!saw_valid_suppressed.load(std::memory_order_acquire));
+    yukiihook::detail::adjust_peer_quiescer_oom_suppressed_for_test(-1);
+    std::atomic<bool> saw_valid_restored{false};
+    std::thread t2([&]() {
+      saw_valid_restored.store(yukiihook::detail::resolve_active_peer_quiescer().valid(),
+                               std::memory_order_release);
+    });
+    t2.join();
+    TEST_CHECK(saw_valid_restored.load(std::memory_order_acquire));
+    TEST_CHECK(yukiihook_c_set_backend(nullptr) == YUKIIHOOK_C_SUCCESS);
+  }
+
+  // QEMU translates guest RT signals in host /proc/<pid>/status SigBlk.
+  if (under_qemu) return;
+
+  // Mock external quiescer returning a PC inside [guard_start, guard_end) must reject even with
+  // relocs.
+  struct ConflictCtx {
+    std::atomic<uint32_t> pauses{0U};
+    std::atomic<uint32_t> resumes{0U};
+  } cctx;
+  auto conflict_pause = [](const int32_t* tids, size_t count,
+                           yukiihook_c_paused_peer_frame* out_frames, uint64_t* out_session,
+                           void* user_data) -> int {
+    auto* c = static_cast<ConflictCtx*>(user_data);
+    c->pauses.fetch_add(1U, std::memory_order_relaxed);
+    for (size_t i = 0U; i != count; ++i) {
+      out_frames[i] = {};
+      out_frames[i].tid = tids[i];
+      out_frames[i].pc = 0x20004U;
+    }
+    *out_session = 77ULL;
+    return YUKIIHOOK_C_SUCCESS;
+  };
+  auto conflict_resume = [](uint64_t session, void* user_data) {
+    TEST_CHECK(session == 77ULL);
+    static_cast<ConflictCtx*>(user_data)->resumes.fetch_add(1U, std::memory_order_relaxed);
+  };
+  yukiihook_c_patch_backend conflict_be{};
+  conflict_be.struct_size = sizeof(conflict_be);
+  conflict_be.kind = YUKIIHOOK_C_BACKEND_KERNEL;
+  conflict_be.patch_checked = dummy_patch;
+  conflict_be.user_data = &cctx;
+  conflict_be.pause_blocked_peers = conflict_pause;
+  conflict_be.resume_blocked_peers = conflict_resume;
+  TEST_CHECK(yukiihook_c_set_backend(&conflict_be) == YUKIIHOOK_C_SUCCESS);
+
+  std::atomic<pid_t> mtid{0};
+  alignas(4) uint32_t stop_word = 0U;
+  std::thread blocked_peer([&]() {
+    uint64_t rt_mask = 0ULL;
+    for (int s = SIGRTMIN; s <= SIGRTMAX; ++s) {
+      if (s >= 1 && s <= 64) rt_mask |= (uint64_t{1} << static_cast<unsigned>(s - 1));
+    }
+    TEST_CHECK(syscall(__NR_rt_sigprocmask, SIG_BLOCK, &rt_mask, nullptr, sizeof(rt_mask)) == 0);
+    mtid.store(yukiihook::raw_sys::sys_gettid(), std::memory_order_release);
+    while (__atomic_load_n(&stop_word, __ATOMIC_ACQUIRE) == 0U) {
+      yukiihook::raw_sys::sys_futex_wait_private(&stop_word, 0U);
+    }
+  });
+  pid_t ptid = 0;
+  while ((ptid = mtid.load(std::memory_order_acquire)) == 0) sched_yield();
+  bool peer_sleeping = false;
+  for (int i = 0; i < 200 && !peer_sleeping; ++i) {
+    peer_sleeping = yukiihook::quiesce_detail::is_peer_sleeping_with_sig_blocked(ptid, SIGRTMIN);
+    if (!peer_sleeping) usleep(1000);
+  }
+  TEST_CHECK(peer_sleeping);
+  uint64_t pnd_before = 0ULL;
+  TEST_CHECK(read_task_sig_pnd(ptid, &pnd_before));
+
+  {
+    const yukiihook::quiesce_detail::PcRelocEntry reloc{0x20004U, 0x30004U, 0U};
+    yukiihook::QuiesceGuard g;
+    TEST_CHECK(!g.acquire(0x20000U, 0x20010U, 0U, 0U, &reloc, 1U));
+    TEST_CHECK(cctx.pauses.load() >= 1U && cctx.resumes.load() == cctx.pauses.load());
+  }
+  uint64_t pnd_after_mock = 0ULL;
+  TEST_CHECK(read_task_sig_pnd(ptid, &pnd_after_mock) && pnd_after_mock == pnd_before);
+  TEST_CHECK(yukiihook_c_set_backend(nullptr) == YUKIIHOOK_C_SUCCESS);
+
+  // External peer paused inside quiesce_handler entry prologue must be treated as a race and
+  // retried/rejected; resume_blocked_peers must observe phase == 2U (P1-1).
+  {
+    struct PrologueCtx {
+      std::atomic<uint32_t> pauses{0U};
+      std::atomic<uint32_t> resumes{0U};
+      std::atomic<uint32_t> bad_phase{0U};
+    } pctx;
+    auto prologue_pause = [](const int32_t* tids, size_t count,
+                             yukiihook_c_paused_peer_frame* out_frames, uint64_t* out_session,
+                             void* user_data) -> int {
+      static_cast<PrologueCtx*>(user_data)->pauses.fetch_add(1U, std::memory_order_relaxed);
+      const uintptr_t hpc =
+          reinterpret_cast<uintptr_t>(&yukiihook::quiesce_detail::quiesce_handler) + 4U;
+      for (size_t i = 0U; i != count; ++i) {
+        out_frames[i] = {};
+        out_frames[i].tid = tids[i];
+        out_frames[i].pc = hpc;
+      }
+      *out_session = 78ULL;
+      return YUKIIHOOK_C_SUCCESS;
+    };
+    auto prologue_resume = [](uint64_t session, void* user_data) {
+      TEST_CHECK(session == 78ULL);
+      auto* c = static_cast<PrologueCtx*>(user_data);
+      if (yukiihook::quiesce_detail::state().phase.load(std::memory_order_acquire) != 2U) {
+        c->bad_phase.fetch_add(1U, std::memory_order_relaxed);
+      }
+      c->resumes.fetch_add(1U, std::memory_order_relaxed);
+    };
+    yukiihook_c_patch_backend prologue_be{};
+    prologue_be.struct_size = sizeof(prologue_be);
+    prologue_be.kind = YUKIIHOOK_C_BACKEND_KERNEL;
+    prologue_be.patch_checked = dummy_patch;
+    prologue_be.user_data = &pctx;
+    prologue_be.pause_blocked_peers = prologue_pause;
+    prologue_be.resume_blocked_peers = prologue_resume;
+    TEST_CHECK(yukiihook_c_set_backend(&prologue_be) == YUKIIHOOK_C_SUCCESS);
+    {
+      yukiihook::QuiesceGuard g;
+      TEST_CHECK(!g.acquire(0x10000U, 0x10008U));
+    }
+    TEST_CHECK(pctx.pauses.load() >= 1U && pctx.resumes.load() == pctx.pauses.load());
+    TEST_CHECK(pctx.bad_phase.load() == 0U);
+    TEST_CHECK(yukiihook_c_set_backend(nullptr) == YUKIIHOOK_C_SUCCESS);
+  }
+
+  // External peer with SP on a non-primary stack VMA must reject when ret_guard is active (P2-1).
+  {
+    void* heap_buf = std::malloc(4096U);
+    void* named_map = nullptr;
+    uintptr_t non_primary_sp = 0U;
+    yukiihook::bounds_detail::ParsedVma vma{};
+    if (heap_buf != nullptr &&
+        yukiihook::bounds_detail::query_covering_vma(reinterpret_cast<uintptr_t>(heap_buf), &vma) &&
+        yukiihook::quiesce_detail::is_known_non_primary_stack_vma(vma.path)) {
+      non_primary_sp = reinterpret_cast<uintptr_t>(heap_buf) + 2048U;
+    } else {
+      named_map = mmap(nullptr, 4096U, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (named_map != MAP_FAILED) {
+        (void)prctl(0x53564d41, 0, reinterpret_cast<unsigned long>(named_map), 4096UL, "altstack");
+        vma = {};
+        if (yukiihook::bounds_detail::query_covering_vma(reinterpret_cast<uintptr_t>(named_map),
+                                                         &vma) &&
+            yukiihook::quiesce_detail::is_known_non_primary_stack_vma(vma.path)) {
+          non_primary_sp = reinterpret_cast<uintptr_t>(named_map) + 2048U;
+        }
+      }
+    }
+    if (non_primary_sp != 0U) {
+      struct AltSpCtx {
+        uintptr_t sp;
+        std::atomic<uint32_t> pauses{0U};
+        std::atomic<uint32_t> resumes{0U};
+      } actx{non_primary_sp};
+      auto alt_pause = [](const int32_t* tids, size_t count,
+                          yukiihook_c_paused_peer_frame* out_frames, uint64_t* out_session,
+                          void* user_data) -> int {
+        auto* c = static_cast<AltSpCtx*>(user_data);
+        c->pauses.fetch_add(1U, std::memory_order_relaxed);
+        for (size_t i = 0U; i != count; ++i) {
+          out_frames[i] = {};
+          out_frames[i].tid = tids[i];
+          out_frames[i].pc = 0x1000U;
+          out_frames[i].sp = c->sp;
+        }
+        *out_session = 79ULL;
+        return YUKIIHOOK_C_SUCCESS;
+      };
+      auto alt_resume = [](uint64_t session, void* user_data) {
+        TEST_CHECK(session == 79ULL);
+        TEST_CHECK(yukiihook::quiesce_detail::state().phase.load(std::memory_order_acquire) == 2U);
+        static_cast<AltSpCtx*>(user_data)->resumes.fetch_add(1U, std::memory_order_relaxed);
+      };
+      yukiihook_c_patch_backend alt_be{};
+      alt_be.struct_size = sizeof(alt_be);
+      alt_be.kind = YUKIIHOOK_C_BACKEND_KERNEL;
+      alt_be.patch_checked = dummy_patch;
+      alt_be.user_data = &actx;
+      alt_be.pause_blocked_peers = alt_pause;
+      alt_be.resume_blocked_peers = alt_resume;
+      TEST_CHECK(yukiihook_c_set_backend(&alt_be) == YUKIIHOOK_C_SUCCESS);
+      {
+        yukiihook::QuiesceGuard g;
+        TEST_CHECK(!g.acquire(0x10000U, 0x10008U, 0x40000U, 0x40010U));
+      }
+      {
+        yukiihook::QuiesceGuard g;
+        TEST_CHECK(g.acquire(0x10000U, 0x10008U));
+      }
+      TEST_CHECK(actx.pauses.load() >= 2U && actx.resumes.load() == actx.pauses.load());
+      TEST_CHECK(yukiihook_c_set_backend(nullptr) == YUKIIHOOK_C_SUCCESS);
+    }
+    if (named_map != nullptr && named_map != MAP_FAILED) munmap(named_map, 4096U);
+    std::free(heap_buf);
+  }
+
+  {
+    ExtPtraceHelper helper;
+    helper.start();
+    yukiihook_c_patch_backend ext_be{};
+    ext_be.struct_size = sizeof(ext_be);
+    ext_be.kind = YUKIIHOOK_C_BACKEND_KERNEL;
+    ext_be.patch_checked = dummy_patch;
+    ext_be.user_data = &helper;
+    ext_be.pause_blocked_peers = ExtPtraceHelper::pause_cb;
+    ext_be.resume_blocked_peers = ExtPtraceHelper::resume_cb;
+    TEST_CHECK(yukiihook_c_set_backend(&ext_be) == YUKIIHOOK_C_SUCCESS);
+
+    {
+      yukiihook::QuiesceGuard g;
+      TEST_CHECK(g.acquire(0x10000U, 0x10008U));
+      TEST_CHECK(helper.pause_calls.load() == 1U && helper.resume_calls.load() == 0U);
+    }
+    TEST_CHECK(helper.resume_calls.load() == 1U);
+
+#if defined(__aarch64__) || defined(__arm__)
+    const int expected_base = yh_ext_quiesce_target(5);
+    yukiihook_c_hook* hook = nullptr;
+    void* orig = nullptr;
+    TEST_CHECK(yukiihook_c_hook_install(reinterpret_cast<void*>(&yh_ext_quiesce_target),
+                                        reinterpret_cast<void*>(&yh_ext_quiesce_replacement),
+                                        nullptr, &orig, &hook) == YUKIIHOOK_C_SUCCESS);
+    g_ext_quiesce_orig = reinterpret_cast<ExtQuiesceFn>(orig);
+    TEST_CHECK(yh_ext_quiesce_target(5) == expected_base + 1000);
+    TEST_CHECK(yukiihook_c_hook_uninstall(hook, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES) ==
+               YUKIIHOOK_C_SUCCESS);
+    TEST_CHECK(yh_ext_quiesce_target(5) == expected_base);
+#if YUKIIHOOK_ENABLE_LISTENER
+    // Verify forced retirement with an externally ptraced peer (uctx == nullptr) preserves live
+    // listener shadow return frames instead of mis-unwinding with zeroed GPRs (P1-2).
+    {
+      struct ListenerState {
+        std::atomic<uint32_t> enters{0U};
+        std::atomic<uint32_t> leaves{0U};
+      } lst;
+      yukiihook_c_invocation_listener lcb{};
+      lcb.struct_size = sizeof(lcb);
+      lcb.on_enter = [](yukiihook_c_invocation_context* ctx) {
+        static_cast<ListenerState*>(ctx->listener_user_data)
+            ->enters.fetch_add(1U, std::memory_order_acq_rel);
+      };
+      lcb.on_leave = [](yukiihook_c_invocation_context* ctx) {
+        static_cast<ListenerState*>(ctx->listener_user_data)
+            ->leaves.fetch_add(1U, std::memory_order_acq_rel);
+      };
+      lcb.user_data = &lst;
+      yukiihook_c_listener* lhandle = nullptr;
+      TEST_CHECK(yukiihook_c_attach(reinterpret_cast<void*>(&yh_ext_quiesce_listener_target), &lcb,
+                                    nullptr, &lhandle) == YUKIIHOOK_C_SUCCESS);
+      std::atomic<pid_t> ltid{0};
+      alignas(4) uint32_t lstop = 0U;
+      std::atomic<int> lret{0};
+      std::thread lpeer([&]() {
+        lret.store(yh_ext_quiesce_listener_target(7, &ltid, &lstop), std::memory_order_release);
+      });
+      pid_t lptid = 0;
+      while ((lptid = ltid.load(std::memory_order_acquire)) == 0) sched_yield();
+      bool lsleep = false;
+      for (int i = 0; i < 200 && !lsleep; ++i) {
+        lsleep = yukiihook::quiesce_detail::is_peer_sleeping_with_sig_blocked(lptid, SIGRTMIN);
+        if (!lsleep) usleep(1000);
+      }
+      TEST_CHECK(lsleep && lst.enters.load(std::memory_order_acquire) == 1U &&
+                 lst.leaves.load(std::memory_order_acquire) == 0U);
+      TEST_CHECK(yukiihook_c_detach(lhandle, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES) ==
+                 YUKIIHOOK_C_SUCCESS);
+      yukiihook_c_drain_retired(1);
+      __atomic_store_n(&lstop, 1U, __ATOMIC_RELEASE);
+      yukiihook::raw_sys::sys_futex_wake_private(&lstop, 1);
+      lpeer.join();
+      TEST_CHECK(lret.load(std::memory_order_acquire) == 49 &&
+                 lst.leaves.load(std::memory_order_acquire) == 1U);
+      yukiihook_c_drain_retired(1);
+    }
+#endif
+#endif
+
+    uint64_t pnd_after_real = 0ULL;
+    TEST_CHECK(read_task_sig_pnd(ptid, &pnd_after_real) && pnd_after_real == pnd_before);
+    TEST_CHECK(helper.pause_calls.load() == helper.resume_calls.load());
+    TEST_CHECK(yukiihook_c_set_backend(nullptr) == YUKIIHOOK_C_SUCCESS);
+    helper.stop();
+  }
+
+  __atomic_store_n(&stop_word, 1U, __ATOMIC_RELEASE);
+  yukiihook::raw_sys::sys_futex_wake_private(&stop_word, 1);
+  blocked_peer.join();
+  TEST_CHECK(wait_quiesce_idle());
+
+  // Verify per-hook backend_override external quiescer scoping across transactions and
+  // can_unhook_direct_now() on a dedicated all-RT-blocked peer.
+  struct CleanCtx {
+    std::atomic<uint32_t> pauses{0U};
+    std::atomic<uint32_t> resumes{0U};
+  } clean_ctx;
+  auto clean_pause = [](const int32_t* tids, size_t count,
+                        yukiihook_c_paused_peer_frame* out_frames, uint64_t* out_session,
+                        void* user_data) -> int {
+    static_cast<CleanCtx*>(user_data)->pauses.fetch_add(1U, std::memory_order_relaxed);
+    for (size_t i = 0U; i != count; ++i) {
+      out_frames[i] = {};
+      out_frames[i].tid = tids[i];
+      out_frames[i].pc = 0x1000U;
+    }
+    *out_session = 88ULL;
+    return YUKIIHOOK_C_SUCCESS;
+  };
+  auto clean_resume = [](uint64_t session, void* user_data) {
+    TEST_CHECK(session == 88ULL);
+    TEST_CHECK(yukiihook::quiesce_detail::state().phase.load(std::memory_order_acquire) == 2U);
+    static_cast<CleanCtx*>(user_data)->resumes.fetch_add(1U, std::memory_order_relaxed);
+  };
+  yukiihook_c_patch_backend clean_be{};
+  clean_be.struct_size = sizeof(clean_be);
+  clean_be.kind = YUKIIHOOK_C_BACKEND_KERNEL;
+  clean_be.patch_checked = dummy_patch;
+  clean_be.user_data = &clean_ctx;
+  clean_be.pause_blocked_peers = clean_pause;
+  clean_be.resume_blocked_peers = clean_resume;
+
+  yukiihook_c_patch_backend userspace_be{};
+  userspace_be.struct_size = sizeof(userspace_be);
+  userspace_be.kind = YUKIIHOOK_C_BACKEND_USERSPACE;
+
+  std::atomic<pid_t> ov_tid{0};
+  alignas(4) uint32_t ov_stop = 0U;
+  std::thread override_peer([&]() {
+    uint64_t rt_mask = 0ULL;
+    for (int s = SIGRTMIN; s <= SIGRTMAX; ++s) {
+      if (s >= 1 && s <= 64) rt_mask |= (uint64_t{1} << static_cast<unsigned>(s - 1));
+    }
+    TEST_CHECK(syscall(__NR_rt_sigprocmask, SIG_BLOCK, &rt_mask, nullptr, sizeof(rt_mask)) == 0);
+    ov_tid.store(yukiihook::raw_sys::sys_gettid(), std::memory_order_release);
+    while (__atomic_load_n(&ov_stop, __ATOMIC_ACQUIRE) == 0U) {
+      yukiihook::raw_sys::sys_futex_wait_private(&ov_stop, 0U);
+    }
+  });
+  pid_t otid = 0;
+  while ((otid = ov_tid.load(std::memory_order_acquire)) == 0) sched_yield();
+  bool ov_sleeping = false;
+  for (int i = 0; i < 200 && !ov_sleeping; ++i) {
+    ov_sleeping = yukiihook::quiesce_detail::is_peer_sleeping_with_sig_blocked(otid, SIGRTMIN);
+    if (!ov_sleeping) usleep(1000);
+  }
+  TEST_CHECK(ov_sleeping);
+
+  // ScopedPeerQuiescerOverride must suppress global external quiescer for USERSPACE and enable
+  // per-operation external quiescer when global backend is USERSPACE.
+  TEST_CHECK(yukiihook_c_set_backend(&clean_be) == YUKIIHOOK_C_SUCCESS);
+  {
+    yukiihook::detail::ScopedPeerQuiescerOverride scope(userspace_be);
+    TEST_CHECK(!yukiihook::detail::resolve_active_peer_quiescer().valid());
+    yukiihook::QuiesceGuard g;
+    TEST_CHECK(!g.acquire(0x10000U, 0x10008U));
+    TEST_CHECK(clean_ctx.pauses.load() == 0U);
+  }
+  TEST_CHECK(yukiihook_c_set_backend(nullptr) == YUKIIHOOK_C_SUCCESS);
+  {
+    yukiihook::detail::ScopedPeerQuiescerOverride scope(clean_be);
+    TEST_CHECK(yukiihook::detail::resolve_active_peer_quiescer().valid());
+    yukiihook::QuiesceGuard g;
+    TEST_CHECK(g.acquire(0x10000U, 0x10008U));
+  }
+  TEST_CHECK(clean_ctx.pauses.load() >= 1U && clean_ctx.resumes.load() == clean_ctx.pauses.load());
+  const uint32_t base_pauses = clean_ctx.pauses.load();
+
+#if defined(__aarch64__) || defined(__arm__)
+  yukiihook_c_install_options opts_us{};
+  opts_us.struct_size = sizeof(opts_us);
+  opts_us.backend_override = &userspace_be;
+  yukiihook_c_install_options opts_clean{};
+  opts_clean.struct_size = sizeof(opts_clean);
+  opts_clean.backend_override = &clean_be;
+
+  // Global KERNEL+quiescer with per-hook USERSPACE override must not invoke the external quiescer.
+  TEST_CHECK(yukiihook_c_set_backend(&clean_be) == YUKIIHOOK_C_SUCCESS);
+  const int expected_base = yh_ext_quiesce_target(5);
+  {
+    yukiihook_c_hook* h1 = nullptr;
+    void* orig1 = nullptr;
+    TEST_CHECK(yukiihook_c_begin_transaction() == YUKIIHOOK_C_SUCCESS);
+    TEST_CHECK(yukiihook_c_hook_install(reinterpret_cast<void*>(&yh_ext_quiesce_target),
+                                        reinterpret_cast<void*>(&yh_ext_quiesce_replacement),
+                                        &opts_us, &orig1, &h1) == YUKIIHOOK_C_SUCCESS);
+    TEST_CHECK(yukiihook_c_end_transaction() == YUKIIHOOK_C_CONCURRENT_UNSAFE);
+    TEST_CHECK(clean_ctx.pauses.load() == base_pauses);
+  }
+  // Mixed transaction (global KERNEL+quiescer hook + USERSPACE override hook) must not invoke it.
+  {
+    yukiihook_c_hook* h1 = nullptr;
+    yukiihook_c_hook* h2 = nullptr;
+    void* orig1 = nullptr;
+    void* orig2 = nullptr;
+    TEST_CHECK(yukiihook_c_begin_transaction() == YUKIIHOOK_C_SUCCESS);
+    TEST_CHECK(yukiihook_c_hook_install(reinterpret_cast<void*>(&yh_ext_quiesce_target),
+                                        reinterpret_cast<void*>(&yh_ext_quiesce_replacement),
+                                        nullptr, &orig1, &h1) == YUKIIHOOK_C_SUCCESS);
+    TEST_CHECK(yukiihook_c_hook_install(reinterpret_cast<void*>(&yh_ext_quiesce_target2),
+                                        reinterpret_cast<void*>(&yh_ext_quiesce_replacement2),
+                                        &opts_us, &orig2, &h2) == YUKIIHOOK_C_SUCCESS);
+    TEST_CHECK(yukiihook_c_end_transaction() == YUKIIHOOK_C_CONCURRENT_UNSAFE);
+    TEST_CHECK(clean_ctx.pauses.load() == base_pauses);
+  }
+  // Global USERSPACE with per-hook KERNEL+quiescer override must use it for tx commit and
+  // can_unhook_direct_now().
+  TEST_CHECK(yukiihook_c_set_backend(nullptr) == YUKIIHOOK_C_SUCCESS);
+  {
+    yukiihook_c_hook* hook = nullptr;
+    void* orig = nullptr;
+    TEST_CHECK(yukiihook_c_begin_transaction() == YUKIIHOOK_C_SUCCESS);
+    TEST_CHECK(yukiihook_c_hook_install(reinterpret_cast<void*>(&yh_ext_quiesce_target),
+                                        reinterpret_cast<void*>(&yh_ext_quiesce_replacement),
+                                        &opts_clean, &orig, &hook) == YUKIIHOOK_C_SUCCESS);
+    TEST_CHECK(yukiihook_c_end_transaction() == YUKIIHOOK_C_SUCCESS);
+    TEST_CHECK(clean_ctx.pauses.load() > base_pauses &&
+               clean_ctx.resumes.load() == clean_ctx.pauses.load());
+    g_ext_quiesce_orig = reinterpret_cast<ExtQuiesceFn>(orig);
+    TEST_CHECK(yh_ext_quiesce_target(5) == expected_base + 1000);
+    const uint32_t pauses_before = clean_ctx.pauses.load();
+    TEST_CHECK(yukiihook::detail::can_unhook_direct_now(hook));
+    TEST_CHECK(clean_ctx.pauses.load() > pauses_before &&
+               clean_ctx.resumes.load() == clean_ctx.pauses.load());
+    TEST_CHECK(yukiihook_c_hook_uninstall(hook, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES) ==
+               YUKIIHOOK_C_SUCCESS);
+    TEST_CHECK(yh_ext_quiesce_target(5) == expected_base);
+    TEST_CHECK(clean_ctx.resumes.load() == clean_ctx.pauses.load());
+  }
+#else
+  (void)base_pauses;
+#endif
+
+  __atomic_store_n(&ov_stop, 1U, __ATOMIC_RELEASE);
+  yukiihook::raw_sys::sys_futex_wake_private(&ov_stop, 1);
+  override_peer.join();
+  TEST_CHECK(wait_quiesce_idle());
 }
 
 void test_pool_caves_deflector_and_trap(bool under_qemu) {
@@ -2435,6 +3348,8 @@ int main() {
   test_raw_sys_mutex_and_zero_tls();
   test_arena_and_sig_guard();
   test_quiesce_and_patch_backend(under_qemu);
+  if (!under_qemu) test_partial_rt_blocked_signal_rotation();
+  test_external_quiescer_contracts(under_qemu);
   test_pool_caves_deflector_and_trap(under_qemu);
   test_xz_sym_cache_elf_and_bounds();
   test_pattern_scan_xom_insn_and_recorder();

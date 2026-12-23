@@ -60,8 +60,13 @@ _Static_assert(sizeof(yukiihook_c_fork_status) == 24U, "fork_status size");
 _Static_assert(sizeof(yukiihook_c_linker_monitor_info) == 24U, "linker_monitor_info size");
 
 #if UINTPTR_MAX == UINT64_MAX
-_Static_assert(sizeof(yukiihook_c_patch_backend) == 40U, "patch_backend 64b size");
+_Static_assert(sizeof(yukiihook_c_patch_backend) == 56U, "patch_backend 64b size");
 _Static_assert(offsetof(yukiihook_c_patch_backend, capabilities) == 32U, "patch_backend caps off");
+_Static_assert(offsetof(yukiihook_c_patch_backend, pause_blocked_peers) == 40U,
+               "patch_backend pause off");
+_Static_assert(offsetof(yukiihook_c_patch_backend, resume_blocked_peers) == 48U,
+               "patch_backend resume off");
+_Static_assert(sizeof(yukiihook_c_paused_peer_frame) == 40U, "paused_peer_frame 64b size");
 _Static_assert(sizeof(yukiihook_c_install_diagnostics) == 56U, "install_diagnostics 64b size");
 _Static_assert(sizeof(yukiihook_c_install_options) == 48U, "install_options 64b size");
 _Static_assert(offsetof(yukiihook_c_install_options, diagnostics) == 40U, "install_options diag");
@@ -82,8 +87,13 @@ _Static_assert(sizeof(yukiihook_c_fork_callbacks) == 32U, "fork_callbacks 64b si
 _Static_assert(sizeof(yukiihook_c_fork_config) == 40U, "fork_config 64b size");
 _Static_assert(sizeof(yukiihook_c_stub_info) == 32U, "stub_info 64b size");
 #elif UINTPTR_MAX == UINT32_MAX && defined(__ARM_EABI__)
-_Static_assert(sizeof(yukiihook_c_patch_backend) == 28U, "patch_backend 32b size");
+_Static_assert(sizeof(yukiihook_c_patch_backend) == 36U, "patch_backend 32b size");
 _Static_assert(offsetof(yukiihook_c_patch_backend, capabilities) == 20U, "patch_backend caps off");
+_Static_assert(offsetof(yukiihook_c_patch_backend, pause_blocked_peers) == 28U,
+               "patch_backend pause off");
+_Static_assert(offsetof(yukiihook_c_patch_backend, resume_blocked_peers) == 32U,
+               "patch_backend resume off");
+_Static_assert(sizeof(yukiihook_c_paused_peer_frame) == 32U, "paused_peer_frame 32b size");
 _Static_assert(sizeof(yukiihook_c_install_diagnostics) == 40U, "install_diagnostics 32b size");
 _Static_assert(sizeof(yukiihook_c_install_options) == 28U, "install_options 32b size");
 _Static_assert(offsetof(yukiihook_c_install_options, diagnostics) == 24U, "install_options diag");

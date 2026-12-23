@@ -262,6 +262,27 @@ typedef uint8_t (*yukiihook_c_patch_checked_fn)(uintptr_t addr, const void* expe
 typedef uint8_t (*yukiihook_c_discard_cow_fn)(uintptr_t addr, const void* patched,
                                               const void* saved, size_t len, void* user_data);
 
+enum yukiihook_c_paused_peer_flags {
+  YUKIIHOOK_C_PAUSED_PEER_FLAG_NONE = 0U,
+  YUKIIHOOK_C_PAUSED_PEER_FLAG_EXITED = 1U << 0,
+  YUKIIHOOK_C_PAUSED_PEER_FLAG_ON_ALTSTACK = 1U << 1
+};
+
+typedef struct yukiihook_c_paused_peer_frame {
+  int32_t tid;
+  uint32_t flags;
+  uintptr_t pc;
+  uintptr_t sp;
+  uintptr_t lr;
+  uint64_t arch_flags;
+} yukiihook_c_paused_peer_frame;
+
+typedef int (*yukiihook_c_pause_peers_fn)(const int32_t* tids, size_t count,
+                                          yukiihook_c_paused_peer_frame* out_frames,
+                                          uint64_t* out_session, void* user_data);
+
+typedef void (*yukiihook_c_resume_peers_fn)(uint64_t session, void* user_data);
+
 typedef struct yukiihook_c_patch_backend {
   uint32_t struct_size;
   uint32_t kind;
@@ -270,6 +291,8 @@ typedef struct yukiihook_c_patch_backend {
   void* user_data;
   uint32_t capabilities;
   uint32_t reserved;
+  yukiihook_c_pause_peers_fn pause_blocked_peers;
+  yukiihook_c_resume_peers_fn resume_blocked_peers;
 } yukiihook_c_patch_backend;
 
 typedef struct yukiihook_c_install_diagnostics {

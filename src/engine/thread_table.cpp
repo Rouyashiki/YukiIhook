@@ -2579,6 +2579,7 @@ bool external_gcs_frame_live(EngineThreadSlot& slot, const Frame& frame, uintptr
     const auto here = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
     return peer || exact || sig_guard::detail::strip_tbi_addr(here) >= entry;
   }
+  if (peer && ctx == nullptr) return true;
   return a64_shadow_frame_still_on_stack(slot, frame.entry_sp, frame.override_lr, pc, sp, fp, lr,
                                          exact, ctx, frame.gcs_header, 0U, peer, peer,
                                          &frame.caller_fp);
@@ -3426,7 +3427,7 @@ void prune_peer_unwound_frames_via_quiesce() noexcept {
         if (frame_sp == 0U || !same_stack_region(*pslot, frame_sp, peer_sp)) return false;
         if (peer_sp > frame_sp) return true;
 #if defined(__aarch64__)
-        if (peer_pc != 0U) {
+        if (peer_uctx != nullptr && peer_pc != 0U) {
           return !a64_shadow_frame_still_on_stack(*pslot, 0U, 0U, peer_pc, peer_sp, peer_fp,
                                                   peer_lr, true, peer_ctx_ptr, 0U, frame_sp, true,
                                                   true);
@@ -3455,7 +3456,7 @@ void prune_peer_unwound_frames_via_quiesce() noexcept {
               frame.override_lr, frame.seq, peer_sp, true);
         }
 #if defined(__aarch64__)
-        if (peer_pc != 0U) {
+        if (peer_uctx != nullptr && peer_pc != 0U) {
           return !a64_shadow_frame_still_on_stack(*pslot, entry_sp, frame.override_lr, peer_pc,
                                                   peer_sp, peer_fp, peer_lr, true, peer_ctx_ptr,
                                                   frame.gcs_header, 0U, true, true);

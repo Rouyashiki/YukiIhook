@@ -346,6 +346,8 @@ struct PatchBackend {
   yukiihook_c_discard_cow_fn discard_cow = nullptr;
   void* user_data = nullptr;
   uint32_t capabilities = BackendCapabilities::kNone;
+  yukiihook_c_pause_peers_fn pause_blocked_peers = nullptr;
+  yukiihook_c_resume_peers_fn resume_blocked_peers = nullptr;
 
   [[nodiscard]] yukiihook_c_patch_backend to_c() const noexcept {
     yukiihook_c_patch_backend out{};
@@ -356,6 +358,8 @@ struct PatchBackend {
     out.user_data = user_data;
     out.capabilities = capabilities;
     out.reserved = 0U;
+    out.pause_blocked_peers = pause_blocked_peers;
+    out.resume_blocked_peers = resume_blocked_peers;
     return out;
   }
 
@@ -366,6 +370,8 @@ struct PatchBackend {
     out.discard_cow = native.discard_cow;
     out.user_data = native.user_data;
     out.capabilities = native.capabilities;
+    out.pause_blocked_peers = native.pause_blocked_peers;
+    out.resume_blocked_peers = native.resume_blocked_peers;
     return out;
   }
 };

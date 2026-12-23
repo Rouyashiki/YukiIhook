@@ -2247,7 +2247,27 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
         }
       }
     }
+    ActivePeerQuiescer batch_quiescer{};
+    bool batch_quiescer_seen = false;
+    bool batch_quiescer_uniform = true;
+    for (TxBatchList::Chunk* c = head; c != nullptr; c = c->next) {
+      for (size_t i = 0U; i != c->count; ++i) {
+        const TxQueuedInstall& item = c->items[i];
+        if (item.hook == nullptr) continue;
+        const ActivePeerQuiescer q = peer_quiescer_from_backend(item.hook->backend);
+        if (!q.valid()) {
+          batch_quiescer_uniform = false;
+        } else if (!batch_quiescer_seen) {
+          batch_quiescer = q;
+          batch_quiescer_seen = true;
+        } else if (batch_quiescer != q) {
+          batch_quiescer_uniform = false;
+        }
+      }
+    }
+    if (!batch_quiescer_uniform) batch_quiescer = {};
     acquire_userspace_patch_lock();
+    ScopedPeerQuiescerOverride batch_quiescer_scope(batch_quiescer);
     QuiesceGuard batch_quiesce;
     bool batch_quiesced = single_threaded_process();
     if (tango_sync_disallowed) {
@@ -2871,7 +2891,9 @@ bool can_unhook_direct_now(const yukiihook_c_hook* h) noexcept {
       ((h->backend.capabilities & YUKIIHOOK_C_BACKEND_CAP_NO_USERSPACE_QUIESCE) == 0U &&
        (!single_word_atomic || !cmodx_safe || cross_page || guard_span > write_off + write_len));
   if (need_quiesce && !single_threaded_process() && !is_thread_batch_quiesced()) {
+    prewarm_patch_backend_tls();
     acquire_userspace_patch_lock();
+    ScopedPeerQuiescerOverride quiescer_scope(h->backend);
     QuiesceGuard guard;
     const bool ok = guard.acquire(target, target + guard_span);
     guard.release();

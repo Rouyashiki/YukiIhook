@@ -4,6 +4,8 @@
 #ifndef YUKIIHOOK_SRC_INTERNAL_PATCH_BACKEND_HPP_
 #define YUKIIHOOK_SRC_INTERNAL_PATCH_BACKEND_HPP_
 
+#include <sys/types.h>
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -38,6 +40,50 @@ namespace yukiihook::detail {
 
 [[nodiscard]] uint8_t userspace_discard_cow(uintptr_t addr, const void* patched, const void* saved,
                                             size_t len, void* user_data) noexcept;
+
+struct ActivePeerQuiescer {
+  yukiihook_c_pause_peers_fn pause_blocked_peers = nullptr;
+  yukiihook_c_resume_peers_fn resume_blocked_peers = nullptr;
+  void* user_data = nullptr;
+  [[nodiscard]] bool valid() const noexcept {
+    return pause_blocked_peers != nullptr && resume_blocked_peers != nullptr;
+  }
+  [[nodiscard]] bool operator==(const ActivePeerQuiescer& other) const noexcept {
+    return pause_blocked_peers == other.pause_blocked_peers &&
+           resume_blocked_peers == other.resume_blocked_peers && user_data == other.user_data;
+  }
+  [[nodiscard]] bool operator!=(const ActivePeerQuiescer& other) const noexcept {
+    return !(*this == other);
+  }
+};
+
+[[nodiscard]] inline ActivePeerQuiescer peer_quiescer_from_backend(
+    const yukiihook_c_patch_backend& backend) noexcept {
+  if (backend.kind != YUKIIHOOK_C_BACKEND_USERSPACE && backend.pause_blocked_peers != nullptr &&
+      backend.resume_blocked_peers != nullptr) {
+    return {backend.pause_blocked_peers, backend.resume_blocked_peers, backend.user_data};
+  }
+  return {};
+}
+
+class ScopedPeerQuiescerOverride {
+ public:
+  explicit ScopedPeerQuiescerOverride(ActivePeerQuiescer override_quiescer) noexcept;
+  explicit ScopedPeerQuiescerOverride(const yukiihook_c_patch_backend& backend) noexcept;
+  ~ScopedPeerQuiescerOverride() noexcept;
+  ScopedPeerQuiescerOverride(const ScopedPeerQuiescerOverride&) = delete;
+  ScopedPeerQuiescerOverride& operator=(const ScopedPeerQuiescerOverride&) = delete;
+
+ private:
+  bool active_ = false;
+  bool oom_suppressed_ = false;
+  bool prev_has_override_ = false;
+  pid_t owner_pid_ = 0;
+  ActivePeerQuiescer prev_override_{};
+};
+
+[[nodiscard]] ActivePeerQuiescer resolve_active_peer_quiescer() noexcept;
+void adjust_peer_quiescer_oom_suppressed_for_test(int32_t delta) noexcept;
 
 void register_public_userspace_patch_fn(yukiihook_c_patch_checked_fn fn) noexcept;
 [[nodiscard]] bool is_builtin_userspace_patch_fn(yukiihook_c_patch_checked_fn fn) noexcept;
