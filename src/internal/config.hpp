@@ -82,7 +82,9 @@
 #define YUKIIHOOK_ENABLE_DEBUGDATA_XZ 0
 #endif
 
-#if !YUKIIHOOK_ENABLE_SIG_GUARD
+#if !YUKIIHOOK_ENABLE_SIG_GUARD ||                                                                \
+    !(defined(__aarch64__) || defined(__arm__) || (defined(__x86_64__) && !defined(__ILP32__)) || \
+      defined(__i386__))
 #undef YUKIIHOOK_ENABLE_TRAP_FALLBACK
 #define YUKIIHOOK_ENABLE_TRAP_FALLBACK 0
 #endif

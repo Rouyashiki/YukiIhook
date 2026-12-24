@@ -2,6 +2,10 @@
 // Copyright 2026 Rouyashiki <https://rouyashiki.org>
 
 #include "engine/internal_state.hpp"
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+#include "internal/x64_inline.hpp"
+#include "internal/x86_inline.hpp"
+#endif
 
 #pragma GCC visibility push(hidden)
 
@@ -14,6 +18,8 @@ struct ActiveTargetNode {
   std::atomic<bool> published{false};
   bool orphaned = false;
   bool bypassed = false;
+  bool unmapped = false;
+  bool reservation_active = true;
   bool thumb = false;
   bool is_trap = false;
   uint8_t patched_size = 0;
@@ -21,6 +27,10 @@ struct ActiveTargetNode {
   uint64_t provider_instance_token = 0;
   uint64_t provider_lease_token = 0;
   void* proxy_record = nullptr;
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+  const void* intel_state = nullptr;
+  void* intel_original_record = nullptr;
+#endif
   void* proxy_stub = nullptr;
   uint64_t proxy_stub_pool_gen = 0;
   bool proxy_stub_pooled = false;
@@ -59,7 +69,16 @@ class ActiveTargetRegistry {
     if (size == 0 || owner == nullptr) return YUKIIHOOK_C_INVALID_ARGUMENT;
     arena::LockGuard<arena::InternalMutex> lock(mutex_);
     for (ActiveTargetNode* n = head_; n != nullptr; n = n->next) {
-      if (n->bypassed) continue;
+      if (n->bypassed || n->unmapped) continue;
+      if (!n->reservation_active) {
+        // An exposed old original can still resume at source + copied_size.
+        // Reinstalling the same prefix is safe; widening or moving the patch
+        // into that continuation must wait for the old owner to retire.
+        if (hook_ranges_overlap(start, size, n->start, n->size) &&
+            (start != n->start || size > n->copied_size))
+          return YUKIIHOOK_C_OVERLAPPING_TARGET;
+        continue;
+      }
       if (hook_ranges_overlap(start, size, n->start, n->size)) {
         return (n->start == start) ? YUKIIHOOK_C_ALREADY_HOOKED : YUKIIHOOK_C_OVERLAPPING_TARGET;
       }
@@ -94,17 +113,27 @@ class ActiveTargetRegistry {
   }
 
   static void sync_node_from_owner(ActiveTargetNode* cur, const yukiihook_c_hook* owner) noexcept {
+    if (owner->bypassed_on_foreign_overwrite) {
+      cur->bypassed = true;
+      cur->reservation_active = false;
+      cur->published.store(false, std::memory_order_release);
+      arena::mark_bypassed_pinned(cur);
+    }
     cur->is_trap = owner->is_trap;
     cur->trap_gen = owner->trap_gen;
     cur->patched_size = owner->patched_size;
     cur->provider_instance_token = owner->provider_instance_token;
     cur->provider_lease_token = owner->provider_lease_token;
     cur->proxy_record = owner->proxy_record;
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+    cur->intel_state = owner->intel_state;
+    cur->intel_original_record = owner->intel_original_record;
+#endif
     cur->proxy_stub = owner->proxy_stub;
     cur->proxy_stub_pool_gen = owner->proxy_stub_pool_gen;
     cur->proxy_stub_pooled = owner->proxy_stub_pooled;
     cur->instrument_record = owner->instrument_record;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED || defined(__i386__)
     cur->trampoline = owner->trampoline;
     cur->trampoline_pool_gen = owner->trampoline_pool_gen;
     cur->trampoline_pooled = owner->trampoline_pooled;
@@ -153,6 +182,106 @@ class ActiveTargetRegistry {
     }
   }
 
+  [[nodiscard]] bool retarget_owner(const yukiihook_c_hook* from, const yukiihook_c_hook* to,
+                                    const TargetOwnerTransferIdentity& identity) noexcept {
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+    if (from == nullptr || to == nullptr || from == to || identity.intel_state == nullptr ||
+        identity.dispatch_entry == nullptr || identity.dispatch_generation == 0U)
+      return false;
+    arena::LockGuard<arena::InternalMutex> lock(mutex_);
+    ActiveTargetNode* selected = nullptr;
+    for (ActiveTargetNode* cur = head_; cur != nullptr; cur = cur->next) {
+      if (cur->owner == to) return false;
+      if (cur->owner == from) {
+        if (selected != nullptr) return false;
+        selected = cur;
+      }
+    }
+    if (selected == nullptr || selected->orphaned || selected->bypassed || selected->unmapped ||
+        selected->start != reinterpret_cast<uintptr_t>(from->target) || selected->size == 0U ||
+        selected->intel_state != identity.intel_state ||
+        selected->proxy_stub != identity.dispatch_entry ||
+        selected->proxy_stub_pool_gen != identity.dispatch_generation ||
+        from->intel_state != identity.intel_state || to->intel_state != identity.intel_state ||
+        from->proxy_stub != identity.dispatch_entry || to->proxy_stub != identity.dispatch_entry ||
+        from->proxy_stub_pool_gen != identity.dispatch_generation ||
+        to->proxy_stub_pool_gen != identity.dispatch_generation ||
+        selected->proxy_record != from->proxy_record ||
+        selected->intel_original_record != from->intel_original_record ||
+        selected->trampoline != from->trampoline ||
+        selected->provider_instance_token != from->provider_instance_token ||
+        selected->provider_lease_token != from->provider_lease_token ||
+        from->target != to->target || from->proxy_record != to->proxy_record ||
+        from->intel_original_record != to->intel_original_record ||
+        from->instrument_record != to->instrument_record ||
+        from->extra_active_pin != to->extra_active_pin || from->original != to->original ||
+        from->trampoline != to->trampoline ||
+        from->trampoline_pool_gen != to->trampoline_pool_gen ||
+        from->trampoline_pooled != to->trampoline_pooled ||
+        from->proxy_stub_pooled != to->proxy_stub_pooled ||
+        from->provider_instance_token != to->provider_instance_token ||
+        from->provider_lease_token != to->provider_lease_token ||
+        from->skip_provider_lease != to->skip_provider_lease || from->is_trap != to->is_trap ||
+        from->trap_gen != to->trap_gen || from->patched_size != to->patched_size ||
+        from->disallow_pc_migration != to->disallow_pc_migration ||
+        from->whole_func_guard_size != to->whole_func_guard_size ||
+        from->tramp_code_off != to->tramp_code_off ||
+        from->tramp_code_size != to->tramp_code_size || from->copied_size != to->copied_size ||
+        from->tramp_cont_off != to->tramp_cont_off ||
+        from->reloc_map_count != to->reloc_map_count || from->reloc_map_count > 64U ||
+        from->min_migratable_src_off != to->min_migratable_src_off || from->active != to->active ||
+        from->restored != to->restored || from->phase != to->phase || to->embedded_in_chain ||
+        from->bypassed_on_foreign_overwrite || to->bypassed_on_foreign_overwrite ||
+        from->backend.struct_size != to->backend.struct_size ||
+        from->backend.kind != to->backend.kind ||
+        from->backend.patch_checked != to->backend.patch_checked ||
+        from->backend.discard_cow != to->backend.discard_cow ||
+        from->backend.user_data != to->backend.user_data ||
+        from->backend.capabilities != to->backend.capabilities ||
+        from->backend.reserved != to->backend.reserved ||
+        from->queued_in_tx.load(std::memory_order_acquire) ||
+        (from->tx_committing.load(std::memory_order_acquire) &&
+         !(identity.allow_current_transaction &&
+           from->tx_owner_tid.load(std::memory_order_acquire) == raw_sys::sys_gettid())) ||
+        from->deferred_abandon_queued.load(std::memory_order_acquire) ||
+        to->queued_in_tx.load(std::memory_order_acquire) ||
+        to->tx_committing.load(std::memory_order_acquire) ||
+        to->deferred_abandon_queued.load(std::memory_order_acquire))
+      return false;
+    for (size_t i = 0U; i != 64U; ++i) {
+      if (from->reloc_src_off[i] != to->reloc_src_off[i] ||
+          from->reloc_dst_off[i] != to->reloc_dst_off[i])
+        return false;
+    }
+    // Keep metadata and the published-flag address until all old continuations
+    // retire. Confirmed restoration permits a new installation at the source.
+    sync_node_from_owner(selected, to);
+    selected->owner = to;
+    selected->published.store(to->active, std::memory_order_release);
+    if (!to->active && to->restored && to->phase == HookPhase::RestoredPendingReclaim)
+      selected->reservation_active = false;
+    return true;
+#else
+    (void)from;
+    (void)to;
+    (void)identity;
+    return false;
+#endif
+  }
+
+  void mark_unmapped_owner(const yukiihook_c_hook* owner) noexcept {
+    if (owner == nullptr) return;
+    arena::LockGuard<arena::InternalMutex> lock(mutex_);
+    for (ActiveTargetNode* cur = head_; cur != nullptr; cur = cur->next) {
+      if (cur->owner == owner) {
+        cur->unmapped = true;
+        cur->reservation_active = false;
+        cur->published.store(false, std::memory_order_release);
+        break;
+      }
+    }
+  }
+
   void orphan_owner(const yukiihook_c_hook* owner) noexcept {
     if (owner == nullptr) return;
     arena::LockGuard<arena::InternalMutex> lock(mutex_);
@@ -179,8 +308,15 @@ class ActiveTargetRegistry {
     ActiveTargetNode* cur = head_;
     while (cur != nullptr) {
       ActiveTargetNode* next = cur->next;
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+      if (cur->intel_state != nullptr && cur->owner != nullptr) {
+        prev = cur;
+        cur = next;
+        continue;
+      }
+#endif
       const bool in_img =
-          cur->owner == nullptr &&
+          (cur->owner == nullptr || cur->bypassed) &&
           ((instance_token != 0U && cur->provider_instance_token == instance_token) ||
            (start < end && cur->start >= start && cur->start < end));
       if (in_img) {
@@ -200,13 +336,15 @@ class ActiveTargetRegistry {
 
   [[nodiscard]] bool has_active_calls_in_range(uint64_t instance_token, uintptr_t start,
                                                uintptr_t end) noexcept {
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     arena::LockGuard<arena::InternalMutex> lock(mutex_);
     for (const ActiveTargetNode* cur = head_; cur != nullptr; cur = cur->next) {
+      if (cur->unmapped) continue;
+#if !defined(__x86_64__) && !defined(__i386__)
       if (!cur->published.load(std::memory_order_acquire) && !cur->orphaned) continue;
+#endif
       const uint64_t tok = cur->provider_instance_token;
       const void* prec = cur->proxy_record;
-      const void* irec = cur->instrument_record;
       const bool in_img = (instance_token != 0U && tok == instance_token) ||
                           (start < end && cur->start >= start && cur->start < end);
       if (!in_img) continue;
@@ -214,10 +352,19 @@ class ActiveTargetRegistry {
                                  std::memory_order_acquire) != 0U) {
         return true;
       }
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+      const void* original = cur->intel_original_record;
+      if (original != nullptr && static_cast<const ProxyRecord*>(original)->active_calls.load(
+                                     std::memory_order_acquire) != 0U)
+        return true;
+#endif
+#if YUKIIHOOK_ARCH_SUPPORTED
+      const void* irec = cur->instrument_record;
       if (irec != nullptr && static_cast<const InstrumentRecord*>(irec)->active_calls.load(
                                  std::memory_order_acquire) != 0U) {
         return true;
       }
+#endif
     }
 #else
     (void)instance_token;
@@ -232,10 +379,39 @@ class ActiveTargetRegistry {
     return head_ == nullptr;
   }
 
+#if defined(__linux__) && defined(__i386__)
+  void apply_original_overlay(uintptr_t addr, uint8_t* buf, size_t len) noexcept {
+    if (addr == 0U || buf == nullptr || len == 0U || addr > UINTPTR_MAX - len) return;
+    const uintptr_t q_end = addr + len;
+    arena::LockGuard<arena::InternalMutex> lock(mutex_);
+    for (const ActiveTargetNode* cur = head_; cur != nullptr; cur = cur->next) {
+      if (cur->unmapped || cur->bypassed || !cur->published.load(std::memory_order_acquire) ||
+          cur->intel_state == nullptr) {
+        continue;
+      }
+      uintptr_t entry = 0U;
+      uint8_t saved[64]{};
+      size_t saved_len = 0U;
+      if (!x86_inline_copy_original_bytes(cur->intel_state, &entry, saved, sizeof(saved),
+                                          &saved_len)) {
+        continue;
+      }
+      if (entry > UINTPTR_MAX - saved_len) continue;
+      const uintptr_t h_end = entry + saved_len;
+      const uintptr_t ov_begin = entry > addr ? entry : addr;
+      const uintptr_t ov_end = h_end < q_end ? h_end : q_end;
+      if (ov_begin < ov_end) {
+        raw_sys::raw_copy_bytes(buf + (ov_begin - addr), saved + (ov_begin - entry),
+                                ov_end - ov_begin);
+      }
+    }
+  }
+#endif
+
   [[nodiscard]] bool idle() noexcept {
     arena::LockGuard<arena::InternalMutex> lock(mutex_);
     for (const ActiveTargetNode* cur = head_; cur != nullptr; cur = cur->next) {
-      if (!cur->bypassed) return false;
+      if (!cur->bypassed && !cur->unmapped) return false;
     }
     return true;
   }
@@ -251,14 +427,24 @@ class ActiveTargetRegistry {
   }
 
   [[nodiscard]] bool translate_trampoline_pc(uintptr_t pc, uintptr_t* orig_pc_out,
-                                             bool* is_stub_header_out = nullptr) noexcept {
+                                             bool* is_stub_header_out = nullptr,
+                                             bool is_return_address = true) noexcept {
     if (is_stub_header_out != nullptr) *is_stub_header_out = false;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
+    (void)is_return_address;
     if (!mutex_.try_lock()) return false;
     bool mapped = false;
+#if defined(__arm__)
     const uintptr_t pc_raw = pc & ~uintptr_t{1};
+#else
+    const uintptr_t pc_raw = pc;
+#endif
     for (const ActiveTargetNode* cur = head_; cur != nullptr; cur = cur->next) {
+#if defined(__x86_64__) || defined(__i386__)
+      const bool active = cur->trampoline != nullptr;
+#else
       const bool active = cur->published.load(std::memory_order_acquire) || cur->orphaned;
+#endif
       void* const tramp = cur->trampoline;
       const uint16_t t_off = cur->tramp_code_off;
       const uint16_t t_sz = cur->tramp_code_size;
@@ -274,6 +460,20 @@ class ActiveTargetRegistry {
         continue;
       }
       const uintptr_t tramp_base = reinterpret_cast<uintptr_t>(tramp);
+#if defined(__linux__) && defined(__x86_64__)
+      if (translate_x64_inline_relay_pc(cur->intel_state, pc_raw, orig_pc_out) ||
+          translate_x64_inline_landing_pc(cur->intel_state, tramp_base, pc_raw, orig_pc_out) ||
+          translate_x64_inline_trampoline_pc(cur->intel_state, tramp_base, pc_raw,
+                                             is_return_address, orig_pc_out)) {
+        mapped = true;
+        break;
+      }
+#elif defined(__linux__) && defined(__i386__)
+      if (translate_x86_inline_landing_pc(cur->intel_state, tramp_base, pc_raw, orig_pc_out)) {
+        mapped = true;
+        break;
+      }
+#endif
       const uintptr_t code_start = tramp_base + t_off;
       const uintptr_t code_end = code_start + t_sz;
 #if defined(__aarch64__)
@@ -319,6 +519,7 @@ class ActiveTargetRegistry {
 #else
     (void)pc;
     (void)orig_pc_out;
+    (void)is_return_address;
     return false;
 #endif
   }
@@ -326,7 +527,8 @@ class ActiveTargetRegistry {
   [[nodiscard]] bool contains_target(uintptr_t raw_addr) noexcept {
     arena::LockGuard<arena::InternalMutex> lock(mutex_);
     for (const ActiveTargetNode* cur = head_; cur != nullptr; cur = cur->next) {
-      if (!cur->bypassed && (cur->published.load(std::memory_order_acquire) || cur->orphaned) &&
+      if (!cur->bypassed && !cur->unmapped &&
+          (cur->published.load(std::memory_order_acquire) || cur->orphaned) &&
           cur->start == raw_addr)
         return true;
     }
@@ -342,15 +544,21 @@ class ActiveTargetRegistry {
                                 ? h->provider_lease_token
                                 : cur->provider_lease_token;
       if (ltok != 0U) ++surviving_leases;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
       void* prec = h != nullptr ? h->proxy_record : cur->proxy_record;
       void* irec = h != nullptr ? h->instrument_record : cur->instrument_record;
       if (prec != nullptr) {
-        static_cast<ProxyRecord*>(prec)->active_calls.store(0U, std::memory_order_relaxed);
+        reset_proxy_fork_counts(static_cast<ProxyRecord*>(prec));
       }
       if (irec != nullptr) {
         static_cast<InstrumentRecord*>(irec)->active_calls.store(0U, std::memory_order_relaxed);
       }
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+      void* orec = h != nullptr ? h->intel_original_record : cur->intel_original_record;
+      if (orec != nullptr) {
+        reset_proxy_fork_counts(static_cast<ProxyRecord*>(orec));
+      }
+#endif
 #endif
     }
     image_provider_detail::add_surviving_leases_after_fork(surviving_leases);
@@ -374,8 +582,17 @@ int32_t target_registry_reserve(uintptr_t start, size_t size,
   return target_registry().reserve(start, size, owner);
 }
 
+bool target_registry_retarget_owner(const yukiihook_c_hook* from, const yukiihook_c_hook* to,
+                                    const TargetOwnerTransferIdentity& identity) noexcept {
+  return target_registry().retarget_owner(from, to, identity);
+}
+
 void target_registry_release_owner(const yukiihook_c_hook* owner) noexcept {
   target_registry().release_owner(owner);
+}
+
+void target_registry_mark_unmapped_owner(const yukiihook_c_hook* owner) noexcept {
+  target_registry().mark_unmapped_owner(owner);
 }
 
 std::atomic<bool>* target_registry_prepare_publish_owner(const yukiihook_c_hook* owner) noexcept {
@@ -389,6 +606,12 @@ void target_registry_publish_owner(const yukiihook_c_hook* owner) noexcept {
 bool target_registry_contains_target(uintptr_t raw_addr) noexcept {
   return target_registry().contains_target(raw_addr);
 }
+
+#if defined(__linux__) && defined(__i386__)
+void target_registry_apply_original_overlay(uintptr_t addr, uint8_t* buf, size_t len) noexcept {
+  target_registry().apply_original_overlay(addr, buf, len);
+}
+#endif
 
 [[nodiscard]] inline bool append_tx_chunk_item_unlocked(TxBatchList& tx, pid_t self_tid,
                                                         const TxQueuedInstall& item) noexcept {
@@ -411,15 +634,13 @@ bool target_registry_contains_target(uintptr_t raw_addr) noexcept {
 }
 
 inline void clear_tx_pre_slots(TxQueuedInstall& it) noexcept {
-  it.pre_tramp_slot = nullptr;
-  it.prev_tramp_val = nullptr;
-  it.has_pre_tramp_slot = false;
-  it.pre_entry_slot = nullptr;
-  it.prev_entry_val = nullptr;
-  it.has_pre_entry_slot = false;
+  for (uint8_t k = 0U; k < TxQueuedInstall::kMaxPreSlots; ++k) {
+    it.pre_slots[k] = {};
+  }
+  it.pre_slot_count = 0U;
 }
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
 [[nodiscard]] bool hook_queued_in_active_current_tx(const yukiihook_c_hook* hook) noexcept {
   if (hook == nullptr) return false;
   EngineThreadSlot* tslot = find_current_thread_slot();
@@ -463,8 +684,6 @@ inline void clear_tx_pre_slots(TxQueuedInstall& it) noexcept {
   TxBatchList& tx = tslot->tx;
   if (tx.depth == 0U) return false;
   item.tx_depth = tx.depth;
-  item.has_pre_tramp_slot = (item.pre_tramp_slot != nullptr);
-  item.has_pre_entry_slot = (item.pre_entry_slot != nullptr);
   if (!append_tx_chunk_item_unlocked(tx, self_tid, item)) return false;
   if (item.hook != nullptr) {
     item.hook->tx_owner_tid.store(self_tid, std::memory_order_release);
@@ -524,41 +743,49 @@ bool walk_all_tx_lists_unlocked(Fn&& fn) noexcept {
 }
 
 void extract_cancelled_tx_slots_unlocked(TxBatchList::Chunk* start_c, size_t start_i,
-                                         void*** out_tramp_slot, void** out_tramp_val,
-                                         bool* out_has_tramp, void*** out_entry_slot,
-                                         void** out_entry_val, bool* out_has_entry) noexcept {
+                                         TxQueuedInstall::TxPreSlot* out_slots,
+                                         uint8_t* out_count) noexcept {
+  *out_count = 0U;
   TxQueuedInstall& cur = start_c->items[start_i];
-  bool need_tramp = cur.has_pre_tramp_slot && cur.pre_tramp_slot != nullptr;
-  bool need_entry = cur.has_pre_entry_slot && cur.pre_entry_slot != nullptr;
-  void** t_slot = cur.pre_tramp_slot;
-  void* t_val = cur.prev_tramp_val;
-  void** e_slot = cur.pre_entry_slot;
-  void* e_val = cur.prev_entry_val;
+  TxQueuedInstall::TxPreSlot pending[TxQueuedInstall::kMaxPreSlots]{};
+  uint8_t pending_count = cur.pre_slot_count;
+  if (pending_count > TxQueuedInstall::kMaxPreSlots) {
+    pending_count = TxQueuedInstall::kMaxPreSlots;
+  }
+  for (uint8_t k = 0U; k < pending_count; ++k) {
+    pending[k] = cur.pre_slots[k];
+  }
   clear_tx_pre_slots(cur);
 
-  if (need_tramp || need_entry) {
-    for (TxBatchList::Chunk* c = start_c; c != nullptr && (need_tramp || need_entry); c = c->next) {
+  for (uint8_t k = 0U; k < pending_count; ++k) {
+    if (pending[k].slot == nullptr) continue;
+    bool transferred = false;
+    for (TxBatchList::Chunk* c = start_c; c != nullptr && !transferred; c = c->next) {
       const size_t begin_idx = (c == start_c) ? (start_i + 1U) : 0U;
       for (size_t j = begin_idx; j < c->count; ++j) {
         TxQueuedInstall& later = c->items[j];
-        if (need_tramp && later.has_pre_tramp_slot && later.pre_tramp_slot == t_slot) {
-          later.prev_tramp_val = t_val;
-          need_tramp = false;
+        for (uint8_t m = 0U; m < later.pre_slot_count; ++m) {
+          if (later.pre_slots[m].slot == pending[k].slot) {
+            later.pre_slots[m].prev_val = pending[k].prev_val;
+            transferred = true;
+            break;
+          }
         }
-        if (need_entry && later.has_pre_entry_slot && later.pre_entry_slot == e_slot) {
-          later.prev_entry_val = e_val;
-          need_entry = false;
-        }
-        if (!need_tramp && !need_entry) break;
+        if (transferred) break;
       }
     }
+    if (!transferred) {
+      out_slots[(*out_count)++] = pending[k];
+    }
   }
-  *out_has_tramp = need_tramp;
-  *out_tramp_slot = need_tramp ? t_slot : nullptr;
-  *out_tramp_val = need_tramp ? t_val : nullptr;
-  *out_has_entry = need_entry;
-  *out_entry_slot = need_entry ? e_slot : nullptr;
-  *out_entry_val = need_entry ? e_val : nullptr;
+}
+
+void restore_tx_slots(const TxQueuedInstall::TxPreSlot* slots, uint8_t count) noexcept {
+  for (uint8_t k = count; k != 0U; --k) {
+    if (slots[k - 1U].slot != nullptr) {
+      __atomic_store_n(slots[k - 1U].slot, slots[k - 1U].prev_val, __ATOMIC_RELEASE);
+    }
+  }
 }
 
 void transfer_tx_hook_to_surviving_target_unlocked(TxBatchList::Chunk* start_c, size_t start_i,
@@ -610,49 +837,38 @@ void transfer_tx_hook_to_surviving_target_unlocked(TxBatchList::Chunk* start_c, 
 struct CancelledTxHookCleanup {
   InlineChainNodeHandle* chain_handle = nullptr;
   yukiihook_c_listener* listener = nullptr;
-  void** restore_tramp = nullptr;
-  void* prev_tramp = nullptr;
-  bool do_tramp = false;
-  void** restore_entry = nullptr;
-  void* prev_entry = nullptr;
-  bool do_entry = false;
+  TxQueuedInstall::TxPreSlot restore_slots[TxQueuedInstall::kMaxPreSlots]{};
+  uint8_t restore_slot_count = 0U;
 };
 
 [[nodiscard]] bool cancel_queued_tx_hook_unlocked(yukiihook_c_hook* hook,
                                                   CancelledTxHookCleanup* out) noexcept {
   if (hook == nullptr || !hook->queued_in_tx.load(std::memory_order_acquire)) return false;
-  return walk_all_tx_lists_unlocked(
-      [&](TxBatchList::Chunk* head_chunk, size_t* total_ptr) noexcept -> bool {
-        for (TxBatchList::Chunk* c = head_chunk; c != nullptr; c = c->next) {
-          for (size_t i = 0U; i != c->count; ++i) {
-            if (c->items[i].hook == hook) {
-              if (c->items[i].rollback_chain_handle != nullptr &&
-                  !is_slot_chain_node_token(c->items[i].rollback_chain_handle)) {
-                out->chain_handle = as_inline_chain_node(c->items[i].rollback_chain_handle);
-              }
-              out->listener = c->items[i].rollback_listener;
-              extract_cancelled_tx_slots_unlocked(c, i, &out->restore_tramp, &out->prev_tramp,
-                                                  &out->do_tramp, &out->restore_entry,
-                                                  &out->prev_entry, &out->do_entry);
-              c->items[i] = {};
-              hook->queued_in_tx.store(false, std::memory_order_release);
-              hook->tx_owner_tid.store(0, std::memory_order_release);
-              if (total_ptr != nullptr && *total_ptr > 0U) --(*total_ptr);
-              return true;
-            }
+  return walk_all_tx_lists_unlocked([&](TxBatchList::Chunk* head_chunk,
+                                        size_t* total_ptr) noexcept -> bool {
+    for (TxBatchList::Chunk* c = head_chunk; c != nullptr; c = c->next) {
+      for (size_t i = 0U; i != c->count; ++i) {
+        if (c->items[i].hook == hook) {
+          if (c->items[i].rollback_chain_handle != nullptr &&
+              !is_slot_chain_node_token(c->items[i].rollback_chain_handle)) {
+            out->chain_handle = as_inline_chain_node(c->items[i].rollback_chain_handle);
           }
+          out->listener = c->items[i].rollback_listener;
+          extract_cancelled_tx_slots_unlocked(c, i, out->restore_slots, &out->restore_slot_count);
+          c->items[i] = {};
+          hook->queued_in_tx.store(false, std::memory_order_release);
+          hook->tx_owner_tid.store(0, std::memory_order_release);
+          if (total_ptr != nullptr && *total_ptr > 0U) --(*total_ptr);
+          return true;
         }
-        return false;
-      });
+      }
+    }
+    return false;
+  });
 }
 
 void finish_cancelled_tx_hook_cleanup(const CancelledTxHookCleanup& c) noexcept {
-  if (c.do_tramp && c.restore_tramp != nullptr) {
-    __atomic_store_n(c.restore_tramp, c.prev_tramp, __ATOMIC_RELEASE);
-  }
-  if (c.do_entry && c.restore_entry != nullptr) {
-    __atomic_store_n(c.restore_entry, c.prev_entry, __ATOMIC_RELEASE);
-  }
+  restore_tx_slots(c.restore_slots, c.restore_slot_count);
   inline_chain_node_release(c.chain_handle);
   listener_node_release(c.listener);
 }
@@ -675,12 +891,9 @@ void finish_cancelled_tx_hook_cleanup(const CancelledTxHookCleanup& c) noexcept 
           c->items[i].rollback_chain_target = chain_target;
           c->items[i].rollback_chain_handler = chain_handler;
           c->items[i].rollback_chain_node_id = node_id;
-          c->items[i].pre_tramp_slot = caller_slot;
-          c->items[i].prev_tramp_val = prev_caller_val;
-          c->items[i].has_pre_tramp_slot = (caller_slot != nullptr);
-          c->items[i].pre_entry_slot = caller_entry_slot;
-          c->items[i].prev_entry_val = prev_caller_entry;
-          c->items[i].has_pre_entry_slot = (caller_entry_slot != nullptr);
+          clear_tx_pre_slots(c->items[i]);
+          append_tx_pre_slot(c->items[i], caller_slot, prev_caller_val);
+          append_tx_pre_slot(c->items[i], caller_entry_slot, prev_caller_entry);
           return true;
         }
       }
@@ -691,12 +904,8 @@ void finish_cancelled_tx_hook_cleanup(const CancelledTxHookCleanup& c) noexcept 
   meta.rollback_chain_target = chain_target;
   meta.rollback_chain_handler = chain_handler;
   meta.rollback_chain_node_id = node_id;
-  meta.pre_tramp_slot = caller_slot;
-  meta.prev_tramp_val = prev_caller_val;
-  meta.has_pre_tramp_slot = (caller_slot != nullptr);
-  meta.pre_entry_slot = caller_entry_slot;
-  meta.prev_entry_val = prev_caller_entry;
-  meta.has_pre_entry_slot = (caller_entry_slot != nullptr);
+  append_tx_pre_slot(meta, caller_slot, prev_caller_val);
+  append_tx_pre_slot(meta, caller_entry_slot, prev_caller_entry);
   return append_tx_chunk_item_unlocked(tslot->tx, self_tid, meta);
 }
 
@@ -744,24 +953,17 @@ void bind_tx_chain_handle(uint64_t node_id, yukiihook_c_chain_node* handle) noex
       // commits the hub's newly staged HookNode on an already-installed chain.
       listener_node_acquire(listener);
       latest->rollback_listener = listener;
-      latest->pre_tramp_slot = caller_tramp_slot;
-      latest->prev_tramp_val = prev_caller_tramp;
-      latest->has_pre_tramp_slot = (caller_tramp_slot != nullptr);
-      latest->pre_entry_slot = caller_entry_slot;
-      latest->prev_entry_val = prev_caller_entry;
-      latest->has_pre_entry_slot = (caller_entry_slot != nullptr);
+      clear_tx_pre_slots(*latest);
+      append_tx_pre_slot(*latest, caller_tramp_slot, prev_caller_tramp);
+      append_tx_pre_slot(*latest, caller_entry_slot, prev_caller_entry);
       return true;
     }
   }
   TxQueuedInstall meta{};
   meta.tx_depth = tslot->tx.depth;
   meta.rollback_listener = listener;
-  meta.pre_tramp_slot = caller_tramp_slot;
-  meta.prev_tramp_val = prev_caller_tramp;
-  meta.has_pre_tramp_slot = (caller_tramp_slot != nullptr);
-  meta.pre_entry_slot = caller_entry_slot;
-  meta.prev_entry_val = prev_caller_entry;
-  meta.has_pre_entry_slot = (caller_entry_slot != nullptr);
+  append_tx_pre_slot(meta, caller_tramp_slot, prev_caller_tramp);
+  append_tx_pre_slot(meta, caller_entry_slot, prev_caller_entry);
   if (!append_tx_chunk_item_unlocked(tslot->tx, self_tid, meta)) return false;
   listener_node_acquire(listener);
   return true;
@@ -782,12 +984,8 @@ void bind_tx_chain_handle(uint64_t node_id, yukiihook_c_chain_node* handle) noex
 void cancel_queued_tx_chain_node(uint64_t node_id) noexcept {
   if (node_id == 0U) return;
   InlineChainNodeHandle* to_release = nullptr;
-  void** restore_tramp = nullptr;
-  void* prev_tramp = nullptr;
-  bool do_tramp = false;
-  void** restore_entry = nullptr;
-  void* prev_entry = nullptr;
-  bool do_entry = false;
+  TxQueuedInstall::TxPreSlot restore_slots[TxQueuedInstall::kMaxPreSlots]{};
+  uint8_t restore_slot_count = 0U;
   {
     arena::LockGuard<arena::InternalMutex> tx_lock(g_tx_mutex);
     (void)walk_all_tx_lists_unlocked(
@@ -800,8 +998,7 @@ void cancel_queued_tx_chain_node(uint64_t node_id) noexcept {
                     !is_slot_chain_node_token(c->items[i].rollback_chain_handle)) {
                   to_release = as_inline_chain_node(c->items[i].rollback_chain_handle);
                 }
-                extract_cancelled_tx_slots_unlocked(c, i, &restore_tramp, &prev_tramp, &do_tramp,
-                                                    &restore_entry, &prev_entry, &do_entry);
+                extract_cancelled_tx_slots_unlocked(c, i, restore_slots, &restore_slot_count);
                 if (c->items[i].hook != nullptr) {
                   transfer_tx_hook_to_surviving_target_unlocked(c, i, chain_target);
                 }
@@ -810,8 +1007,7 @@ void cancel_queued_tx_chain_node(uint64_t node_id) noexcept {
                 c->items[i].rollback_chain_node_id = 0U;
                 c->items[i].rollback_chain_handle = nullptr;
                 if (c->items[i].hook == nullptr && c->items[i].lifecycle_cb == nullptr &&
-                    c->items[i].rollback_listener == nullptr && !c->items[i].has_pre_tramp_slot &&
-                    !c->items[i].has_pre_entry_slot) {
+                    c->items[i].rollback_listener == nullptr && c->items[i].pre_slot_count == 0U) {
                   c->items[i] = {};
                   if (total_ptr != nullptr && *total_ptr > 0U) --(*total_ptr);
                 }
@@ -822,24 +1018,15 @@ void cancel_queued_tx_chain_node(uint64_t node_id) noexcept {
           return false;
         });
   }
-  if (do_tramp && restore_tramp != nullptr) {
-    __atomic_store_n(restore_tramp, prev_tramp, __ATOMIC_RELEASE);
-  }
-  if (do_entry && restore_entry != nullptr) {
-    __atomic_store_n(restore_entry, prev_entry, __ATOMIC_RELEASE);
-  }
+  restore_tx_slots(restore_slots, restore_slot_count);
   inline_chain_node_release(to_release);
 }
 
 void cancel_queued_tx_listener(yukiihook_c_listener* listener) noexcept {
   if (listener == nullptr) return;
   yukiihook_c_listener* listener_to_release = nullptr;
-  void** restore_tramp = nullptr;
-  void* prev_tramp = nullptr;
-  bool do_tramp = false;
-  void** restore_entry = nullptr;
-  void* prev_entry = nullptr;
-  bool do_entry = false;
+  TxQueuedInstall::TxPreSlot restore_slots[TxQueuedInstall::kMaxPreSlots]{};
+  uint8_t restore_slot_count = 0U;
   {
     arena::LockGuard<arena::InternalMutex> tx_lock(g_tx_mutex);
     (void)walk_all_tx_lists_unlocked([&](TxBatchList::Chunk* head_chunk,
@@ -848,8 +1035,7 @@ void cancel_queued_tx_listener(yukiihook_c_listener* listener) noexcept {
         for (size_t i = 0U; i != c->count; ++i) {
           if (c->items[i].rollback_listener == listener) {
             listener_to_release = c->items[i].rollback_listener;
-            extract_cancelled_tx_slots_unlocked(c, i, &restore_tramp, &prev_tramp, &do_tramp,
-                                                &restore_entry, &prev_entry, &do_entry);
+            extract_cancelled_tx_slots_unlocked(c, i, restore_slots, &restore_slot_count);
             if (c->items[i].hook != nullptr) {
               transfer_tx_hook_to_surviving_target_unlocked(c, i, listener->target);
             }
@@ -883,8 +1069,7 @@ void cancel_queued_tx_listener(yukiihook_c_listener* listener) noexcept {
               c->items[i].rollback_chain_node_id = 0U;
             }
             if (c->items[i].hook == nullptr && c->items[i].lifecycle_cb == nullptr &&
-                c->items[i].rollback_chain_target == nullptr && !c->items[i].has_pre_tramp_slot &&
-                !c->items[i].has_pre_entry_slot) {
+                c->items[i].rollback_chain_target == nullptr && c->items[i].pre_slot_count == 0U) {
               c->items[i] = {};
               if (total_ptr != nullptr && *total_ptr > 0U) --(*total_ptr);
             }
@@ -895,12 +1080,7 @@ void cancel_queued_tx_listener(yukiihook_c_listener* listener) noexcept {
       return false;
     });
   }
-  if (do_tramp && restore_tramp != nullptr) {
-    __atomic_store_n(restore_tramp, prev_tramp, __ATOMIC_RELEASE);
-  }
-  if (do_entry && restore_entry != nullptr) {
-    __atomic_store_n(restore_entry, prev_entry, __ATOMIC_RELEASE);
-  }
+  restore_tx_slots(restore_slots, restore_slot_count);
   listener_node_release(listener_to_release);
 }
 
@@ -1013,24 +1193,15 @@ void drain_abandoned_tx_rollbacks() noexcept {
 }
 
 bool translate_trampoline_pc_for_unwind(uintptr_t pc, uintptr_t* out_orig_pc,
-                                        bool* is_stub_header_out) noexcept {
-  return target_registry().translate_trampoline_pc(pc, out_orig_pc, is_stub_header_out);
+                                        bool* is_stub_header_out, bool is_return_address) noexcept {
+  return target_registry().translate_trampoline_pc(pc, out_orig_pc, is_stub_header_out,
+                                                   is_return_address);
 }
 
 void rollback_tx_item(TxQueuedInstall& item, bool run_lifecycle_cb = true) noexcept {
   auto restore_pre_slots = [&]() noexcept {
-    if (item.has_pre_tramp_slot && item.pre_tramp_slot != nullptr) {
-      __atomic_store_n(item.pre_tramp_slot, item.prev_tramp_val, __ATOMIC_RELEASE);
-    }
-    item.pre_tramp_slot = nullptr;
-    item.prev_tramp_val = nullptr;
-    item.has_pre_tramp_slot = false;
-    if (item.has_pre_entry_slot && item.pre_entry_slot != nullptr) {
-      __atomic_store_n(item.pre_entry_slot, item.prev_entry_val, __ATOMIC_RELEASE);
-    }
-    item.pre_entry_slot = nullptr;
-    item.prev_entry_val = nullptr;
-    item.has_pre_entry_slot = false;
+    restore_tx_slots(item.pre_slots, item.pre_slot_count);
+    clear_tx_pre_slots(item);
   };
   auto finish_hook_tx_flags = [](yukiihook_c_hook* h) noexcept {
     if (h == nullptr) return;
@@ -1047,11 +1218,14 @@ void rollback_tx_item(TxQueuedInstall& item, bool run_lifecycle_cb = true) noexc
       if (h->embedded_in_chain) {
         chain_manager_complete_abandoned_tx_chain(h);
       } else {
-        free_hook_handle(h);
+        // Native cancellation may retain resources if retirement admission or
+        // allocation failed. Abandon transfers that complete owner before the
+        // public handle can be freed, or queues another attempt.
+        abandon_direct(h);
       }
     }
   };
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   if (item.rollback_listener != nullptr) {
     yukiihook_c_hook* h = item.hook;
     yukiihook_c_listener* l_rel = item.rollback_listener;
@@ -1176,9 +1350,65 @@ void rollback_tx_chunk_list(TxBatchList::Chunk* head) noexcept {
 namespace yukiihook::detail {
 using namespace engine_internal;
 
+void clear_hook_wait_pins(yukiihook_c_hook* h) noexcept {
+#if YUKIIHOOK_ARCH_SUPPORTED
+  if (h == nullptr) return;
+  auto* proxy = static_cast<ProxyRecord*>(h->wait_proxy_record);
+  auto* inst = static_cast<InstrumentRecord*>(h->wait_instrument_record);
+  auto* extra_pin = static_cast<ChainActivePin*>(h->wait_extra_pin);
+  h->wait_proxy_record = nullptr;
+  h->wait_instrument_record = nullptr;
+  h->wait_extra_pin = nullptr;
+  chain_pin_release(extra_pin);
+  instrument_release(inst);
+  proxy_release(proxy);
+#else
+  (void)h;
+#endif
+}
+
+#if YUKIIHOOK_ARCH_SUPPORTED
+void store_hook_wait_pins(yukiihook_c_hook* h, ProxyRecord* proxy, InstrumentRecord* inst,
+                          ChainActivePin* extra_pin) noexcept {
+  clear_hook_wait_pins(h);
+  if (h == nullptr) {
+    chain_pin_release(extra_pin);
+    instrument_release(inst);
+    proxy_release(proxy);
+    return;
+  }
+  h->wait_proxy_record = proxy;
+  h->wait_instrument_record = inst;
+  h->wait_extra_pin = extra_pin;
+}
+
+int32_t wait_for_hook_callback_pins(ProxyRecord* proxy, InstrumentRecord* inst,
+                                    ChainActivePin* extra_pin, pid_t start_pid) noexcept {
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+#if YUKIIHOOK_ARCH_X64
+  const bool proxy_waited = wait_for_x64_proxy_callbacks(proxy);
+#else
+  const bool proxy_waited = wait_for_x86_proxy_callbacks(proxy);
+#endif
+#else
+  const bool proxy_waited = wait_for_proxy_callbacks(proxy);
+#endif
+  if (!proxy_waited || !wait_for_instrument_callbacks(inst) ||
+      !wait_for_chain_pin_callbacks(extra_pin)) {
+    return (raw_sys::sys_getpid() != start_pid) ? YUKIIHOOK_C_FORK_CHILD_UNAVAILABLE
+                                                : YUKIIHOOK_C_CONCURRENT_UNSAFE;
+  }
+  return YUKIIHOOK_C_SUCCESS;
+}
+#endif
+
 yukiihook_c_hook* alloc_hook_handle() noexcept { return arena::alloc_obj<yukiihook_c_hook>(); }
 
-void free_hook_handle(yukiihook_c_hook* hook) noexcept { arena::free_obj(hook); }
+void free_hook_handle(yukiihook_c_hook* hook) noexcept {
+  if (hook == nullptr) return;
+  clear_hook_wait_pins(hook);
+  arena::free_obj(hook);
+}
 
 #if defined(__aarch64__) || defined(__arm__)
 namespace {
@@ -1263,6 +1493,7 @@ void retire_target_owner_resources(Owner* h, uintptr_t raw_target_addr, ChainAct
         chain_pin_release(extra_pin);
       } else {
         if (prec != nullptr) proxy_acquire(prec);
+        if (irec != nullptr) instrument_acquire(irec);
         RetiredProxyItem lease_item{};
         lease_item.proxy = prec;
         lease_item.instrument = irec;
@@ -1377,7 +1608,7 @@ int32_t finalize_bypassed_hook_orphan(yukiihook_c_hook* h, ProxyRecord* proxy,
                                       uintptr_t defl_key, uint64_t defl_gen, bool wait_callbacks,
                                       uintptr_t caller_pc) noexcept {
   if (proxy != nullptr) {
-    proxy->bypassed.store(true, std::memory_order_release);
+    proxy->bypassed.store(true, std::memory_order_seq_cst);
     arena::mark_bypassed_pinned(proxy);
     if (proxy->chain_pin != nullptr) arena::mark_bypassed_pinned(proxy->chain_pin);
   }
@@ -1421,15 +1652,24 @@ int32_t finalize_bypassed_hook_orphan(yukiihook_c_hook* h, ProxyRecord* proxy,
   if (h->is_trap) {
     trap_dispatch::mark_trap_bypassed(trap_pc, h->trap_gen, true);
   }
+  auto* extra_pin = static_cast<ChainActivePin*>(h->extra_active_pin);
+  int32_t wait_result = YUKIIHOOK_C_SUCCESS;
+  ProxyRecord* wait_proxy = nullptr;
+  InstrumentRecord* wait_inst = nullptr;
+  ChainActivePin* wait_pin = nullptr;
   if (wait_callbacks) {
-    wait_for_proxy_callbacks(proxy);
-    wait_for_instrument_callbacks(inst);
-    wait_for_chain_pin_callbacks(static_cast<ChainActivePin*>(h->extra_active_pin));
+    proxy_acquire(proxy);
+    instrument_acquire(inst);
+    chain_pin_acquire(extra_pin);
+    wait_proxy = proxy;
+    wait_inst = inst;
+    wait_pin = extra_pin;
+    wait_result = wait_for_hook_callback_pins(proxy, inst, extra_pin, raw_sys::sys_getpid());
   }
   h->bypassed_on_foreign_overwrite = true;
   target_registry().orphan_owner(h);
-  if (h->extra_active_pin != nullptr) {
-    chain_pin_release(static_cast<ChainActivePin*>(h->extra_active_pin));
+  if (extra_pin != nullptr) {
+    chain_pin_release(extra_pin);
     h->extra_active_pin = nullptr;
   }
   h->proxy_record = nullptr;
@@ -1462,9 +1702,16 @@ int32_t finalize_bypassed_hook_orphan(yukiihook_c_hook* h, ProxyRecord* proxy,
   h->is_trap = false;
   h->trap_gen = 0U;
   reset_released_hook_metadata(h);
-  recorder::record_event(YUKIIHOOK_C_REC_UNINSTALL, YUKIIHOOK_C_SUCCESS, 0U, 0U, 0U, target, 0U,
-                         caller_pc, nullptr, nullptr, nullptr);
-  return YUKIIHOOK_C_SUCCESS;
+  if (wait_result != YUKIIHOOK_C_SUCCESS) {
+    store_hook_wait_pins(h, wait_proxy, wait_inst, wait_pin);
+  } else {
+    chain_pin_release(wait_pin);
+    instrument_release(wait_inst);
+    proxy_release(wait_proxy);
+  }
+  recorder::record_event(YUKIIHOOK_C_REC_UNINSTALL, wait_result, 0U, 0U, 0U, target, 0U, caller_pc,
+                         nullptr, nullptr, nullptr);
+  return wait_result;
 }
 #endif
 
@@ -1480,8 +1727,10 @@ int32_t uninstall_direct(yukiihook_c_hook* h, uint32_t unhook_mode, uintptr_t ca
       base_mode != YUKIIHOOK_C_UNHOOK_DISCARD_COW_PAGES &&
       base_mode != YUKIIHOOK_C_UNHOOK_BYPASS_ON_FOREIGN_OVERWRITE)
     return YUKIIHOOK_C_INVALID_ARGUMENT;
+  if (wait_callbacks && !can_wait_for_callbacks_on_current_thread())
+    return YUKIIHOOK_C_CONCURRENT_UNSAFE;
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   const pid_t self_tid = raw_sys::sys_gettid();
   {
     CancelledTxHookCleanup cleanup{};
@@ -1489,21 +1738,69 @@ int32_t uninstall_direct(yukiihook_c_hook* h, uint32_t unhook_mode, uintptr_t ca
     {
       arena::LockGuard<arena::InternalMutex> tx_lock(g_tx_mutex);
       if (h->tx_committing.load(std::memory_order_acquire) &&
-          h->tx_owner_tid.load(std::memory_order_acquire) != self_tid) {
+          h->tx_owner_tid.load(std::memory_order_acquire) != self_tid)
         return YUKIIHOOK_C_CONCURRENT_UNSAFE;
-      }
       cancelled = cancel_queued_tx_hook_unlocked(h, &cleanup);
     }
     if (cancelled) {
       finish_cancelled_tx_hook_cleanup(cleanup);
-      (void)detach_unmapped_direct(h);
-      return YUKIIHOOK_C_SUCCESS;
+      return detach_unmapped_direct(h) ? YUKIIHOOK_C_SUCCESS : YUKIIHOOK_C_CONCURRENT_UNSAFE;
     }
   }
+#endif
+  if (h->phase == HookPhase::Released) {
+#if YUKIIHOOK_ARCH_SUPPORTED
+    if (wait_callbacks) {
+      const int32_t wait_rc = wait_for_hook_callback_pins(
+          static_cast<ProxyRecord*>(h->wait_proxy_record),
+          static_cast<InstrumentRecord*>(h->wait_instrument_record),
+          static_cast<ChainActivePin*>(h->wait_extra_pin), raw_sys::sys_getpid());
+      if (wait_rc != YUKIIHOOK_C_SUCCESS) return wait_rc;
+    }
+    clear_hook_wait_pins(h);
+#endif
+    return YUKIIHOOK_C_SUCCESS;
+  }
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+  if (h->intel_state != nullptr) {
+    const uintptr_t target = reinterpret_cast<uintptr_t>(h->target);
+    auto* record = static_cast<ProxyRecord*>(h->proxy_record);
+    auto* instrument = static_cast<InstrumentRecord*>(h->instrument_record);
+    auto* extra_pin = static_cast<ChainActivePin*>(h->extra_active_pin);
+    proxy_acquire(record);
+    instrument_acquire(instrument);
+    chain_pin_acquire(extra_pin);
+    const pid_t start_pid = raw_sys::sys_getpid();
+#if YUKIIHOOK_ARCH_X64
+    int32_t result = uninstall_x64_inline(h, nullptr, base_mode);
 #else
+    int32_t result = uninstall_x86_inline(h, nullptr, base_mode);
+#endif
+    bool wait_failed_after_release = false;
+    if (result == YUKIIHOOK_C_SUCCESS && wait_callbacks) {
+      const int32_t wait_rc = wait_for_hook_callback_pins(record, instrument, extra_pin, start_pid);
+      if (wait_rc != YUKIIHOOK_C_SUCCESS) {
+        result = wait_rc;
+        if (h->phase == HookPhase::Released) {
+          store_hook_wait_pins(h, record, instrument, extra_pin);
+          wait_failed_after_release = true;
+        }
+      }
+    }
+    if (!wait_failed_after_release) {
+      chain_pin_release(extra_pin);
+      instrument_release(instrument);
+      proxy_release(record);
+    }
+    recorder::record_event(YUKIIHOOK_C_REC_UNINSTALL, result, 0U, 0U, 0U, target, 0U, caller_pc,
+                           nullptr, nullptr, nullptr);
+    return result;
+  }
+#endif
+
+#if !defined(__aarch64__) && !defined(__arm__)
   (void)force_defer_reclaim;
 #endif
-  if (h->phase == HookPhase::Released) return YUKIIHOOK_C_SUCCESS;
 
   if (h->phase != HookPhase::Installed && h->phase != HookPhase::RestoredPendingReclaim) {
     h->phase = HookPhase::Indeterminate;
@@ -1538,7 +1835,7 @@ int32_t uninstall_direct(yukiihook_c_hook* h, uint32_t unhook_mode, uintptr_t ca
     }
     auto* inst = static_cast<InstrumentRecord*>(h->instrument_record);
     const bool prev_inst_active =
-        inst != nullptr ? inst->active.exchange(false, std::memory_order_acq_rel) : false;
+        inst != nullptr ? inst->active.exchange(false, std::memory_order_seq_cst) : false;
     const size_t patch_size = h->patched_size;
     const size_t guard_span =
         h->whole_func_guard_size != 0U ? static_cast<size_t>(h->whole_func_guard_size) : patch_size;
@@ -1606,7 +1903,7 @@ int32_t uninstall_direct(yukiihook_c_hook* h, uint32_t unhook_mode, uintptr_t ca
         }
       }
       if (proxy != nullptr) proxy->target.store(saved_proxy_target, std::memory_order_release);
-      if (inst != nullptr) inst->active.store(prev_inst_active, std::memory_order_release);
+      if (inst != nullptr) inst->active.store(prev_inst_active, std::memory_order_seq_cst);
       return concurrent_rejected ? YUKIIHOOK_C_CONCURRENT_UNSAFE : YUKIIHOOK_C_PATCH_REJECTED;
     }
     if (restored == YUKIIHOOK_C_PATCH_RESULT_INDETERMINATE) {
@@ -1630,24 +1927,39 @@ int32_t uninstall_direct(yukiihook_c_hook* h, uint32_t unhook_mode, uintptr_t ca
       h->trap_gen = 0U;
     }
   }
+  int32_t result = YUKIIHOOK_C_SUCCESS;
+  ProxyRecord* wait_proxy = nullptr;
+  InstrumentRecord* wait_inst = nullptr;
+  ChainActivePin* wait_pin = nullptr;
   if (wait_callbacks) {
-    wait_for_proxy_callbacks(static_cast<ProxyRecord*>(h->proxy_record));
-    wait_for_instrument_callbacks(static_cast<InstrumentRecord*>(h->instrument_record));
-    wait_for_chain_pin_callbacks(static_cast<ChainActivePin*>(h->extra_active_pin));
+    wait_proxy = static_cast<ProxyRecord*>(h->proxy_record);
+    wait_inst = static_cast<InstrumentRecord*>(h->instrument_record);
+    wait_pin = static_cast<ChainActivePin*>(h->extra_active_pin);
+    proxy_acquire(wait_proxy);
+    instrument_acquire(wait_inst);
+    chain_pin_acquire(wait_pin);
+    result = wait_for_hook_callback_pins(wait_proxy, wait_inst, wait_pin, raw_sys::sys_getpid());
   }
   target_registry().release_owner(h);
   retire_hook_resources(h, sync_reclaim);
   h->island_count = 0;
   reset_released_hook_metadata(h);
+  if (result != YUKIIHOOK_C_SUCCESS) {
+    store_hook_wait_pins(h, wait_proxy, wait_inst, wait_pin);
+  } else {
+    chain_pin_release(wait_pin);
+    instrument_release(wait_inst);
+    proxy_release(wait_proxy);
+  }
   if (h->tx_committing.load(std::memory_order_acquire) &&
       h->tx_owner_tid.load(std::memory_order_acquire) == self_tid) {
     arena::LockGuard<arena::InternalMutex> tx_lock(g_tx_mutex);
     h->tx_owner_tid.store(0, std::memory_order_release);
     h->tx_committing.store(false, std::memory_order_release);
   }
-  recorder::record_event(YUKIIHOOK_C_REC_UNINSTALL, YUKIIHOOK_C_SUCCESS, 0U, 0U, 0U, target, 0U,
-                         caller_pc, nullptr, nullptr, nullptr);
-  return YUKIIHOOK_C_SUCCESS;
+  recorder::record_event(YUKIIHOOK_C_REC_UNINSTALL, result, 0U, 0U, 0U, target, 0U, caller_pc,
+                         nullptr, nullptr, nullptr);
+  return result;
 
 #elif defined(__arm__)
   prune_current_thread_unwound_frames();
@@ -1679,7 +1991,7 @@ int32_t uninstall_direct(yukiihook_c_hook* h, uint32_t unhook_mode, uintptr_t ca
     }
     auto* inst = static_cast<InstrumentRecord*>(h->instrument_record);
     const bool prev_inst_active =
-        inst != nullptr ? inst->active.exchange(false, std::memory_order_acq_rel) : false;
+        inst != nullptr ? inst->active.exchange(false, std::memory_order_seq_cst) : false;
     const uintptr_t defl_key = h->is_deflector ? arm32_deflector::make_return_key(target) : 0U;
     const uint64_t defl_gen = h->deflector_gen;
     uintptr_t saved_deflector_target = 0U;
@@ -1736,7 +2048,7 @@ int32_t uninstall_direct(yukiihook_c_hook* h, uint32_t unhook_mode, uintptr_t ca
         }
       }
       if (proxy != nullptr) proxy->target.store(saved_proxy_target, std::memory_order_release);
-      if (inst != nullptr) inst->active.store(prev_inst_active, std::memory_order_release);
+      if (inst != nullptr) inst->active.store(prev_inst_active, std::memory_order_seq_cst);
       if (defl_key != 0U && saved_deflector_target != 0U) {
         (void)arm32_deflector::set_route_target(defl_key, saved_deflector_target, defl_gen);
       }
@@ -1762,24 +2074,39 @@ int32_t uninstall_direct(yukiihook_c_hook* h, uint32_t unhook_mode, uintptr_t ca
       h->trap_gen = 0U;
     }
   }
+  int32_t result = YUKIIHOOK_C_SUCCESS;
+  ProxyRecord* wait_proxy = nullptr;
+  InstrumentRecord* wait_inst = nullptr;
+  ChainActivePin* wait_pin = nullptr;
   if (wait_callbacks) {
-    wait_for_proxy_callbacks(static_cast<ProxyRecord*>(h->proxy_record));
-    wait_for_instrument_callbacks(static_cast<InstrumentRecord*>(h->instrument_record));
-    wait_for_chain_pin_callbacks(static_cast<ChainActivePin*>(h->extra_active_pin));
+    wait_proxy = static_cast<ProxyRecord*>(h->proxy_record);
+    wait_inst = static_cast<InstrumentRecord*>(h->instrument_record);
+    wait_pin = static_cast<ChainActivePin*>(h->extra_active_pin);
+    proxy_acquire(wait_proxy);
+    instrument_acquire(wait_inst);
+    chain_pin_acquire(wait_pin);
+    result = wait_for_hook_callback_pins(wait_proxy, wait_inst, wait_pin, raw_sys::sys_getpid());
   }
   target_registry().release_owner(h);
   retire_hook_resources(h, sync_reclaim);
   h->saved_size = 0;
   reset_released_hook_metadata(h);
+  if (result != YUKIIHOOK_C_SUCCESS) {
+    store_hook_wait_pins(h, wait_proxy, wait_inst, wait_pin);
+  } else {
+    chain_pin_release(wait_pin);
+    instrument_release(wait_inst);
+    proxy_release(wait_proxy);
+  }
   if (h->tx_committing.load(std::memory_order_acquire) &&
       h->tx_owner_tid.load(std::memory_order_acquire) == self_tid) {
     arena::LockGuard<arena::InternalMutex> tx_lock(g_tx_mutex);
     h->tx_owner_tid.store(0, std::memory_order_release);
     h->tx_committing.store(false, std::memory_order_release);
   }
-  recorder::record_event(YUKIIHOOK_C_REC_UNINSTALL, YUKIIHOOK_C_SUCCESS, 0U, 0U, 0U, target, 0U,
-                         caller_pc, nullptr, nullptr, nullptr);
-  return YUKIIHOOK_C_SUCCESS;
+  recorder::record_event(YUKIIHOOK_C_REC_UNINSTALL, result, 0U, 0U, 0U, target, 0U, caller_pc,
+                         nullptr, nullptr, nullptr);
+  return result;
 
 #else
   (void)caller_pc;
@@ -1790,7 +2117,7 @@ int32_t uninstall_direct(yukiihook_c_hook* h, uint32_t unhook_mode, uintptr_t ca
 
 bool detach_unmapped_direct(yukiihook_c_hook* h, bool clear_tx_committing) noexcept {
   if (h == nullptr || h->phase == HookPhase::Released) return true;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   const pid_t self_tid = raw_sys::sys_gettid();
   CancelledTxHookCleanup cleanup{};
   bool cancelled_tx = false;
@@ -1804,6 +2131,11 @@ bool detach_unmapped_direct(yukiihook_c_hook* h, bool clear_tx_committing) noexc
     cancelled_tx = cancel_queued_tx_hook_unlocked(h, &cleanup);
   }
   if (cancelled_tx) finish_cancelled_tx_hook_cleanup(cleanup);
+#if YUKIIHOOK_ARCH_X64
+  if (!detach_unmapped_x64_inline(h)) return false;
+#elif YUKIIHOOK_ARCH_X86
+  if (!detach_unmapped_x86_inline(h)) return false;
+#else
   if (h->is_trap && h->target != nullptr) {
     const uintptr_t base = reinterpret_cast<uintptr_t>(h->target);
 #if defined(__aarch64__)
@@ -1831,11 +2163,11 @@ bool detach_unmapped_direct(yukiihook_c_hook* h, bool clear_tx_committing) noexc
   if (h->proxy_record != nullptr) {
     auto* prec = static_cast<ProxyRecord*>(h->proxy_record);
     prec->target.store(h->original, std::memory_order_seq_cst);
-    prec->bypassed.store(true, std::memory_order_release);
+    prec->bypassed.store(true, std::memory_order_seq_cst);
   }
   if (h->instrument_record != nullptr) {
     static_cast<InstrumentRecord*>(h->instrument_record)
-        ->active.store(false, std::memory_order_release);
+        ->active.store(false, std::memory_order_seq_cst);
   }
   target_registry().release_owner(h);
   retire_hook_resources(h, single_threaded_and_outside_dispatch());
@@ -1845,12 +2177,13 @@ bool detach_unmapped_direct(yukiihook_c_hook* h, bool clear_tx_committing) noexc
   h->saved_size = 0;
   h->thumb = false;
 #endif
+#endif
 #else
   target_registry().release_owner(h);
 #endif
   h->restored = false;
   reset_released_hook_metadata(h);
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   if (clear_tx_committing && h->tx_committing.load(std::memory_order_acquire) &&
       h->tx_owner_tid.load(std::memory_order_acquire) == self_tid) {
     arena::LockGuard<arena::InternalMutex> tx_lock(g_tx_mutex);
@@ -1870,7 +2203,7 @@ void abandon_direct(yukiihook_c_hook* hook) noexcept {
     if (hook->queued_in_tx.load(std::memory_order_acquire) ||
         hook->tx_committing.load(std::memory_order_acquire)) {
       hook->abandoned_in_tx = true;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
       if (hook->queued_in_tx.load(std::memory_order_relaxed)) {
         (void)walk_all_tx_lists_unlocked(
             [&](TxBatchList::Chunk* head_chunk, size_t*) noexcept -> bool {
@@ -1889,6 +2222,25 @@ void abandon_direct(yukiihook_c_hook* hook) noexcept {
       return;
     }
   }
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+  if (hook->intel_state != nullptr) {
+    // Permanent x64 registrations keep their complete state in a stable owner.
+    // An unsuccessful transfer must leave the caller's handle and registry node
+    // alive; orphaning only a raw snapshot would discard the carrier ledger.
+#if YUKIIHOOK_ARCH_X64
+    const int32_t abandon_rc = abandon_x64_inline(hook);
+#else
+    const int32_t abandon_rc = abandon_x86_inline(hook);
+#endif
+    if (abandon_rc != YUKIIHOOK_C_SUCCESS) {
+      enqueue_deferred_abandon_hook(hook);
+      return;
+    }
+    if (!hook->embedded_in_chain) free_hook_handle(hook);
+    return;
+  }
+#endif
+  clear_hook_wait_pins(hook);
   if (hook->active || hook->phase != HookPhase::Released) {
     target_registry().orphan_owner(hook);
   } else {
@@ -2049,7 +2401,44 @@ bool register_tx_lifecycle_callback(TxLifecycleCallbackFn fn, void* ctx) noexcep
   return append_tx_chunk_item_unlocked(tslot->tx, self_tid, meta);
 }
 
+bool attach_tx_extra_pre_slots(const yukiihook_c_hook* direct_h,
+                               const yukiihook_c_chain_node* chain_n, void** tramp_slot,
+                               void* prev_tramp, void** entry_slot, void* prev_entry) noexcept {
+#if YUKIIHOOK_ARCH_SUPPORTED
+  if (tramp_slot == nullptr && entry_slot == nullptr) return true;
+  EngineThreadSlot* tslot = find_current_thread_slot();
+  if (tslot == nullptr) return false;
+  arena::LockGuard<arena::InternalMutex> tx_lock(g_tx_mutex);
+  if (tslot->tx.depth == 0U) return false;
+  for (TxBatchList::Chunk* c = tslot->tx.head; c != nullptr; c = c->next) {
+    for (size_t i = 0U; i != c->count; ++i) {
+      TxQueuedInstall& it = c->items[i];
+      if ((direct_h != nullptr && it.hook == direct_h) ||
+          (chain_n != nullptr && it.rollback_chain_handle == chain_n)) {
+        append_tx_pre_slot(it, tramp_slot, prev_tramp);
+        append_tx_pre_slot(it, entry_slot, prev_entry);
+        return true;
+      }
+    }
+  }
+  return false;
+#else
+  (void)direct_h;
+  (void)chain_n;
+  (void)tramp_slot;
+  (void)prev_tramp;
+  (void)entry_slot;
+  (void)prev_entry;
+  return false;
+#endif
+}
+
 int32_t end_transaction(uintptr_t caller_pc) noexcept {
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  // The transaction manager necessarily materializes source addresses. Scan
+  // its return address and callers, excluding these management-frame locals.
+  const uintptr_t caller_stack_floor = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+#endif
   if (caller_pc == 0U) {
     caller_pc = strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
   }
@@ -2059,7 +2448,7 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
 
   TxBatchList::Chunk* head = nullptr;
   size_t total = 0U;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   size_t patch_count = 0U;
   size_t total_relocs = 0U;
   quiesce_detail::GuardRange* ranges = nullptr;
@@ -2099,12 +2488,16 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
       }
       return YUKIIHOOK_C_SUCCESS;
     }
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     for (TxBatchList::Chunk* c = tslot->tx.head; c != nullptr; c = c->next) {
       for (size_t i = 0U; i != c->count; ++i) {
         if (c->items[i].hook != nullptr) {
           ++patch_count;
           total_relocs += c->items[i].hook->reloc_map_count;
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+          if (c->items[i].hook->reloc_map_count != 0U && c->items[i].hook->reloc_src_off[0] != 0U)
+            ++total_relocs;
+#endif
         }
       }
     }
@@ -2148,7 +2541,7 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
   const pid_t self_tid = raw_sys::sys_gettid();
   if (head == nullptr || total == 0U) {
     commit_link.unlink();
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     if (ranges != nullptr) arena::free_bytes(ranges);
     if (reloc_pool != nullptr) arena::free_bytes(reloc_pool);
 #endif
@@ -2165,7 +2558,7 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
 
   if (!finalize_all_tx_pool_pages(self_tid)) {
     commit_link.unlink();
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     if (ranges != nullptr) arena::free_bytes(ranges);
     if (reloc_pool != nullptr) arena::free_bytes(reloc_pool);
 #endif
@@ -2177,7 +2570,7 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
   }
 
   int32_t final_rc = YUKIIHOOK_C_SUCCESS;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   size_t rcount = 0U;
   bool need_quiesce = false;
   bool tango_sync_disallowed = false;
@@ -2189,7 +2582,6 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
         if (item.hook == nullptr) continue;
         quiesce_detail::PcRelocEntry* slice = nullptr;
         size_t slice_cnt = 0U;
-#if defined(__aarch64__) || defined(__arm__)
         if (reloc_pool != nullptr && item.hook->trampoline != nullptr &&
             item.hook->reloc_map_count != 0U &&
             reloc_cursor + item.hook->reloc_map_count <= total_relocs) {
@@ -2199,7 +2591,6 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
                                            slice, total_relocs - reloc_cursor);
           reloc_cursor += slice_cnt;
         }
-#endif
         if (rcount < patch_count) {
           ranges[rcount++] = {item.guard_start,   item.guard_end, item.ret_guard_start,
                               item.ret_guard_end, slice,          slice_cnt,
@@ -2255,13 +2646,11 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
         const TxQueuedInstall& item = c->items[i];
         if (item.hook == nullptr) continue;
         const ActivePeerQuiescer q = peer_quiescer_from_backend(item.hook->backend);
-        if (!q.valid()) {
+        if (!q.valid() || (batch_quiescer_seen && batch_quiescer != q)) {
           batch_quiescer_uniform = false;
         } else if (!batch_quiescer_seen) {
           batch_quiescer = q;
           batch_quiescer_seen = true;
-        } else if (batch_quiescer != q) {
-          batch_quiescer_uniform = false;
         }
       }
     }
@@ -2288,6 +2677,23 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
       return YUKIIHOOK_C_CONCURRENT_UNSAFE;
     }
     if (batch_quiesced) set_thread_batch_quiesced(true);
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+    const bool signal_unverified = batch_quiesce.signal_context_unverified();
+    const PcMigrationStatus clean_migration_status = (batch_quiesced && !signal_unverified)
+                                                         ? PcMigrationStatus::kNone
+                                                         : PcMigrationStatus::kUnknown;
+    auto record_item_migration = [&](TxQueuedInstall& target_item, size_t migrated) noexcept {
+      target_item.migration.signal_context_unverified = signal_unverified;
+      if (!batch_quiesced || signal_unverified) {
+        target_item.migration.status = PcMigrationStatus::kUnknown;
+        target_item.migration.committed = 0U;
+      } else {
+        target_item.migration.status =
+            migrated != 0U ? PcMigrationStatus::kCommitted : PcMigrationStatus::kNone;
+        target_item.migration.committed = migrated;
+      }
+    };
+#endif
 
     // Strictly lock-free inside QuiesceGuard: apply patches, and if any item is rejected, undo all
     // preceding APPLIED items inside the same quiesced window so the transaction stays atomic.
@@ -2299,8 +2705,15 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
         item.concurrent_rejected = false;
         item.sync_done = false;
         item.undo_sync_done = false;
-        if (item.ret_guard_start < item.ret_guard_end &&
-            current_stack_references_range(item.ret_guard_start, item.ret_guard_end)) {
+        const bool self_reference =
+            item.ret_guard_start < item.ret_guard_end &&
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+            alloc_detail::current_stack_references_inverted_range(
+                ~item.ret_guard_start, ~item.ret_guard_end, caller_stack_floor);
+#else
+            current_stack_references_range(item.ret_guard_start, item.ret_guard_end);
+#endif
+        if (self_reference) {
           item.concurrent_rejected = true;
           item.patch_result = YUKIIHOOK_C_PATCH_RESULT_REJECTED;
           batch_aborted = true;
@@ -2324,6 +2737,9 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
             item.single_word_atomic, item.guard_start, item.guard_end, &item.concurrent_rejected,
             item.ret_guard_start, item.ret_guard_end, nullptr, 0U, &h->sync_plan,
             SyncOperation::Publish, &item.sync_done, item_cmodx_safe);
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+        item.publish_result = item.patch_result;
+#endif
         if (item.patch_result == YUKIIHOOK_C_PATCH_RESULT_REJECTED) {
           batch_aborted = true;
           abort_rc =
@@ -2344,6 +2760,13 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
     }
 
     if (batch_aborted) {
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+      for (TxBatchList::Chunk* c = head; c != nullptr; c = c->next) {
+        for (size_t i = 0U; i != c->count; ++i) {
+          c->items[i].migration = {clean_migration_status, 0U, signal_unverified};
+        }
+      }
+#endif
       for (TxBatchList::Chunk* c = head; c != nullptr; c = c->next) {
         const size_t limit = (c == fail_chunk) ? fail_idx : c->count;
         for (size_t i = 0U; i != limit; ++i) {
@@ -2357,7 +2780,13 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
             if (prev.published_flag != nullptr) {
               prev.published_flag->store(true, std::memory_order_release);
             }
-            (void)batch_quiesce.commit_migrations_for_range(prev.guard_start, prev.guard_end);
+            const size_t migrated =
+                batch_quiesce.commit_migrations_for_range(prev.guard_start, prev.guard_end);
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+            record_item_migration(prev, migrated);
+#else
+            (void)migrated;
+#endif
             continue;
           }
           const auto* exp_patched = reinterpret_cast<const uint8_t*>(ph->patch) + prev.write_off;
@@ -2376,6 +2805,9 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
                                   prev.write_len, prev.single_word_atomic, prev.guard_start,
                                   prev.guard_end, &undo_conc, 0U, 0U, nullptr, 0U, &ph->sync_plan,
                                   SyncOperation::Restore, &prev.undo_sync_done, undo_cmodx_safe);
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+          prev.restore_result = undo_res;
+#endif
           if (undo_res == YUKIIHOOK_C_PATCH_RESULT_APPLIED) {
             prev.patch_result = YUKIIHOOK_C_PATCH_RESULT_REJECTED;
           } else {
@@ -2386,7 +2818,13 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
             if (prev.published_flag != nullptr) {
               prev.published_flag->store(true, std::memory_order_release);
             }
-            (void)batch_quiesce.commit_migrations_for_range(prev.guard_start, prev.guard_end);
+            const size_t migrated =
+                batch_quiesce.commit_migrations_for_range(prev.guard_start, prev.guard_end);
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+            record_item_migration(prev, migrated);
+#else
+            (void)migrated;
+#endif
           }
         }
         if (c == fail_chunk) break;
@@ -2399,7 +2837,13 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
           if (fitem.published_flag != nullptr) {
             fitem.published_flag->store(true, std::memory_order_release);
           }
-          (void)batch_quiesce.commit_migrations_for_range(fitem.guard_start, fitem.guard_end);
+          const size_t migrated =
+              batch_quiesce.commit_migrations_for_range(fitem.guard_start, fitem.guard_end);
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+          record_item_migration(fitem, migrated);
+#else
+          (void)migrated;
+#endif
         }
       }
     } else {
@@ -2412,6 +2856,11 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
             if (item.published_flag != nullptr) {
               item.published_flag->store(true, std::memory_order_release);
             }
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+            const size_t migrated =
+                batch_quiesce.count_staged_migrations_for_range(item.guard_start, item.guard_end);
+            record_item_migration(item, migrated);
+#endif
           }
         }
       }
@@ -2427,6 +2876,48 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
   if (reloc_pool != nullptr) arena::free_bytes(reloc_pool);
 
   if (batch_aborted) {
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+    for (TxBatchList::Chunk* c = head; c != nullptr; c = c->next) {
+      for (size_t i = 0U; i != c->count; ++i) {
+        TxQueuedInstall& item = c->items[i];
+        yukiihook_c_hook* h = item.hook;
+        if (h == nullptr) continue;
+        const bool kernel_sync =
+            (h->backend.capabilities & YUKIIHOOK_C_BACKEND_CAP_KERNEL_ICACHE_SYNC) != 0U &&
+            h->sync_plan.backend == sync_detail::Backend::Native;
+        const bool publish_confirmed = item.publish_result == YUKIIHOOK_C_PATCH_RESULT_APPLIED &&
+                                       (kernel_sync || item.sync_done);
+        if constexpr (YUKIIHOOK_ARCH_X64)
+          note_x64_inline_transaction(h, item.publish_result, publish_confirmed, false,
+                                      item.migration);
+        else
+          note_x86_inline_transaction(h, item.publish_result, publish_confirmed, false,
+                                      item.migration);
+        if (item.restore_result == YUKIIHOOK_C_PATCH_RESULT_REJECTED) continue;
+        const bool restore_confirmed =
+            item.restore_result == YUKIIHOOK_C_PATCH_RESULT_APPLIED &&
+            (kernel_sync || item.undo_sync_done ||
+             synchronize_instruction_view(h->sync_plan, SyncOperation::Restore) ==
+                 SyncResult::Confirmed);
+        if constexpr (YUKIIHOOK_ARCH_X64)
+          note_x64_inline_transaction(h, item.restore_result, restore_confirmed, true,
+                                      item.migration);
+        else
+          note_x86_inline_transaction(h, item.restore_result, restore_confirmed, true,
+                                      item.migration);
+        if (restore_confirmed) {
+          h->active = false;
+          h->restored = true;
+          // Native cancellation also withdraws trap routes and instrument
+          // admission while confirming the restored state.
+          h->phase = HookPhase::RestoredPendingSync;
+        } else {
+          item.patch_result = YUKIIHOOK_C_PATCH_RESULT_INDETERMINATE;
+          restore_had_indeterminate = true;
+        }
+      }
+    }
+#else
     for (TxBatchList::Chunk* c = head; c != nullptr; c = c->next) {
       const size_t limit = (c == fail_chunk) ? fail_idx : c->count;
       for (size_t i = 0U; i != limit; ++i) {
@@ -2445,6 +2936,7 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
       }
       if (c == fail_chunk) break;
     }
+#endif
     if (!restore_had_indeterminate) {
       commit_link.unlink();
       rollback_tx_chunk_list(head);
@@ -2508,10 +3000,7 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
             item.rollback_chain_handler = nullptr;
             item.rollback_chain_node_id = 0U;
             item.rollback_listener = nullptr;
-            item.pre_tramp_slot = nullptr;
-            item.has_pre_tramp_slot = false;
-            item.pre_entry_slot = nullptr;
-            item.has_pre_entry_slot = false;
+            clear_tx_pre_slots(item);
             item.lifecycle_cb = nullptr;
             item.lifecycle_ctx = nullptr;
           }
@@ -2581,6 +3070,8 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
             const uintptr_t tbase = reinterpret_cast<uintptr_t>(h->target);
 #if defined(__aarch64__)
             const uintptr_t trap_pc = h->patched_size == 8U ? (tbase + 4U) : tbase;
+#elif YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+            const uintptr_t trap_pc = tbase + (h->reloc_map_count != 0U ? h->reloc_src_off[0] : 0U);
 #else
             const uintptr_t trap_pc = tbase;
 #endif
@@ -2600,6 +3091,8 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
           orig_w[1] = h->patched_size >= 8U ? h->saved[1] : 0U;
 #elif defined(__arm__)
           memcpy(orig_w, h->saved, h->saved_size < 8U ? h->saved_size : 8U);
+#elif YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+          memcpy(orig_w, h->saved, h->copied_size < 8U ? h->copied_size : 8U);
 #endif
           recorder::record_event(
               h->instrument_record != nullptr ? YUKIIHOOK_C_REC_INSTRUMENT
@@ -2609,6 +3102,16 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
               item_caller_pc != 0U ? item_caller_pc : caller_pc, orig_w, nullptr, nullptr);
         }
       }
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+      if (!batch_aborted) {
+        if constexpr (YUKIIHOOK_ARCH_X64)
+          note_x64_inline_transaction(h, item_patch_result, item_committed_ok, false,
+                                      item.migration);
+        else
+          note_x86_inline_transaction(h, item_patch_result, item_committed_ok, false,
+                                      item.migration);
+      }
+#endif
       if (h->phase == HookPhase::Indeterminate) {
         if (commit_chain_handle != nullptr) {
           commit_chain_handle->tx_indeterminate.store(true, std::memory_order_release);
@@ -2628,15 +3131,15 @@ int32_t end_transaction(uintptr_t caller_pc) noexcept {
         should_abandon = h->abandoned_in_tx;
         h->abandoned_in_tx = false;
       }
+      if (item_lifecycle_cb != nullptr) {
+        item_lifecycle_cb(item_lifecycle_ctx, item_committed_ok);
+      }
       if (should_abandon) {
         if (h->embedded_in_chain) {
           chain_manager_complete_abandoned_tx_chain(h);
         } else {
           abandon_direct(h);
         }
-      }
-      if (item_lifecycle_cb != nullptr) {
-        item_lifecycle_cb(item_lifecycle_ctx, item_committed_ok);
       }
     }
   }
@@ -2731,8 +3234,7 @@ int32_t abort_transaction(uintptr_t caller_pc) noexcept {
               const TxQueuedInstall& it = c->items[i];
               if (it.tx_depth < abort_depth) continue;
               const bool has_non_lc = it.hook != nullptr || it.rollback_chain_target != nullptr ||
-                                      it.rollback_listener != nullptr || it.has_pre_tramp_slot ||
-                                      it.has_pre_entry_slot;
+                                      it.rollback_listener != nullptr || it.pre_slot_count != 0U;
               if (!lifecycle_pass) {
                 if (!has_non_lc) continue;
               } else {
@@ -2759,12 +3261,7 @@ int32_t abort_transaction(uintptr_t caller_pc) noexcept {
               slot_it.rollback_chain_node_id = 0U;
               slot_it.rollback_chain_handle = nullptr;
               slot_it.rollback_listener = nullptr;
-              slot_it.pre_tramp_slot = nullptr;
-              slot_it.prev_tramp_val = nullptr;
-              slot_it.has_pre_tramp_slot = false;
-              slot_it.pre_entry_slot = nullptr;
-              slot_it.prev_entry_val = nullptr;
-              slot_it.has_pre_entry_slot = false;
+              clear_tx_pre_slots(slot_it);
             } else {
               popped.lifecycle_cb = slot_it.lifecycle_cb;
               popped.lifecycle_ctx = slot_it.lifecycle_ctx;
@@ -2774,14 +3271,14 @@ int32_t abort_transaction(uintptr_t caller_pc) noexcept {
             const bool slot_now_empty =
                 slot_it.hook == nullptr && slot_it.rollback_chain_target == nullptr &&
                 slot_it.rollback_listener == nullptr && slot_it.lifecycle_cb == nullptr &&
-                !slot_it.has_pre_tramp_slot && !slot_it.has_pre_entry_slot;
+                slot_it.pre_slot_count == 0U;
             if (slot_now_empty) {
               slot_it = {};
               while (best_c->count > 0U) {
                 const TxQueuedInstall& tail_it = best_c->items[best_c->count - 1U];
                 if (tail_it.hook != nullptr || tail_it.rollback_chain_target != nullptr ||
                     tail_it.rollback_listener != nullptr || tail_it.lifecycle_cb != nullptr ||
-                    tail_it.has_pre_tramp_slot || tail_it.has_pre_entry_slot) {
+                    tail_it.pre_slot_count != 0U) {
                   break;
                 }
                 --best_c->count;
@@ -2810,7 +3307,7 @@ int32_t abort_transaction(uintptr_t caller_pc) noexcept {
 
 bool has_active_calls_in_image(uint64_t instance_token, uintptr_t mapping_start,
                                size_t mapping_size) noexcept {
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   prune_current_thread_unwound_frames();
   reclaim_dead_and_empty_thread_segments();
 #endif
@@ -2818,15 +3315,61 @@ bool has_active_calls_in_image(uint64_t instance_token, uintptr_t mapping_start,
       mapping_size <= UINTPTR_MAX - mapping_start ? mapping_start + mapping_size : UINTPTR_MAX;
   if (target_registry().has_active_calls_in_range(instance_token, mapping_start, end)) return true;
   if (chain_manager_has_active_calls_in_range(instance_token, mapping_start, end)) return true;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   if (proxy_reclaim_has_active_calls_in_range(instance_token, mapping_start, end)) return true;
   if (listener_manager_has_active_calls_in_range(instance_token, mapping_start, end)) return true;
 #endif
   return false;
 }
 
+bool drain_and_check_intel_retired_in_image(uint64_t instance_token, uintptr_t mapping_start,
+                                            size_t mapping_size) noexcept {
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+  const uintptr_t end =
+      mapping_size <= UINTPTR_MAX - mapping_start ? mapping_start + mapping_size : UINTPTR_MAX;
+  for (;;) {
+    if constexpr (YUKIIHOOK_ARCH_X64) {
+      if (!engine_internal::x64_inline_retired_source_in_use(mapping_start, end, instance_token))
+        return false;
+      if (engine_internal::drain_x64_inline_retired_in_range(mapping_start, end, instance_token) ==
+          0U)
+        break;
+    } else {
+      if (!engine_internal::x86_inline_retired_source_in_use(mapping_start, end, instance_token))
+        return false;
+      if (engine_internal::drain_x86_inline_retired_in_range(mapping_start, end, instance_token) ==
+          0U)
+        break;
+    }
+  }
+  if constexpr (YUKIIHOOK_ARCH_X64)
+    return engine_internal::x64_inline_retired_source_in_use(mapping_start, end, instance_token);
+  else
+    return engine_internal::x86_inline_retired_source_in_use(mapping_start, end, instance_token);
+#else
+  (void)instance_token;
+  (void)mapping_start;
+  (void)mapping_size;
+  return false;
+#endif
+}
+
 bool can_unhook_direct_now(const yukiihook_c_hook* h) noexcept {
   if (h == nullptr || h->phase == HookPhase::Released) return true;
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+  if (h->intel_state != nullptr) {
+    {
+      arena::LockGuard<arena::InternalMutex> tx_lock(g_tx_mutex);
+      if (h->tx_committing.load(std::memory_order_acquire)) return false;
+      if (h->queued_in_tx.load(std::memory_order_acquire)) return true;
+    }
+#if YUKIIHOOK_ARCH_X64
+    return can_unhook_x64_inline_now(h);
+#else
+    return can_unhook_x86_inline_now(h);
+#endif
+  }
+#endif
 #if defined(__aarch64__) || defined(__arm__)
   {
     arena::LockGuard<arena::InternalMutex> tx_lock(g_tx_mutex);
@@ -2920,7 +3463,7 @@ bool can_unhook_chain_now(const void* target, const void* replacement) noexcept 
 }
 
 bool can_detach_listener_now(const yukiihook_c_listener* handle) noexcept {
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   return listener_manager_can_detach_now(handle);
 #else
   (void)handle;
@@ -2932,10 +3475,16 @@ void purge_unmapped_orphans_in_range(uintptr_t mapping_start, size_t mapping_siz
                                      uint64_t instance_token) noexcept {
   const uintptr_t end =
       mapping_size <= UINTPTR_MAX - mapping_start ? mapping_start + mapping_size : UINTPTR_MAX;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   listener_manager_purge_unmapped_orphans_in_range(instance_token, mapping_start, end);
 #endif
   chain_manager_purge_unmapped_orphans_in_range(instance_token, mapping_start, end);
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+  if constexpr (YUKIIHOOK_ARCH_X64)
+    purge_unmapped_x64_inline_in_range(instance_token, mapping_start, end);
+  else
+    purge_unmapped_x86_inline_in_range(instance_token, mapping_start, end);
+#endif
   ActiveTargetNode* list =
       target_registry().detach_orphans_in_range(instance_token, mapping_start, end);
   if (list == nullptr) return;
@@ -2957,7 +3506,7 @@ void purge_unmapped_orphans_in_range(uintptr_t mapping_start, size_t mapping_siz
     }
     if (cur->instrument_record != nullptr) {
       static_cast<InstrumentRecord*>(cur->instrument_record)
-          ->active.store(false, std::memory_order_release);
+          ->active.store(false, std::memory_order_seq_cst);
     }
     uintptr_t orphan_defl_key = 0U;
     uint64_t orphan_defl_gen = 0U;
@@ -2968,6 +3517,11 @@ void purge_unmapped_orphans_in_range(uintptr_t mapping_start, size_t mapping_siz
 #endif
     retire_target_owner_resources(cur, cur->start, nullptr, orphan_defl_key, orphan_defl_gen, mode,
                                   single_thread, false);
+#elif defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+    if (cur->instrument_record != nullptr) {
+      static_cast<InstrumentRecord*>(cur->instrument_record)
+          ->active.store(false, std::memory_order_seq_cst);
+    }
 #endif
     arena::free_obj(cur);
   }
@@ -2985,6 +3539,10 @@ int32_t notify_image_event_minimal(uint32_t event, const yukiihook_c_image_view*
   }
   if (event == YUKIIHOOK_C_IMAGE_EVENT_PRE_UNMAP) {
     if (has_active_calls_in_image(view->instance_token, view->mapping_start, view->mapping_size)) {
+      return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+    }
+    if (drain_and_check_intel_retired_in_image(view->instance_token, view->mapping_start,
+                                               view->mapping_size)) {
       return YUKIIHOOK_C_CONCURRENT_UNSAFE;
     }
     invalidate_elf_gaps_in_range(view->mapping_start, view->mapping_size, view->instance_token);
@@ -3088,8 +3646,14 @@ bool engine_has_deferred_abandons() noexcept {
 
 void engine_drain_deferred_abandons() noexcept {
   drain_deferred_abandon_symbol_hooks();
-  drain_deferred_abandon_list(g_deferred_abandon_hooks,
-                              [](yukiihook_c_hook* h) noexcept { abandon_direct(h); });
+  drain_deferred_abandon_list(g_deferred_abandon_hooks, [](yukiihook_c_hook* h) noexcept {
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+    // The node is no longer in the detached batch. Handoff may now consume its
+    // ownership; a failed handoff can enqueue it for a later bounded drain.
+    h->deferred_abandon_queued.store(false, std::memory_order_release);
+#endif
+    abandon_direct(h);
+  });
   drain_deferred_abandon_list(
       g_deferred_abandon_chain_nodes,
       [](InlineChainNodeHandle* n) noexcept { abandon_chain_node(to_opaque_chain_node(n)); });
@@ -3122,20 +3686,42 @@ void drain_retired_state(bool force) noexcept {
   engine_drain_deferred_abandons();
   reclaim_dead_and_empty_thread_segments();
   drain_abandoned_tx_rollbacks();
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
+  drain_symbol_orig_relays(force);
+#endif
+#if YUKIIHOOK_ARCH_SUPPORTED
   listener_manager_drain_retired(force);
 #endif
   slot_manager_drain_retired(force);
   chain_manager_drain_retired(force);
-#if defined(__aarch64__) || defined(__arm__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+  if constexpr (YUKIIHOOK_ARCH_X64)
+    drain_x64_inline_retired(force);
+  else
+    drain_x86_inline_retired(force);
+#endif
+#if YUKIIHOOK_ARCH_SUPPORTED
   proxy_reclaim_drain(force);
   if (force && !single_threaded_process() &&
       (!listener_manager_idle() || !slot_manager_idle() || !chain_manager_idle() ||
-       !proxy_reclaim_idle())) {
+       !proxy_reclaim_idle()
+#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
+       || !symbol_hook_is_idle()
+#endif
+           )) {
     prune_peer_unwound_frames_via_quiesce();
+#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
+    drain_symbol_orig_relays(true);
+#endif
     listener_manager_drain_retired(true);
     slot_manager_drain_retired(true);
     chain_manager_drain_retired(true);
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+    if constexpr (YUKIIHOOK_ARCH_X64)
+      drain_x64_inline_retired(true);
+    else
+      drain_x86_inline_retired(true);
+#endif
     proxy_reclaim_drain(true);
   }
 #endif
@@ -3156,6 +3742,15 @@ bool engine_is_idle() noexcept {
   engine_drain_deferred_abandons();
   reclaim_dead_and_empty_thread_segments();
   drain_abandoned_tx_rollbacks();
+#if YUKIIHOOK_ENABLE_SYMBOL_HOOK
+  drain_symbol_orig_relays(false);
+#endif
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+  if constexpr (YUKIIHOOK_ARCH_X64)
+    drain_x64_inline_retired(false);
+  else
+    drain_x86_inline_retired(false);
+#endif
   const bool can_free_tables = single_threaded_and_outside_dispatch();
 #if defined(__arm__)
   arm32_deflector::drain_retired(false, can_free_tables);
@@ -3166,6 +3761,12 @@ bool engine_is_idle() noexcept {
       listener_manager_idle() && proxy_reclaim_idle();
 #elif defined(__arm__)
       listener_manager_idle() && proxy_reclaim_idle() && arm32_deflector::idle();
+#elif defined(__linux__) && defined(__x86_64__)
+      listener_manager_idle() && proxy_reclaim_idle() && x64_inline_retired_idle() &&
+      !engine_has_deferred_abandons();
+#elif defined(__linux__) && defined(__i386__)
+      listener_manager_idle() && proxy_reclaim_idle() && x86_inline_retired_idle() &&
+      !engine_has_deferred_abandons();
 #else
       true;
 #endif
@@ -3186,6 +3787,14 @@ int32_t engine_trim_idle_storage() noexcept {
     engine_drain_deferred_abandons();
     reclaim_dead_and_empty_thread_segments();
     drain_abandoned_tx_rollbacks();
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+    // Retired x64 owners intentionally retain their registry span. Sweep before
+    // the active-registry early exit so eligible owners can actually leave it.
+    if constexpr (YUKIIHOOK_ARCH_X64)
+      drain_x64_inline_retired(true);
+    else
+      drain_x86_inline_retired(true);
+#endif
 
     if (fork_current_mode() != YUKIIHOOK_C_FORK_NONE || fork_has_native_atfork_installed()) {
       return YUKIIHOOK_C_INVALID_ARGUMENT;
@@ -3204,6 +3813,12 @@ int32_t engine_trim_idle_storage() noexcept {
         listener_manager_has_active_hubs();
 #elif defined(__arm__)
         listener_manager_has_active_hubs() || arm32_deflector::has_active_or_bypassed();
+#elif defined(__linux__) && defined(__x86_64__)
+        listener_manager_has_active_hubs() || !x64_inline_retired_strictly_empty() ||
+        engine_has_deferred_abandons();
+#elif defined(__linux__) && defined(__i386__)
+        listener_manager_has_active_hubs() || !x86_inline_retired_strictly_empty() ||
+        engine_has_deferred_abandons();
 #else
         false;
 #endif
@@ -3221,8 +3836,13 @@ int32_t engine_trim_idle_storage() noexcept {
 
     if (alloc_detail::current_reclaim_mode() == YUKIIHOOK_C_RECLAIM_NEVER &&
         (!chain_manager_strictly_empty() || !slot_manager_strictly_empty() ||
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
          !listener_manager_strictly_empty() || !proxy_reclaim_idle() ||
+#endif
+#if defined(__linux__) && defined(__x86_64__)
+         !x64_inline_retired_strictly_empty() ||
+#elif defined(__linux__) && defined(__i386__)
+         !x86_inline_retired_strictly_empty() ||
 #endif
          !pools_strictly_empty())) {
       return YUKIIHOOK_C_INVALID_ARGUMENT;
@@ -3244,7 +3864,7 @@ int32_t engine_trim_idle_storage() noexcept {
     if (tls_rc != YUKIIHOOK_C_SUCCESS) return tls_rc;
     tls_rc = symbol_hook_trim_idle_tls(true);
     if (tls_rc != YUKIIHOOK_C_SUCCESS) return tls_rc;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     if (!listener_trim_idle_tls(true)) {
       return YUKIIHOOK_C_CONCURRENT_UNSAFE;
     }
@@ -3256,6 +3876,12 @@ int32_t engine_trim_idle_storage() noexcept {
 #elif defined(__arm__)
         listener_manager_strictly_empty() && proxy_reclaim_idle() &&
         arm32_deflector::strictly_empty();
+#elif defined(__linux__) && defined(__x86_64__)
+        listener_manager_strictly_empty() && proxy_reclaim_idle() &&
+        x64_inline_retired_strictly_empty() && !engine_has_deferred_abandons();
+#elif defined(__linux__) && defined(__i386__)
+        listener_manager_strictly_empty() && proxy_reclaim_idle() &&
+        x86_inline_retired_strictly_empty() && !engine_has_deferred_abandons();
 #else
         true;
 #endif

@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Rouyashiki <https://rouyashiki.org>
+
+YUKIIHOOK_TEST_1 {};
+YUKIIHOOK_TEST_2 {} YUKIIHOOK_TEST_1;

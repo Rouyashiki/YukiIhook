@@ -68,13 +68,15 @@ constexpr uint32_t kKnownBackendCaps =
          struct_size == sizeof(yukiihook_c_patch_backend);
 }
 
-[[nodiscard]] int32_t normalize_backend(const yukiihook_c_patch_backend& input,
+[[nodiscard]] int32_t normalize_backend(const void* raw_input,
                                         yukiihook_c_patch_backend* out) noexcept {
-  if (out == nullptr) return YUKIIHOOK_C_NULL_POINTER;
-  if (!valid_backend_size(input.struct_size)) return YUKIIHOOK_C_INVALID_ARGUMENT;
+  if (raw_input == nullptr || out == nullptr) return YUKIIHOOK_C_NULL_POINTER;
+  uint32_t input_size = 0U;
+  memcpy(&input_size, raw_input, sizeof(input_size));
+  if (!valid_backend_size(input_size)) return YUKIIHOOK_C_INVALID_ARGUMENT;
 
   yukiihook_c_patch_backend normalized{};
-  memcpy(&normalized, &input, input.struct_size);
+  memcpy(&normalized, raw_input, input_size);
   normalized.struct_size = sizeof(normalized);
   if ((normalized.capabilities & ~kKnownBackendCaps) != 0U || normalized.reserved != 0U)
     return YUKIIHOOK_C_INVALID_ARGUMENT;
@@ -159,6 +161,24 @@ struct PageMappingInfo {
   return untagged >= page && untagged < page + page_size;
 }
 
+#if defined(__x86_64__) || defined(__i386__)
+template <typename Word>
+[[nodiscard]] bool compare_exchange_code_word(uintptr_t addr, Word expected,
+                                              Word replacement) noexcept {
+  static_assert(sizeof(Word) == 2U || sizeof(Word) == 4U ||
+                (sizeof(uintptr_t) == 8U && sizeof(Word) == 8U));
+  auto& destination = *reinterpret_cast<volatile Word*>(addr);
+  uint8_t success = 0U;
+  // Keep ordinary input reads instrumented, while the instruction-storage CAS
+  // itself uses hardware flags and a full compiler/hardware memory barrier.
+  asm volatile("lock cmpxchg %3,%1\n\tsete %0"
+               : "=q"(success), "+m"(destination), "+a"(expected)
+               : "r"(replacement)
+               : "cc", "memory");
+  return success != 0U;
+}
+#endif
+
 [[nodiscard]] bool write_patch_bytes(uintptr_t addr, const void* expected, const void* replacement,
                                      size_t len, bool single_word_atomic) noexcept {
   if (len == 2U && (addr & 1U) == 0U) {
@@ -166,16 +186,24 @@ struct PageMappingInfo {
     uint16_t rep_hw = 0;
     memcpy(&exp_hw, expected, sizeof(exp_hw));
     memcpy(&rep_hw, replacement, sizeof(rep_hw));
+#if defined(__x86_64__) || defined(__i386__)
+    return compare_exchange_code_word(addr, exp_hw, rep_hw);
+#else
     return __atomic_compare_exchange_n(reinterpret_cast<uint16_t*>(addr), &exp_hw, rep_hw, false,
                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#endif
   }
   if (len == 4U && (addr & 3U) == 0U) {
     uint32_t exp_word = 0;
     uint32_t rep_word = 0;
     memcpy(&exp_word, expected, sizeof(exp_word));
     memcpy(&rep_word, replacement, sizeof(rep_word));
+#if defined(__x86_64__) || defined(__i386__)
+    return compare_exchange_code_word(addr, exp_word, rep_word);
+#else
     return __atomic_compare_exchange_n(reinterpret_cast<uint32_t*>(addr), &exp_word, rep_word,
                                        false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#endif
   }
 #if UINTPTR_MAX == UINT64_MAX
   if (single_word_atomic && len == 8U && (addr & 7U) == 0U) {
@@ -183,8 +211,12 @@ struct PageMappingInfo {
     uint64_t rep_word = 0;
     memcpy(&exp_word, expected, sizeof(exp_word));
     memcpy(&rep_word, replacement, sizeof(rep_word));
+#if defined(__x86_64__)
+    return compare_exchange_code_word(addr, exp_word, rep_word);
+#else
     return __atomic_compare_exchange_n(reinterpret_cast<uint64_t*>(addr), &exp_word, rep_word,
                                        false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#endif
   }
 #else
   (void)single_word_atomic;
@@ -208,8 +240,12 @@ struct PageMappingInfo {
     exp_hw = __builtin_bswap16(exp_hw);
     rep_hw = __builtin_bswap16(rep_hw);
 #endif
+#if defined(__x86_64__) || defined(__i386__)
+    return compare_exchange_code_word(addr, exp_hw, rep_hw);
+#else
     return __atomic_compare_exchange_n(reinterpret_cast<uint16_t*>(addr), &exp_hw, rep_hw, false,
                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#endif
   }
   if (len == 4U && (addr & 3U) == 0U) {
     uint32_t exp_word = uint32_t{exp_b[0]} | (uint32_t{exp_b[1]} << 8U) |
@@ -220,8 +256,12 @@ struct PageMappingInfo {
     exp_word = __builtin_bswap32(exp_word);
     rep_word = __builtin_bswap32(rep_word);
 #endif
+#if defined(__x86_64__) || defined(__i386__)
+    return compare_exchange_code_word(addr, exp_word, rep_word);
+#else
     return __atomic_compare_exchange_n(reinterpret_cast<uint32_t*>(addr), &exp_word, rep_word,
                                        false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#endif
   }
 #if UINTPTR_MAX == UINT64_MAX
   if (single_word_atomic && len == 8U && (addr & 7U) == 0U) {
@@ -235,8 +275,12 @@ struct PageMappingInfo {
     exp_word = __builtin_bswap64(exp_word);
     rep_word = __builtin_bswap64(rep_word);
 #endif
+#if defined(__x86_64__)
+    return compare_exchange_code_word(addr, exp_word, rep_word);
+#else
     return __atomic_compare_exchange_n(reinterpret_cast<uint64_t*>(addr), &exp_word, rep_word,
                                        false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#endif
   }
 #else
   (void)single_word_atomic;
@@ -245,9 +289,11 @@ struct PageMappingInfo {
   for (size_t i = 0U; i != len; ++i) {
     if (dst[i] != exp_b[i]) return false;
   }
-  for (size_t i = 0U; i != len; ++i) {
-    dst[i] = rep_b[i];
-  }
+#if defined(__x86_64__) || defined(__i386__)
+  alloc_detail::copy_executable_bytes(reinterpret_cast<void*>(addr), rep_b, len);
+#else
+  for (size_t i = 0U; i != len; ++i) dst[i] = rep_b[i];
+#endif
   __atomic_thread_fence(__ATOMIC_RELEASE);
   return true;
 }
@@ -495,7 +541,7 @@ bool active_backend_allows_userspace_quiesce() noexcept {
 int32_t set_active_backend(const yukiihook_c_patch_backend* backend) noexcept {
   yukiihook_c_patch_backend resolved = default_userspace_backend();
   if (backend != nullptr) {
-    const int32_t rc = normalize_backend(*backend, &resolved);
+    const int32_t rc = normalize_backend(static_cast<const void*>(backend), &resolved);
     if (rc != YUKIIHOOK_C_SUCCESS) return rc;
   }
   BackendRegistry& reg = backend_registry();
@@ -510,16 +556,28 @@ int32_t set_active_backend(const yukiihook_c_patch_backend* backend) noexcept {
 
 int32_t get_active_backend(yukiihook_c_patch_backend* out_backend) noexcept {
   if (out_backend == nullptr) return YUKIIHOOK_C_NULL_POINTER;
-  const uint32_t req_size = out_backend->struct_size;
+  uint32_t req_size = 0U;
+  memcpy(&req_size, static_cast<const void*>(out_backend), sizeof(req_size));
   if (!valid_backend_size(req_size)) return YUKIIHOOK_C_INVALID_ARGUMENT;
-  BackendRegistry& reg = backend_registry();
-  arena::LockGuard<arena::InternalMutex> lock(reg.mutex);
-  if (!reg.initialized) {
-    reg.active = default_userspace_backend();
-    reg.initialized = true;
+  yukiihook_c_patch_backend snapshot{};
+  {
+    BackendRegistry& reg = backend_registry();
+    arena::LockGuard<arena::InternalMutex> lock(reg.mutex);
+    if (!reg.initialized) {
+      reg.active = default_userspace_backend();
+      reg.initialized = true;
+    }
+    snapshot = reg.active;
   }
-  memcpy(out_backend, &reg.active, req_size);
-  out_backend->struct_size = req_size;
+  if (snapshot.kind == YUKIIHOOK_C_BACKEND_USERSPACE &&
+      snapshot.patch_checked == userspace_patch_checked) {
+    if (const auto pub_fn = g_public_userspace_patch_fn.load(std::memory_order_acquire);
+        pub_fn != nullptr) {
+      snapshot.patch_checked = pub_fn;
+    }
+  }
+  snapshot.struct_size = req_size;
+  memcpy(static_cast<void*>(out_backend), &snapshot, req_size);
   return YUKIIHOOK_C_SUCCESS;
 }
 
@@ -586,22 +644,29 @@ int32_t resolve_backend(const yukiihook_c_patch_backend* override_backend,
     resolved_out->struct_size = sizeof(*resolved_out);
     return get_active_backend(resolved_out);
   }
-  if (!valid_backend_size(override_backend->struct_size)) return YUKIIHOOK_C_INVALID_ARGUMENT;
-  if (override_backend->kind == YUKIIHOOK_C_BACKEND_AUTO &&
-      override_backend->patch_checked == nullptr && override_backend->discard_cow == nullptr) {
-    if (override_backend->struct_size >= kBackendSizeV2Base &&
-        (override_backend->capabilities != 0U || override_backend->reserved != 0U)) {
+  uint32_t ov_size = 0U;
+  memcpy(&ov_size, static_cast<const void*>(override_backend), sizeof(ov_size));
+  if (!valid_backend_size(ov_size)) return YUKIIHOOK_C_INVALID_ARGUMENT;
+  yukiihook_c_patch_backend local_ov{};
+  memcpy(&local_ov, static_cast<const void*>(override_backend), ov_size);
+  if (local_ov.kind == YUKIIHOOK_C_BACKEND_AUTO && local_ov.patch_checked == nullptr &&
+      local_ov.discard_cow == nullptr) {
+    if (ov_size >= kBackendSizeV2Base && (local_ov.capabilities != 0U || local_ov.reserved != 0U)) {
       return YUKIIHOOK_C_INVALID_ARGUMENT;
     }
-    if (override_backend->struct_size >= sizeof(yukiihook_c_patch_backend) &&
-        (override_backend->pause_blocked_peers != nullptr ||
-         override_backend->resume_blocked_peers != nullptr)) {
+    if (ov_size >= sizeof(yukiihook_c_patch_backend) &&
+        (local_ov.pause_blocked_peers != nullptr || local_ov.resume_blocked_peers != nullptr)) {
       return YUKIIHOOK_C_INVALID_ARGUMENT;
     }
     resolved_out->struct_size = sizeof(*resolved_out);
     return get_active_backend(resolved_out);
   }
-  return normalize_backend(*override_backend, resolved_out);
+  const int32_t nrc = normalize_backend(static_cast<const void*>(override_backend), resolved_out);
+  if (nrc == YUKIIHOOK_C_SUCCESS && resolved_out->kind == YUKIIHOOK_C_BACKEND_USERSPACE &&
+      resolved_out->patch_checked == userspace_patch_checked) {
+    // Keep internal userspace patch pointer canonical inside resolved hook backends.
+  }
+  return nrc;
 }
 
 bool read_executable_bytes(uintptr_t addr, void* dst, size_t len) noexcept {
@@ -728,7 +793,8 @@ __attribute__((noinline)) uint8_t userspace_patch_checked(uintptr_t addr, const 
       const uintptr_t write_pc = reinterpret_cast<uintptr_t>(write_patch_bytes_direct_rw);
       const uintptr_t sig_pc =
           reinterpret_cast<uintptr_t>(&sig_guard::detail::probe_signal_handler);
-#if defined(__linux__) && (defined(__arm__) || defined(__aarch64__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__arm__) || defined(__aarch64__) || defined(__x86_64__) || defined(__i386__))
       const uintptr_t raw_pc = reinterpret_cast<uintptr_t>(raw_sys::raw_call6);
 #else
       const uintptr_t raw_pc = reinterpret_cast<uintptr_t>(mprotect);
@@ -828,11 +894,18 @@ uint8_t patch_bytes_checked(const yukiihook_c_patch_backend& backend, uintptr_t 
                             uintptr_t ret_guard_end, const quiesce_detail::PcRelocEntry* relocs,
                             size_t reloc_count, const InstructionSyncPlan* tango_sync_plan,
                             SyncOperation tango_sync_op, bool* sync_confirmed_out,
-                            bool cmodx_safe_word, std::atomic<bool>* publish_on_commit) noexcept {
+                            bool cmodx_safe_word, std::atomic<bool>* publish_on_commit,
+                            PatchMigrationObservation* migration_out) noexcept {
   if (concurrent_rejected != nullptr) *concurrent_rejected = false;
   if (sync_confirmed_out != nullptr) *sync_confirmed_out = false;
+  if (migration_out != nullptr) *migration_out = {};
   if (len == 0 || expected == nullptr || replacement == nullptr || backend.patch_checked == nullptr)
     return YUKIIHOOK_C_PATCH_RESULT_REJECTED;
+#if defined(__x86_64__) || defined(__i386__)
+  // A caller's atomic-word hint does not prove Intel instruction boundaries.
+  // Even 2-byte EB/UD2 needs the original first instruction's decoded length.
+  cmodx_safe_word = false;
+#endif
 
   const bool need_tango_quiesced_sync = tango_sync_plan != nullptr && tango_sync_plan->valid &&
                                         tango_sync_plan->backend == sync_detail::Backend::Tango;
@@ -847,7 +920,8 @@ uint8_t patch_bytes_checked(const yukiihook_c_patch_backend& backend, uintptr_t 
     const uintptr_t page_size = raw_sys::page_size();
     if (page_size == 0) return YUKIIHOOK_C_PATCH_RESULT_REJECTED;
     boundary = addr - (addr % page_size) + page_size;
-    if (boundary <= addr || boundary - addr >= len || !page_range_executable(addr, len))
+    if (boundary <= addr || boundary - addr >= len || len - (boundary - addr) > page_size ||
+        !page_range_executable(addr, len))
       return YUKIIHOOK_C_PATCH_RESULT_REJECTED;
   }
 
@@ -941,6 +1015,13 @@ uint8_t patch_bytes_checked(const yukiihook_c_patch_backend& backend, uintptr_t 
   const bool pre_quiesced = is_thread_batch_quiesced();
   bool single_thread = pre_quiesced || single_threaded_process();
   bool quiesced = single_thread;
+  auto observe_committed = [&](size_t staged, size_t count) noexcept {
+    if (migration_out != nullptr && !pre_quiesced && quiesced && staged == count) {
+      migration_out->status =
+          count == 0U ? PcMigrationStatus::kNone : PcMigrationStatus::kCommitted;
+      migration_out->committed = count;
+    }
+  };
 
   // Pre-allocate the current thread's patch-backend TLS slot and ensure sig_guard is installed
   // before acquiring QuiesceGuard so no-PLT probes and TLS writes inside the quiesced window
@@ -986,6 +1067,8 @@ uint8_t patch_bytes_checked(const yukiihook_c_patch_backend& backend, uintptr_t 
                need_tango_quiesced_sync || ret_guard_start < ret_guard_end || len > 4U ||
                (guard_start < guard_end && guard_end > addr + len)) {
       if (concurrent_rejected != nullptr) *concurrent_rejected = true;
+      if (migration_out != nullptr)
+        migration_out->signal_context_unverified = quiesce.signal_context_unverified();
       return YUKIIHOOK_C_PATCH_RESULT_REJECTED;
     }
   }
@@ -1020,8 +1103,10 @@ uint8_t patch_bytes_checked(const yukiihook_c_patch_backend& backend, uintptr_t 
       if (publish_on_commit != nullptr) {
         publish_on_commit->store(true, std::memory_order_release);
       }
-      (void)quiesce.commit_migrations();
+      const size_t staged = quiesce.staged_migration_count();
+      const size_t migrated = quiesce.commit_migrations();
       if (!sync_ok) return YUKIIHOOK_C_PATCH_RESULT_INDETERMINATE;
+      observe_committed(staged, migrated);
     } else if (rc == YUKIIHOOK_C_PATCH_RESULT_INDETERMINATE && publish_on_commit != nullptr) {
       publish_on_commit->store(true, std::memory_order_release);
     }
@@ -1058,7 +1143,9 @@ uint8_t patch_bytes_checked(const yukiihook_c_patch_backend& backend, uintptr_t 
     if (publish_on_commit != nullptr) {
       publish_on_commit->store(true, std::memory_order_release);
     }
-    (void)quiesce.commit_migrations();
+    const size_t staged = quiesce.staged_migration_count();
+    const size_t migrated = quiesce.commit_migrations();
+    if (sync_ok) observe_committed(staged, migrated);
     return sync_ok ? first : static_cast<uint8_t>(YUKIIHOOK_C_PATCH_RESULT_INDETERMINATE);
   }
   if (first == YUKIIHOOK_C_PATCH_RESULT_INDETERMINATE) {
@@ -1090,14 +1177,20 @@ uint8_t patch_bytes_checked(const yukiihook_c_patch_backend& backend, uintptr_t 
 bool discard_cow_checked(const yukiihook_c_patch_backend& backend, uintptr_t addr,
                          const void* patched, const void* saved, size_t len,
                          bool* indeterminate_out, uintptr_t guard_start, uintptr_t guard_end,
-                         bool single_word_atomic, bool cmodx_safe_word) noexcept {
+                         bool single_word_atomic, bool cmodx_safe_word, uintptr_t ret_guard_start,
+                         uintptr_t ret_guard_end) noexcept {
   if (indeterminate_out != nullptr) *indeterminate_out = false;
+#if defined(__x86_64__) || defined(__i386__)
+  cmodx_safe_word = false;
+#endif
   if (backend.discard_cow != nullptr) {
+    const bool has_ret_guard = ret_guard_start < ret_guard_end;
     const bool need_userspace_quiesce =
-        (backend.capabilities & YUKIIHOOK_C_BACKEND_CAP_NO_USERSPACE_QUIESCE) == 0U &&
+        (has_ret_guard ||
+         (backend.capabilities & YUKIIHOOK_C_BACKEND_CAP_NO_USERSPACE_QUIESCE) == 0U) &&
         !is_thread_batch_quiesced() && !single_threaded_process() &&
-        (!within_page(addr, len) || !single_word_atomic || !cmodx_safe_word || len > 4U ||
-         (guard_start < guard_end && guard_end > addr + len));
+        (has_ret_guard || !within_page(addr, len) || !single_word_atomic || !cmodx_safe_word ||
+         len > 4U || (guard_start < guard_end && guard_end > addr + len));
     if (need_userspace_quiesce) {
       prewarm_patch_backend_tls();
       arena::LockGuard<arena::InternalRecursiveMutex> lock_guard(userspace_patch_lock());
@@ -1105,7 +1198,7 @@ bool discard_cow_checked(const yukiihook_c_patch_backend& backend, uintptr_t add
       QuiesceGuard quiesce;
       const uintptr_t gs = guard_start < guard_end ? guard_start : addr;
       const uintptr_t ge = guard_start < guard_end ? guard_end : (addr + len);
-      if (!quiesce.acquire(gs, ge)) return false;
+      if (!quiesce.acquire(gs, ge, ret_guard_start, ret_guard_end)) return false;
       const uint8_t rc = backend.discard_cow(addr, patched, saved, len, backend.user_data);
       if (rc == YUKIIHOOK_C_PATCH_RESULT_APPLIED) return true;
       if (rc != YUKIIHOOK_C_PATCH_RESULT_REJECTED && indeterminate_out != nullptr)

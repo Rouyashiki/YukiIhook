@@ -18,6 +18,7 @@
 #include <type_traits>
 
 #include "internal/arena.hpp"
+#include "internal/elf_header.hpp"
 #include "internal/raw_sys.hpp"
 #include "internal/sig_guard.hpp"
 #include "internal/sym_cache.hpp"
@@ -637,13 +638,12 @@ void scan_file_symtab(const ParsedVma& target_vma, uintptr_t elf_base, uint64_t 
     return;
   }
 
-  constexpr uint8_t kWantClass = sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32;
   ElfW(Ehdr) eh{};
   if (raw_sys::sys_pread64(fd, &eh, sizeof(eh), elf_file_offset) !=
           static_cast<ssize_t>(sizeof(eh)) ||
-      memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_ident[EI_CLASS] != kWantClass ||
-      eh.e_phoff == 0 || eh.e_phentsize != sizeof(ElfW(Phdr)) || eh.e_phnum == 0 ||
-      eh.e_phnum > 64U || static_cast<uint64_t>(eh.e_phoff) > avail_u64 ||
+      !elf_detail::is_native_header(eh) || eh.e_phoff == 0 ||
+      eh.e_phentsize != sizeof(ElfW(Phdr)) || eh.e_phnum == 0 || eh.e_phnum > 64U ||
+      static_cast<uint64_t>(eh.e_phoff) > avail_u64 ||
       static_cast<uint64_t>(eh.e_phnum) * sizeof(ElfW(Phdr)) >
           avail_u64 - static_cast<uint64_t>(eh.e_phoff)) {
     (void)raw_sys::sys_close(fd);
@@ -722,7 +722,8 @@ void scan_file_symtab(const ParsedVma& target_vma, uintptr_t elf_base, uint64_t 
               sym.st_shndx == SHN_ABS || sym.st_value == 0) {
             continue;
           }
-          const uintptr_t addr = (bias + static_cast<uintptr_t>(sym.st_value)) & ~uintptr_t{1};
+          const uintptr_t addr = bias + static_cast<uintptr_t>(sym_cache::symbol_address_key(
+                                            sym.st_value, sym.st_info));
           if (addr == target_addr) {
             if (variant_pcs_out != nullptr && (sym.st_other & STO_AARCH64_VARIANT_PCS) != 0U) {
               *variant_pcs_out = true;
@@ -765,7 +766,8 @@ void scan_eh_frame_hdr(const VmaRange* vmas, size_t vma_count, uintptr_t hdr_add
   uintptr_t eh_frame_ptr = 0;
   uintptr_t fde_count = 0;
   if (!read_eh_encoded(vmas, vma_count, &cur, eh_ptr_enc, hdr_addr, &eh_frame_ptr) ||
-      !read_eh_encoded(vmas, vma_count, &cur, fde_cnt_enc, hdr_addr, &fde_count, false)) {
+      !read_eh_encoded(vmas, vma_count, &cur, fde_cnt_enc, hdr_addr, &fde_count,
+                       EhField::kCountOrSize)) {
     return;
   }
   if (fde_count == 0U || fde_count > 2000000U) return;
@@ -777,7 +779,9 @@ void scan_eh_frame_hdr(const VmaRange* vmas, size_t vma_count, uintptr_t hdr_add
   auto entry_pc = [&](size_t idx, uintptr_t* pc_out, uintptr_t* fde_out) noexcept -> bool {
     uintptr_t e_cur = cur + (idx * 8U);
     if (!read_eh_encoded(vmas, vma_count, &e_cur, tbl_enc, hdr_addr, pc_out)) return false;
+#if defined(__arm__)
     *pc_out &= ~uintptr_t{1};
+#endif
     if (fde_out != nullptr && !read_eh_encoded(vmas, vma_count, &e_cur, tbl_enc, hdr_addr, fde_out))
       return false;
     return true;
@@ -1029,8 +1033,8 @@ void scan_loaded_phdrs(const VmaRange* vmas, size_t vma_count, uintptr_t load_bi
                 sym.st_shndx == SHN_ABS || sym.st_value == 0) {
               continue;
             }
-            const uintptr_t addr =
-                (load_bias + static_cast<uintptr_t>(sym.st_value)) & ~uintptr_t{1};
+            const uintptr_t addr = load_bias + static_cast<uintptr_t>(sym_cache::symbol_address_key(
+                                                   sym.st_value, sym.st_info));
             if (addr == target_addr) {
               if (variant_pcs_out != nullptr && (sym.st_other & STO_AARCH64_VARIANT_PCS) != 0U) {
                 *variant_pcs_out = true;
@@ -1110,8 +1114,8 @@ void scan_loaded_phdrs(const VmaRange* vmas, size_t vma_count, uintptr_t load_bi
     (void)sig_guard::guarded_run_no_plt([&]() noexcept {
       if (cur.end - cur.begin < sizeof(Elf64_Ehdr)) return;
       const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(cur.begin);
-      if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != ELFCLASS64 ||
-          eh->e_phentsize != sizeof(Elf64_Phdr) || eh->e_phnum == 0U || eh->e_phnum > 64U) {
+      if (!elf_detail::is_native_header(*eh) || eh->e_phentsize != sizeof(Elf64_Phdr) ||
+          eh->e_phnum == 0U || eh->e_phnum > 64U) {
         return;
       }
       const size_t ph_bytes = static_cast<size_t>(eh->e_phnum) * sizeof(Elf64_Phdr);
@@ -1253,9 +1257,14 @@ bool RawProcReader::next_line(char* out, size_t out_cap) noexcept {
   };
   for (;;) {
     if (pos_ == len_) {
-      const ssize_t n = raw_sys::sys_read(fd_, buf_, sizeof(buf_));
-      if (n <= 0) {
-        if (out_len == 0) return false;
+      const ssize_t n = raw_sys::sys_read(fd_, buf_.data(), buf_.size());
+      if (n < 0 || static_cast<size_t>(n) > buf_.size()) {
+        (void)raw_sys::sys_close(fd_);
+        fd_ = -1;
+        return false;
+      }
+      if (n == 0) {
+        if (out_len == 0U && !discarding) return false;
         finish_truncated_line();
         return true;
       }
@@ -1294,33 +1303,6 @@ void ParsedVma::reset_fields() noexcept {
   path[0] = '\0';
 }
 
-bool parse_hex_u64(const char* p, uint64_t* val_out, const char** next_out) noexcept {
-  if (p == nullptr || val_out == nullptr || next_out == nullptr) return false;
-  uint64_t val = 0;
-  bool any = false;
-  while (*p != '\0') {
-    const unsigned char c = static_cast<unsigned char>(*p);
-    uint64_t digit = 0;
-    if (c >= '0' && c <= '9') {
-      digit = c - '0';
-    } else if (c >= 'a' && c <= 'f') {
-      digit = 10U + (c - 'a');
-    } else if (c >= 'A' && c <= 'F') {
-      digit = 10U + (c - 'A');
-    } else {
-      break;
-    }
-    if (val > (UINT64_MAX - digit) >> 4U) return false;
-    val = (val << 4U) | digit;
-    any = true;
-    ++p;
-  }
-  if (!any) return false;
-  *val_out = val;
-  *next_out = p;
-  return true;
-}
-
 bool parse_dec_u64(const char* p, uint64_t* val_out, const char** next_out) noexcept {
   if (p == nullptr || val_out == nullptr || next_out == nullptr) return false;
   uint64_t val = 0;
@@ -1335,43 +1317,6 @@ bool parse_dec_u64(const char* p, uint64_t* val_out, const char** next_out) noex
   if (!any) return false;
   *val_out = val;
   *next_out = p;
-  return true;
-}
-
-bool parse_hex_uintptr(const char* p, uintptr_t* val_out, const char** next_out) noexcept {
-  uint64_t v = 0;
-  if (!parse_hex_u64(p, &v, next_out) || v > UINTPTR_MAX) return false;
-  *val_out = static_cast<uintptr_t>(v);
-  return true;
-}
-
-bool parse_hex_range(const char* line, uintptr_t* start_out, uintptr_t* end_out,
-                     const char** rest_out) noexcept {
-  if (line == nullptr || start_out == nullptr || end_out == nullptr) return false;
-  const char* p = line;
-  uintptr_t start = 0;
-  if (!parse_hex_uintptr(p, &start, &p) || *p != '-') return false;
-  ++p;
-  uintptr_t end = 0;
-  if (!parse_hex_uintptr(p, &end, &p) || start >= end) return false;
-  *start_out = start;
-  *end_out = end;
-  if (rest_out != nullptr) *rest_out = p;
-  return true;
-}
-
-bool parse_maps_range_perms(const char* line, uintptr_t* start_out, uintptr_t* end_out,
-                            char perms_out[5]) noexcept {
-  if (perms_out == nullptr) return false;
-  const char* p = nullptr;
-  if (!parse_hex_range(line, start_out, end_out, &p) || *p != ' ') return false;
-  while (*p == ' ') ++p;
-  for (size_t i = 0; i != 4U; ++i) {
-    if (p[i] == '\0' || p[i] == ' ' || p[i] == '\t' || p[i] == '\r' || p[i] == '\n') return false;
-    perms_out[i] = p[i];
-  }
-  if (p[4] != ' ' && p[4] != '\t' && p[4] != '\0') return false;
-  perms_out[4] = '\0';
   return true;
 }
 
@@ -1393,35 +1338,31 @@ bool verify_fd_matches_vma(int fd, const ParsedVma& vma) noexcept {
 bool parse_maps_full_line(const char* line, ParsedVma* out) noexcept {
   if (line == nullptr || out == nullptr) return false;
   out->reset_fields();
-  const char* p = line;
-  uint64_t start = 0;
-  uint64_t end = 0;
-  if (!parse_hex_u64(p, &start, &p) || *p != '-') return false;
-  ++p;
-  if (!parse_hex_u64(p, &end, &p) || *p != ' ' || start >= end || end > UINTPTR_MAX) return false;
+  uintptr_t start, end;
+  const char* perms = parse_maps_permissions(line, &start, &end);
+  if (perms == nullptr) return false;
+  const char* p = perms + 4U;
+  while (*p == ' ' || *p == '\t') ++p;
+  uint64_t offset, maj, min, inode;
+  if (!parse_hex_u64(p, &offset, &p) || *p != ' ') return false;
   while (*p == ' ') ++p;
-  if (p[0] == '\0' || p[1] == '\0' || p[2] == '\0' || p[3] == '\0' ||
-      (p[4] != ' ' && p[4] != '\t')) {
+  if (!parse_hex_u64(p, &maj, &p) || maj > UINT32_MAX || *p != ':') return false;
+  ++p;
+  if (!parse_hex_u64(p, &min, &p) || min > UINT32_MAX || *p != ' ') return false;
+  while (*p == ' ') ++p;
+  if (!parse_dec_u64(p, &inode, &p) ||
+      (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')) {
     return false;
   }
-  out->begin = static_cast<uintptr_t>(start);
-  out->end = static_cast<uintptr_t>(end);
-  out->prot = (p[0] == 'r' ? PROT_READ : 0) | (p[1] == 'w' ? PROT_WRITE : 0) |
-              (p[2] == 'x' ? PROT_EXEC : 0);
-  out->is_private = p[3] == 'p';
-  p += 5U;
-  while (*p == ' ' || *p == '\t') ++p;
-  uint64_t maj = 0;
-  uint64_t min = 0;
-  if (!parse_hex_u64(p, &out->offset, &p) || *p != ' ') return false;
-  while (*p == ' ') ++p;
-  if (!parse_hex_u64(p, &maj, &p) || *p != ':') return false;
-  ++p;
-  if (!parse_hex_u64(p, &min, &p) || *p != ' ') return false;
-  while (*p == ' ') ++p;
-  if (!parse_dec_u64(p, &out->inode, &p)) return false;
+  out->begin = start;
+  out->end = end;
+  out->prot = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) |
+              (perms[2] == 'x' ? PROT_EXEC : 0);
+  out->is_private = perms[3] == 'p';
+  out->offset = offset;
   out->dev_major = static_cast<uint32_t>(maj);
   out->dev_minor = static_cast<uint32_t>(min);
+  out->inode = inode;
   while (*p == ' ' || *p == '\t') ++p;
   size_t plen = 0;
   while (p[plen] != '\0' && p[plen] != '\r' && p[plen] != '\n') ++plen;
@@ -1440,26 +1381,40 @@ bool procmap_query_vma(int maps_fd, uintptr_t query_addr, uint64_t query_flags, 
   *ioctl_supported = false;
   const int sup = g_procmap_support_state.load(std::memory_order_relaxed);
   if (sup < 0 || maps_fd < 0) return false;
-  char name_buf[1024];
+  char name_buf[sizeof(ParsedVma::path)];
   name_buf[0] = '\0';
   ProcmapQuery q;
   raw_sys::raw_zero_bytes(&q, sizeof(q));
   q.size = sizeof(q);
   q.query_flags = query_flags;
   q.query_addr = static_cast<uint64_t>(query_addr);
-  q.vma_name_size = sizeof(name_buf);
-  q.vma_name_addr = reinterpret_cast<uint64_t>(name_buf);
-  const long rc = raw_sys::sys_ioctl(maps_fd, kProcmapQueryIoctl, &q);
+  if (out != nullptr) {
+    q.vma_name_size = sizeof(name_buf);
+    // Widen the unsigned native address so high IA-32 pointers keep their bit pattern.
+    q.vma_name_addr = reinterpret_cast<uintptr_t>(name_buf);
+  }
+  long rc;
+  do {
+    rc = raw_sys::sys_ioctl(maps_fd, kProcmapQueryIoctl, &q);
+  } while (rc == -EINTR);
   if (rc != 0 && rc != -ENOENT) {
-    if (rc != -ENAMETOOLONG) {
-      g_procmap_support_state.store(-1, std::memory_order_relaxed);
+    if (sup == 0 && (rc == -ENOTTY || rc == -ENOSYS)) {
+      int unknown = 0;
+      g_procmap_support_state.compare_exchange_strong(unknown, -1, std::memory_order_relaxed);
     }
     return false;
   }
-  *ioctl_supported = true;
   if (sup == 0) g_procmap_support_state.store(1, std::memory_order_relaxed);
-  if (rc != 0 || q.vma_start >= q.vma_end || q.vma_end > UINTPTR_MAX) return false;
+  if (rc == -ENOENT) {
+    *ioctl_supported = true;
+    return false;
+  }
+  if (q.vma_start >= q.vma_end || q.vma_end > UINTPTR_MAX) return false;
   if (out != nullptr) {
+    if (q.vma_name_size > sizeof(name_buf)) return false;
+    size_t plen = 0U;
+    while (plen < q.vma_name_size && name_buf[plen] != '\0') ++plen;
+    if (q.vma_name_size != 0U && plen + 1U != q.vma_name_size) return false;
     out->reset_fields();
     out->begin = static_cast<uintptr_t>(q.vma_start);
     out->end = static_cast<uintptr_t>(q.vma_end);
@@ -1471,16 +1426,14 @@ bool procmap_query_vma(int maps_fd, uintptr_t query_addr, uint64_t query_flags, 
                 ((q.vma_flags & kProcmapVmaWrite) != 0 ? PROT_WRITE : 0) |
                 ((q.vma_flags & kProcmapVmaExec) != 0 ? PROT_EXEC : 0);
     out->is_private = (q.vma_flags & kProcmapVmaShared) == 0;
-    size_t plen = q.vma_name_size > 0 ? static_cast<size_t>(q.vma_name_size - 1U) : 0U;
-    if (plen >= sizeof(name_buf)) plen = sizeof(name_buf) - 1U;
     if (plen > 10U && raw_sys::raw_bytes_equal(name_buf + plen - 10U, " (deleted)", 10U)) {
       plen -= 10U;
       out->is_deleted = true;
     }
-    if (plen >= sizeof(out->path)) plen = sizeof(out->path) - 1U;
     raw_sys::raw_copy_bytes(out->path, name_buf, plen);
     out->path[plen] = '\0';
   }
+  *ioctl_supported = true;
   return true;
 }
 
@@ -1684,10 +1637,7 @@ size_t gnu_hash_sym_count(const VmaRange* vmas, size_t vma_count,
 }
 
 bool exec_addr_readable(uintptr_t address, size_t size) noexcept {
-  if (size == 0 || address > UINTPTR_MAX - size) return false;
-  ParsedVma vma{};
-  if (!query_covering_vma(address, &vma)) return false;
-  return (vma.prot & PROT_EXEC) != 0 && address + size <= vma.end;
+  return page_range_executable(address, size);
 }
 
 bool read_uleb128(const VmaRange* vmas, size_t vma_count, uintptr_t* cursor,
@@ -1699,7 +1649,8 @@ bool read_uleb128(const VmaRange* vmas, size_t vma_count, uintptr_t* cursor,
     if (!ptr_in_vmas(vmas, vma_count, *cursor, 1U)) return false;
     const uint8_t byte = *reinterpret_cast<const uint8_t*>(*cursor);
     ++(*cursor);
-    if (shift < 64U) result |= static_cast<uint64_t>(byte & 0x7fU) << shift;
+    if (shift == 63U && (byte & 0x7eU) != 0U) return false;
+    result |= static_cast<uint64_t>(byte & 0x7fU) << shift;
     if ((byte & 0x80U) == 0U) {
       *value_out = result;
       return true;
@@ -1719,7 +1670,9 @@ bool read_sleb128(const VmaRange* vmas, size_t vma_count, uintptr_t* cursor,
     if (!ptr_in_vmas(vmas, vma_count, *cursor, 1U)) return false;
     byte = *reinterpret_cast<const uint8_t*>(*cursor);
     ++(*cursor);
-    if (shift < 64U) result |= static_cast<uint64_t>(byte & 0x7fU) << shift;
+    const uint8_t payload = byte & 0x7fU;
+    if (shift == 63U && payload != 0U && payload != 0x7fU) return false;
+    result |= static_cast<uint64_t>(payload) << shift;
     shift += 7U;
     if ((byte & 0x80U) == 0U) {
       if (shift < 64U && (byte & 0x40U) != 0U) result |= (~uint64_t{0}) << shift;
@@ -1731,9 +1684,9 @@ bool read_sleb128(const VmaRange* vmas, size_t vma_count, uintptr_t* cursor,
 }
 
 bool read_eh_encoded(const VmaRange* vmas, size_t vma_count, uintptr_t* cursor, uint8_t enc,
-                     uintptr_t datarel_base, uintptr_t* value_out, bool apply_base,
-                     bool zero_is_null) noexcept {
-  if (cursor == nullptr || value_out == nullptr || enc == 0xffU) return false;
+                     uintptr_t datarel_base, uintptr_t* value_out, EhField field) noexcept {
+  if (cursor == nullptr || (value_out == nullptr && field != EhField::kSkip) || enc == 0xffU)
+    return false;
   const uintptr_t field_addr = *cursor;
   const uint8_t fmt = enc & 0x0fU;
   const uint8_t app = enc & 0x70U;
@@ -1811,13 +1764,17 @@ bool read_eh_encoded(const VmaRange* vmas, size_t vma_count, uintptr_t* cursor, 
       return false;
   }
 
-  const bool raw_is_zero = is_signed ? (sval == 0) : (uval == 0ULL);
-  if (!apply_base) {
-    *value_out = is_signed ? static_cast<uintptr_t>(static_cast<uint64_t>(sval))
-                           : static_cast<uintptr_t>(uval);
+  if (field == EhField::kSkip) return true;
+  if (field == EhField::kCountOrSize) {
+    if (is_signed) {
+      if (sval < 0) return false;
+      uval = static_cast<uint64_t>(sval);
+    }
+    if (uval > UINTPTR_MAX) return false;
+    *value_out = static_cast<uintptr_t>(uval);
     return true;
   }
-  if (zero_is_null && raw_is_zero) {
+  if (field == EhField::kNullableAddress && (is_signed ? sval == 0 : uval == 0U)) {
     *value_out = 0U;
     return true;
   }
@@ -1846,8 +1803,8 @@ bool read_eh_encoded(const VmaRange* vmas, size_t vma_count, uintptr_t* cursor, 
     resolved = base + static_cast<uintptr_t>(uval);
   }
 
-  if (apply_base && (enc & 0x80U) != 0U) {
-    if (!ptr_in_vmas(vmas, vma_count, resolved, sizeof(uintptr_t))) return false;
+  if ((enc & 0x80U) != 0U) {
+    if (resolved == 0U || !ptr_in_vmas(vmas, vma_count, resolved, sizeof(uintptr_t))) return false;
     uintptr_t deref = 0;
     memcpy(&deref, reinterpret_cast<const void*>(resolved), sizeof(deref));
     resolved = deref;
@@ -1926,6 +1883,7 @@ void parse_fde_bounds(const VmaRange* vmas, size_t vma_count, uintptr_t fde_addr
       return;
     }
     const uintptr_t aug_end = cur + static_cast<uintptr_t>(aug_data_len);
+    const VmaRange augmentation{cur, aug_end};
     for (size_t i = 1U; i < aug_len && cur < aug_end; ++i) {
       if (aug[i] == 'R') {
         if (!ptr_in_vmas(vmas, vma_count, cur, 1U)) return;
@@ -1937,8 +1895,8 @@ void parse_fde_bounds(const VmaRange* vmas, size_t vma_count, uintptr_t fde_addr
       } else if (aug[i] == 'P') {
         if (!ptr_in_vmas(vmas, vma_count, cur, 1U)) return;
         const uint8_t penc = *reinterpret_cast<const uint8_t*>(cur++);
-        uintptr_t dummy = 0;
-        if (!read_eh_encoded(vmas, vma_count, &cur, penc, hdr_addr, &dummy, false, true)) return;
+        if (!read_eh_encoded(&augmentation, 1U, &cur, penc, hdr_addr, nullptr, EhField::kSkip))
+          return;
       } else if (aug[i] == 'S' || aug[i] == 'B' || aug[i] == 'G') {
       } else {
         break;
@@ -1949,9 +1907,9 @@ void parse_fde_bounds(const VmaRange* vmas, size_t vma_count, uintptr_t fde_addr
   uintptr_t fde_cur = fde_addr + 8U;
   uintptr_t pc_begin = 0;
   uintptr_t pc_range = 0;
-  if (!read_eh_encoded(vmas, vma_count, &fde_cur, fde_enc, hdr_addr, &pc_begin, true) ||
+  if (!read_eh_encoded(vmas, vma_count, &fde_cur, fde_enc, hdr_addr, &pc_begin) ||
       !read_eh_encoded(vmas, vma_count, &fde_cur, static_cast<uint8_t>(fde_enc & 0x0fU), hdr_addr,
-                       &pc_range, false)) {
+                       &pc_range, EhField::kCountOrSize)) {
     return;
   }
   uintptr_t lsda_ptr = 0;
@@ -1960,10 +1918,13 @@ void parse_fde_bounds(const VmaRange* vmas, size_t vma_count, uintptr_t fde_addr
     if (read_uleb128(vmas, vma_count, &fde_cur, &fde_aug_len) && fde_aug_len > 0U &&
         fde_aug_len <= 64U && cie_has_lsda && lsda_enc != 0xffU) {
       uintptr_t lsda_cur = fde_cur;
-      (void)read_eh_encoded(vmas, vma_count, &lsda_cur, lsda_enc, hdr_addr, &lsda_ptr, true, true);
+      (void)read_eh_encoded(vmas, vma_count, &lsda_cur, lsda_enc, hdr_addr, &lsda_ptr,
+                            EhField::kNullableAddress);
     }
   }
+#if defined(__arm__)
   pc_begin &= ~uintptr_t{1};
+#endif
   if (pc_range == 0U || pc_begin > UINTPTR_MAX - pc_range) return;
   if (entry_prefix_bytes != 0U) {
     if (target_addr > UINTPTR_MAX - entry_prefix_bytes ||
@@ -2193,18 +2154,16 @@ bool page_range_executable(uintptr_t address, size_t size) noexcept {
   if (size == 0 || address > UINTPTR_MAX - size) return false;
   const uintptr_t page_size = raw_sys::page_size();
   if (page_size == 0) return false;
-  const uintptr_t first_page = address - (address % page_size);
-  const uintptr_t last_byte = address + size - 1U;
-  const uintptr_t last_page = last_byte - (last_byte % page_size);
-  if (last_page != first_page && last_page != first_page + page_size) return false;
-
-  bounds_detail::ParsedVma vma0{};
-  if (bounds_detail::query_covering_vma(address, &vma0)) {
-    if ((vma0.prot & PROT_EXEC) == 0) return false;
-    if (address + size <= vma0.end) return true;
-    bounds_detail::ParsedVma vma1{};
-    return bounds_detail::query_covering_vma(vma0.end, &vma1) && vma1.begin == vma0.end &&
-           (vma1.prot & PROT_EXEC) != 0 && address + size <= vma1.end;
+  const uintptr_t end = address + size;
+  uintptr_t cur = address;
+  for (size_t seg = 0U; seg != 4096U; ++seg) {
+    bounds_detail::ParsedVma vma{};
+    if (!bounds_detail::query_covering_vma(cur, &vma) || vma.begin > cur || cur >= vma.end ||
+        (vma.prot & PROT_EXEC) == 0) {
+      return false;
+    }
+    if (end <= vma.end) return true;
+    cur = vma.end;
   }
   return false;
 }
@@ -2219,7 +2178,8 @@ bool hook_ranges_overlap(uintptr_t first, size_t first_size, uintptr_t second,
 }
 
 bool single_threaded_process() noexcept {
-#if defined(__linux__) && (defined(__arm__) || defined(__aarch64__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__arm__) || defined(__aarch64__) || defined(__x86_64__) || defined(__i386__))
   const int fd = raw_sys::sys_openat_ro("/proc/self/task", O_DIRECTORY);
   if (fd < 0) return false;
   unsigned count = 0;
@@ -2250,17 +2210,22 @@ bool single_threaded_process() noexcept {
     }
     if (!valid || count > 1U) break;
   }
-  (void)raw_sys::sys_close(fd);
-  return complete && count == 1U;
+  return raw_sys::sys_close(fd) == 0 && complete && count == 1U;
 #else
   DIR* tasks = opendir("/proc/self/task");
   if (tasks == nullptr) return false;
   unsigned int count = 0;
-  while (const dirent* entry = readdir(tasks)) {
-    if (entry->d_name[0] >= '0' && entry->d_name[0] <= '9' && ++count > 1) break;
+  bool complete = false;
+  while (count <= 1U) {
+    errno = 0;
+    const dirent* entry = readdir(tasks);
+    if (entry == nullptr) {
+      complete = errno == 0;
+      break;
+    }
+    if (entry->d_name[0] >= '0' && entry->d_name[0] <= '9') ++count;
   }
-  closedir(tasks);
-  return count == 1;
+  return closedir(tasks) == 0 && complete && count == 1U;
 #endif
 }
 
@@ -2284,6 +2249,20 @@ void query_target_bounds(uintptr_t target_addr, TargetBounds* out, bool allow_bl
 
   out->have_vma = true;
   out->vma_remaining = static_cast<size_t>(target_vma.end - target_addr);
+#if defined(__x86_64__) || defined(__i386__)
+  if ((target_vma.prot & PROT_EXEC) != 0) {
+    size_t low = std::min(out->vma_remaining, size_t{64});
+    size_t high = 64U;
+    while (low < high) {
+      const size_t middle = low + (high - low + 1U) / 2U;
+      if (page_range_executable(target_addr, middle))
+        low = middle;
+      else
+        high = middle - 1U;
+    }
+    out->executable_window_size = low;
+  }
+#endif
   out->is_special_mapping = is_special_mapping_path(target_vma.path);
   bool post_bti_fde_candidate = false;
 #if defined(__aarch64__)
@@ -2351,7 +2330,6 @@ void query_target_bounds(uintptr_t target_addr, TargetBounds* out, bool allow_bl
   uint64_t elf_file_offset = 0ULL;
 
   if (target_vma.inode != 0ULL) {
-    constexpr uint8_t kWantClass = sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32;
     uintptr_t best_base = 0U;
     uint64_t best_off = 0ULL;
     uintptr_t best_bias = 0U;
@@ -2373,8 +2351,8 @@ void query_target_bounds(uintptr_t target_addr, TargetBounds* out, bool allow_bl
         if (cur.end - cur.begin < sizeof(ElfW(Ehdr))) continue;
         (void)sig_guard::guarded_run([&]() noexcept {
           const auto* eh = reinterpret_cast<const ElfW(Ehdr)*>(cur.begin);
-          if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != kWantClass ||
-              eh->e_phentsize != sizeof(ElfW(Phdr)) || eh->e_phnum == 0U || eh->e_phnum > 64U) {
+          if (!elf_detail::is_native_header(*eh) || eh->e_phentsize != sizeof(ElfW(Phdr)) ||
+              eh->e_phnum == 0U || eh->e_phnum > 64U) {
             return;
           }
           const uint64_t avail = static_cast<uint64_t>(cur.end - cur.begin);
@@ -2449,7 +2427,15 @@ void query_target_bounds(uintptr_t target_addr, TargetBounds* out, bool allow_bl
                                     &next_gap, &out->is_variant_pcs, &containing_start);
   }
 
+#if defined(__x86_64__) || defined(__i386__)
+  // ELF metadata describes the function across adjacent mappings. Keep that
+  // extent separate from the verified 64-byte relocation prefix: truncating
+  // here can cut an instruction in the independent interior-branch scan.
+  // Consumers must still validate every byte they actually read or execute.
+  size_t bound = SIZE_MAX;
+#else
   size_t bound = out->vma_remaining;
+#endif
   if (exact_size != 0U) {
     bound = std::min(exact_size, bound);
     bound = std::min(next_gap, bound);

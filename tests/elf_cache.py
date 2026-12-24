@@ -3,6 +3,8 @@
 
 """Build tiny native ELF files for the file cache without loading them."""
 
+import json
+import os
 from pathlib import Path
 from struct import Struct
 import subprocess
@@ -11,7 +13,7 @@ import tempfile
 import zipfile
 
 
-def make_elf(width, *, extra_bytes=None, malformed=False, debugdata=None):
+def make_elf(width, machine, *, extra_bytes=None, malformed=False, debugdata=None):
     wide = width == 8
     header = Struct("<16sHHIQQQIHHHHHH" if wide else "<16sHHIIIIIHHHHHH")
     section = Struct("<IIQQQQIIQQ" if wide else "<IIIIIIIIII")
@@ -63,21 +65,22 @@ def make_elf(width, *, extra_bytes=None, malformed=False, debugdata=None):
     append(b".shstrtab", 3, names + b".shstrtab\0")
     image.extend(bytes(-len(image) % width))
     ident = b"\x7fELF" + bytes([2 if wide else 1, 1, 1])
-    header.pack_into(image, 0, ident, 1, 62 if wide else 3, 1, 0, 0, len(image),
+    header.pack_into(image, 0, ident, 1, machine, 1, 0, 0, len(image),
                      0, header.size, 0, 0, section.size, len(sections), len(sections) - 1)
     return image + b"".join(sections)
 
 
 def main(executable, pointer_bytes, with_xz):
     width = int(pointer_bytes)
+    machine = Struct("<H").unpack_from(Path(executable).read_bytes(), 18)[0]
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
-        plain = make_elf(width)
+        plain = make_elf(width, machine)
         files = [root / name for name in ("plain.o", "malformed.o", "exact.o", "over.o")]
         files[0].write_bytes(plain)
-        files[1].write_bytes(make_elf(width, malformed=True))
-        files[2].write_bytes(make_elf(width, extra_bytes=0))
-        files[3].write_bytes(make_elf(width, extra_bytes=1))
+        files[1].write_bytes(make_elf(width, machine, malformed=True))
+        files[2].write_bytes(make_elf(width, machine, extra_bytes=0))
+        files[3].write_bytes(make_elf(width, machine, extra_bytes=1))
         archive = root / "sample.zip"
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as out:
             out.writestr("fixture.o", plain)
@@ -86,8 +89,10 @@ def main(executable, pointer_bytes, with_xz):
             import lzma
             files.append(root / "compressed.o")
             packed = lzma.compress(plain, check=lzma.CHECK_CRC32)
-            files[-1].write_bytes(make_elf(width, debugdata=packed))
-        subprocess.run([executable, *files], check=True)
+            files[-1].write_bytes(make_elf(width, machine, debugdata=packed))
+        prefix_raw = os.environ.get("YUKIIHOOK_ELF_CACHE_EXEC_PREFIX", "")
+        prefix = json.loads(prefix_raw) if prefix_raw else []
+        subprocess.run([*prefix, executable, *files], check=True)
 
 
 if __name__ == "__main__":

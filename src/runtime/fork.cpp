@@ -19,7 +19,7 @@
 
 namespace yukiihook::detail {
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
 namespace engine_internal {
 [[nodiscard]] int read_errno_no_recurse() noexcept;
 void write_errno_no_recurse(int err_val) noexcept;
@@ -29,7 +29,7 @@ void write_errno_no_recurse(int err_val) noexcept;
 namespace {
 
 [[nodiscard]] inline int fork_read_errno() noexcept {
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   return engine_internal::read_errno_no_recurse();
 #else
   return errno;
@@ -37,7 +37,7 @@ namespace {
 }
 
 inline void fork_write_errno(int err_val) noexcept {
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   engine_internal::write_errno_no_recurse(err_val);
 #else
   errno = err_val;

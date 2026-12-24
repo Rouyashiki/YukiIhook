@@ -16,9 +16,11 @@
 #include "internal/lifecycle.hpp"
 #include "internal/patch_backend.hpp"
 #include "internal/pool.hpp"
+#include "internal/raw_sys.hpp"
 #include "internal/recorder.hpp"
 #include "internal/sig_guard.hpp"
 #include "internal/symbol_hook.hpp"
+#include "internal/unwind_provider.hpp"
 #include "yukiihook.h"
 #include "yukiihook.hpp"
 
@@ -190,6 +192,14 @@ static_assert(static_cast<uint32_t>(Feature::kForeignStubCoexist) ==
 static_assert(static_cast<uint32_t>(Feature::kLinkerApiBaseline) ==
               YUKIIHOOK_C_FEATURE_LINKER_API_BASELINE);
 static_assert(static_cast<uint32_t>(Feature::kIdleStorage) == YUKIIHOOK_C_FEATURE_IDLE_STORAGE);
+static_assert(static_cast<uint32_t>(Feature::kX64Engine) == YUKIIHOOK_C_FEATURE_X64_ENGINE);
+static_assert(static_cast<uint32_t>(Feature::kX86Engine) == YUKIIHOOK_C_FEATURE_X86_ENGINE);
+static_assert(static_cast<uint32_t>(Feature::kCetIbtSupport) ==
+              YUKIIHOOK_C_FEATURE_CET_IBT_SUPPORT);
+static_assert(static_cast<uint32_t>(Feature::kCetShstkSupport) ==
+              YUKIIHOOK_C_FEATURE_CET_SHSTK_SUPPORT);
+static_assert(static_cast<uint32_t>(Feature::kAvxPreservation) ==
+              YUKIIHOOK_C_FEATURE_AVX_PRESERVATION);
 static_assert(static_cast<uint32_t>(LinkerMonitorMode::kUninitialized) ==
               YUKIIHOOK_C_LINKER_MONITOR_UNINITIALIZED);
 static_assert(static_cast<uint32_t>(LinkerMonitorMode::kNativeActive) ==
@@ -229,6 +239,12 @@ static_assert(static_cast<uint32_t>(InsnRefKind::kMemLoadStore) ==
 static_assert(static_cast<uint32_t>(Arch::kUnknown) == YUKIIHOOK_C_ARCH_UNKNOWN);
 static_assert(static_cast<uint32_t>(Arch::kArm64) == YUKIIHOOK_C_ARCH_ARM64);
 static_assert(static_cast<uint32_t>(Arch::kArm32) == YUKIIHOOK_C_ARCH_ARM32);
+static_assert(static_cast<uint32_t>(Arch::kX64) == YUKIIHOOK_C_ARCH_X64);
+static_assert(static_cast<uint32_t>(Arch::kX86) == YUKIIHOOK_C_ARCH_X86);
+static_assert(sizeof(yukiihook_c_x64_context) == 424U);
+static_assert(sizeof(yukiihook_c_x86_context) == 200U);
+static_assert(sizeof(yukiihook_c_register_context) == 800U);
+static_assert(offsetof(yukiihook_c_register_context, regs) == 16U);
 
 static_assert(static_cast<uint32_t>(SymbolHookState::kPending) == YUKIIHOOK_C_SYM_STATE_PENDING);
 static_assert(static_cast<uint32_t>(SymbolHookState::kInstalled) ==
@@ -280,6 +296,18 @@ static_assert(static_cast<uint32_t>(SelectedPath::kA32WholeFunc) ==
 static_assert(static_cast<uint32_t>(SelectedPath::kA64Trap) == YUKIIHOOK_C_PATH_A64_TRAP);
 static_assert(static_cast<uint32_t>(SelectedPath::kA32Trap) == YUKIIHOOK_C_PATH_A32_TRAP);
 static_assert(static_cast<uint32_t>(SelectedPath::kA32Deflector) == YUKIIHOOK_C_PATH_A32_DEFLECTOR);
+static_assert(static_cast<uint32_t>(SelectedPath::kX64Near) == YUKIIHOOK_C_PATH_X64_NEAR);
+static_assert(static_cast<uint32_t>(SelectedPath::kX64NearIsland) ==
+              YUKIIHOOK_C_PATH_X64_NEAR_ISLAND);
+static_assert(static_cast<uint32_t>(SelectedPath::kX64ElfGap) == YUKIIHOOK_C_PATH_X64_ELF_GAP);
+static_assert(static_cast<uint32_t>(SelectedPath::kX64FarAbs) == YUKIIHOOK_C_PATH_X64_FAR_ABS);
+static_assert(static_cast<uint32_t>(SelectedPath::kX64WholeFunc) ==
+              YUKIIHOOK_C_PATH_X64_WHOLE_FUNC);
+static_assert(static_cast<uint32_t>(SelectedPath::kX64Trap) == YUKIIHOOK_C_PATH_X64_TRAP);
+static_assert(static_cast<uint32_t>(SelectedPath::kX86Near) == YUKIIHOOK_C_PATH_X86_NEAR);
+static_assert(static_cast<uint32_t>(SelectedPath::kX86WholeFunc) ==
+              YUKIIHOOK_C_PATH_X86_WHOLE_FUNC);
+static_assert(static_cast<uint32_t>(SelectedPath::kX86Trap) == YUKIIHOOK_C_PATH_X86_TRAP);
 
 static_assert(static_cast<uint32_t>(ReclaimMode::kGracePeriod) == YUKIIHOOK_C_RECLAIM_GRACE_PERIOD);
 static_assert(static_cast<uint32_t>(ReclaimMode::kManualOnly) == YUKIIHOOK_C_RECLAIM_MANUAL_ONLY);
@@ -359,7 +387,57 @@ YUKIIHOOK_API uint32_t yukiihook_c_get_abi_version(void) YUKIIHOOK_C_NOEXCEPT {
   return YUKIIHOOK_C_ABI_VERSION;
 }
 
+YUKIIHOOK_API int32_t yukiihook_c_register_unwind_provider(
+    const yukiihook_c_unwind_provider* provider) YUKIIHOOK_C_NOEXCEPT {
+  if (provider == nullptr) return YUKIIHOOK_C_NULL_POINTER;
+  if (provider->struct_size != sizeof(*provider) ||
+      provider->version != YUKIIHOOK_C_UNWIND_PROVIDER_VERSION || provider->get_ip == nullptr ||
+      provider->set_gr == nullptr || provider->set_ip == nullptr || provider->resume == nullptr)
+    return YUKIIHOOK_C_INVALID_ARGUMENT;
+#if defined(__linux__) && (YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86)
+  if (yukiihook::detail::symbol_monitor_active_on_current_thread() &&
+      !yukiihook::detail::symbol_native_operation_allowed_on_current_thread()) {
+    return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+  }
+  yukiihook::detail::ForkOpGuard guard;
+  if (!guard.ok()) return guard.error();
+  const yukiihook::detail::UnwindProviderApi api{provider->get_ip, provider->set_gr,
+                                                 provider->set_ip, provider->resume};
+  yukiihook::detail::UnwindProviderError error{};
+  if (yukiihook::detail::register_unwind_provider(api, &error)) return YUKIIHOOK_C_SUCCESS;
+  switch (error) {
+    case yukiihook::detail::UnwindProviderError::kBusy:
+    case yukiihook::detail::UnwindProviderError::kCapacity:
+    case yukiihook::detail::UnwindProviderError::kOutOfMemory:
+      return yukiihook::detail::unwind_preflight_error(error);
+    case yukiihook::detail::UnwindProviderError::kModuleUnavailable:
+    case yukiihook::detail::UnwindProviderError::kLoaderFailure:
+      return YUKIIHOOK_C_NOT_FOUND;
+    default:
+      return YUKIIHOOK_C_INVALID_ARGUMENT;
+  }
+#else
+  return YUKIIHOOK_C_UNSUPPORTED_ARCHITECTURE;
+#endif
+}
+
 YUKIIHOOK_API int yukiihook_c_has_feature(uint32_t feature) YUKIIHOOK_C_NOEXCEPT {
+  if (feature == YUKIIHOOK_C_FEATURE_X64_ENGINE) {
+    return YUKIIHOOK_ARCH_X64;
+  }
+  if (feature == YUKIIHOOK_C_FEATURE_X86_ENGINE) {
+    return YUKIIHOOK_ARCH_X86;
+  }
+  // These describe engine protocols, not the current CPU or thread enablement.
+  if (feature == YUKIIHOOK_C_FEATURE_CET_IBT_SUPPORT) {
+    return YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86;
+  }
+  if (feature == YUKIIHOOK_C_FEATURE_CET_SHSTK_SUPPORT ||
+      feature == YUKIIHOOK_C_FEATURE_AVX_PRESERVATION) {
+    // Intel dispatch always preserves the complete enabled XCR0 image. The SVE
+    // option controls ARM state and does not disable Intel vector preservation.
+    return YUKIIHOOK_ARCH_X64;
+  }
   if (feature == YUKIIHOOK_C_FEATURE_ARM64_ENGINE || feature == YUKIIHOOK_C_FEATURE_PAUTH_LR ||
       feature == YUKIIHOOK_C_FEATURE_GCS_FULL_SUPPORT) {
     return YUKIIHOOK_ARCH_ARM64;
@@ -373,6 +451,7 @@ YUKIIHOOK_API int yukiihook_c_has_feature(uint32_t feature) YUKIIHOOK_C_NOEXCEPT
   }
   if (feature == YUKIIHOOK_C_FEATURE_SAFE_RECLAIM_PROXY ||
       feature == YUKIIHOOK_C_FEATURE_CHAIN_SAFE_RECLAIM ||
+      feature == YUKIIHOOK_C_FEATURE_FOREIGN_STUB_COEXIST ||
       feature == YUKIIHOOK_C_FEATURE_CALLER_LR_THUNK_TRANSLATION) {
     return YUKIIHOOK_ARCH_SUPPORTED;
   }
@@ -417,7 +496,8 @@ YUKIIHOOK_API int yukiihook_c_has_feature(uint32_t feature) YUKIIHOOK_C_NOEXCEPT
 #endif
   }
   if (feature == YUKIIHOOK_C_FEATURE_BACKTRACER) {
-#if (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__)) && YUKIIHOOK_ENABLE_BACKTRACER
+#if (YUKIIHOOK_ARCH_SUPPORTED || YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86) && \
+    YUKIIHOOK_ENABLE_BACKTRACER
     return 1;
 #else
     return 0;
@@ -448,18 +528,19 @@ YUKIIHOOK_API int yukiihook_c_has_feature(uint32_t feature) YUKIIHOOK_C_NOEXCEPT
     case YUKIIHOOK_C_FEATURE_DIAGNOSTICS:
     case YUKIIHOOK_C_FEATURE_RECLAIM_POLICY:
     case YUKIIHOOK_C_FEATURE_BACKEND_CAPABILITIES:
-    case YUKIIHOOK_C_FEATURE_GCS_DETECTION:
-    case YUKIIHOOK_C_FEATURE_SELF_CONTAINED_RUNTIME:
     case YUKIIHOOK_C_FEATURE_IMAGE_PROVIDER:
     case YUKIIHOOK_C_FEATURE_OWNED_MAPPINGS:
     case YUKIIHOOK_C_FEATURE_TRANSACTIONS:
     case YUKIIHOOK_C_FEATURE_POOL_POLICY:
     case YUKIIHOOK_C_FEATURE_XOM_SUPPORT:
-    case YUKIIHOOK_C_FEATURE_PAC_CANONICALIZE:
     case YUKIIHOOK_C_FEATURE_FORK_SAFETY:
-    case YUKIIHOOK_C_FEATURE_FOREIGN_STUB_COEXIST:
     case YUKIIHOOK_C_FEATURE_IDLE_STORAGE:
       return 1;
+    case YUKIIHOOK_C_FEATURE_SELF_CONTAINED_RUNTIME:
+      return yukiihook::raw_sys::kHasRawSyscalls && !yukiihook::sig_guard::recovery_uses_libc();
+    case YUKIIHOOK_C_FEATURE_GCS_DETECTION:
+    case YUKIIHOOK_C_FEATURE_PAC_CANONICALIZE:
+      return YUKIIHOOK_ARCH_ARM64 || YUKIIHOOK_ARCH_ARM32;
     default:
       return 0;
   }
@@ -536,7 +617,7 @@ YUKIIHOOK_API void yukiihook_c_install_options_init_sized(yukiihook_c_install_op
 #undef yukiihook_c_install_options_init
 YUKIIHOOK_API void yukiihook_c_install_options_init(yukiihook_c_install_options* options) noexcept {
   constexpr size_t v1_size = offsetof(yukiihook_c_install_options, diagnostics) +
-                             sizeof(yukiihook_c_install_options::diagnostics);
+                             sizeof(decltype(yukiihook_c_install_options::diagnostics));
   yukiihook_c_install_options_init_sized(options, v1_size);
 }
 
@@ -562,13 +643,7 @@ YUKIIHOOK_API int32_t yukiihook_c_get_backend(yukiihook_c_patch_backend* out_bac
   ensure_public_userspace_patch_registered();
   yukiihook::detail::ForkOpGuard fork_guard;
   if (!fork_guard.ok()) return fork_guard.error();
-  const int32_t rc = yukiihook::detail::get_active_backend(out_backend);
-  if (rc == YUKIIHOOK_C_SUCCESS && out_backend != nullptr &&
-      out_backend->kind == YUKIIHOOK_C_BACKEND_USERSPACE &&
-      out_backend->patch_checked == yukiihook::detail::userspace_patch_checked) {
-    out_backend->patch_checked = yukiihook_c_userspace_patch_checked;
-  }
-  return rc;
+  return yukiihook::detail::get_active_backend(out_backend);
 }
 
 YUKIIHOOK_API uint8_t yukiihook_c_userspace_patch_checked(uintptr_t addr, const void* expected,
@@ -589,39 +664,47 @@ YUKIIHOOK_API uint8_t yukiihook_c_userspace_discard_cow(uintptr_t addr, const vo
   return yukiihook::detail::userspace_discard_cow(addr, patched, saved, len, user_data);
 }
 
-static void write_early_install_diag(const yukiihook_c_install_options* options, int32_t error,
-                                     uint32_t stage) noexcept {
-  if (options == nullptr) return;
-  uint32_t opt_size = 0U;
-  std::memcpy(&opt_size, options, sizeof(opt_size));
-  if (opt_size != sizeof(yukiihook_c_install_options) || options->diagnostics == nullptr ||
-      options->diagnostics->struct_size != sizeof(yukiihook_c_install_diagnostics)) {
-    return;
-  }
-  const uint32_t sz = options->diagnostics->struct_size;
-  *options->diagnostics = {};
-  options->diagnostics->struct_size = sz;
-  options->diagnostics->error = error;
-  options->diagnostics->stage = stage;
-}
-
 static bool is_valid_install_options_size(uint32_t opt_size) noexcept {
   return opt_size == offsetof(yukiihook_c_install_options, diagnostics) ||
          opt_size == sizeof(yukiihook_c_install_options);
 }
 
-static bool has_valid_install_options(const yukiihook_c_install_options* options) noexcept {
-  if (options == nullptr) return false;
+static bool copy_valid_install_options(const yukiihook_c_install_options* options,
+                                       yukiihook_c_install_options* out,
+                                       uint32_t* size_out = nullptr) noexcept {
+  if (options == nullptr || out == nullptr) return false;
   uint32_t opt_size = 0U;
-  std::memcpy(&opt_size, options, sizeof(opt_size));
-  return is_valid_install_options_size(opt_size);
+  std::memcpy(&opt_size, static_cast<const void*>(options), sizeof(opt_size));
+  if (!is_valid_install_options_size(opt_size)) return false;
+  *out = {};
+  std::memcpy(out, static_cast<const void*>(options), opt_size);
+  if (size_out != nullptr) *size_out = opt_size;
+  return true;
+}
+
+static void write_early_install_diag(const yukiihook_c_install_options* options, int32_t error,
+                                     uint32_t stage) noexcept {
+  yukiihook_c_install_options local{};
+  uint32_t opt_size = 0U;
+  if (!copy_valid_install_options(options, &local, &opt_size) ||
+      opt_size != sizeof(yukiihook_c_install_options) || local.diagnostics == nullptr) {
+    return;
+  }
+  uint32_t diag_size = 0U;
+  std::memcpy(&diag_size, static_cast<const void*>(local.diagnostics), sizeof(diag_size));
+  if (diag_size != sizeof(yukiihook_c_install_diagnostics)) return;
+  *local.diagnostics = {};
+  local.diagnostics->struct_size = diag_size;
+  local.diagnostics->error = error;
+  local.diagnostics->stage = stage;
 }
 
 static bool should_preserve_out_original(const yukiihook_c_install_options* options,
                                          void** out_original) noexcept {
-  if (out_original == nullptr || !has_valid_install_options(options)) return false;
-  return out_original == options->pre_publish_trampoline_slot ||
-         out_original == options->pre_publish_entry_slot;
+  yukiihook_c_install_options local{};
+  if (out_original == nullptr || !copy_valid_install_options(options, &local)) return false;
+  return out_original == local.pre_publish_trampoline_slot ||
+         out_original == local.pre_publish_entry_slot;
 }
 
 static int32_t install_direct_common(void* target, void* replacement, bool is_closure,
@@ -642,6 +725,21 @@ static int32_t install_direct_common(void* target, void* replacement, bool is_cl
     return fork_guard.error();
   }
 
+#if defined(__linux__) && (YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86)
+  if (!yukiihook::detail::unwind_providers_ready() &&
+      yukiihook::detail::symbol_monitor_active_on_current_thread() &&
+      !yukiihook::detail::symbol_native_operation_allowed_on_current_thread()) {
+    write_early_install_diag(options, YUKIIHOOK_C_CONCURRENT_UNSAFE, YUKIIHOOK_C_STAGE_VALIDATE);
+    return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+  }
+  yukiihook::detail::UnwindProviderError provider_error{};
+  if (!yukiihook::detail::prepare_unwind_providers_if_needed(&provider_error)) {
+    const int32_t rc = yukiihook::detail::unwind_preflight_error(provider_error);
+    write_early_install_diag(options, rc, YUKIIHOOK_C_STAGE_VALIDATE);
+    return rc;
+  }
+#endif
+
   yukiihook_c_hook* record = yukiihook::detail::alloc_hook_handle();
   if (record == nullptr) {
     write_early_install_diag(options, YUKIIHOOK_C_OUT_OF_MEMORY,
@@ -655,9 +753,14 @@ static int32_t install_direct_common(void* target, void* replacement, bool is_cl
                  : yukiihook::detail::install_direct(target, replacement, options, record,
                                                      out_original, caller_pc);
   if (rc != YUKIIHOOK_C_SUCCESS) {
-    if (record->phase == yukiihook::detail::HookPhase::Indeterminate) {
+    bool retained = record->phase == yukiihook::detail::HookPhase::Indeterminate;
+#if defined(__linux__) && (YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86)
+    // Failed publication can retain an original callable pending retirement.
+    retained = retained || record->intel_state != nullptr;
+#endif
+    if (retained) {
       *out_hook = record;
-      if (out_original != nullptr) {
+      if (out_original != nullptr && !preserve_orig_slot) {
         __atomic_store_n(out_original, record->original, __ATOMIC_RELEASE);
       }
     } else {
@@ -791,7 +894,11 @@ YUKIIHOOK_API int32_t yukiihook_c_instrument_install(
   const int32_t rc = yukiihook::detail::install_instrument(address, callback, user_data, options,
                                                            record, caller_pc);
   if (rc != YUKIIHOOK_C_SUCCESS) {
-    if (record->phase == yukiihook::detail::HookPhase::Indeterminate) {
+    bool retained = record->phase == yukiihook::detail::HookPhase::Indeterminate;
+#if defined(__linux__) && (YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86)
+    retained = retained || record->intel_state != nullptr;
+#endif
+    if (retained) {
       *out_hook = record;
     } else {
       yukiihook::detail::free_hook_handle(record);
@@ -822,23 +929,30 @@ YUKIIHOOK_API void yukiihook_c_symbol_hook_options_init(
   yukiihook_c_symbol_hook_options_init_sized(options, v1_size);
 }
 
-static bool has_valid_symbol_options(const yukiihook_c_symbol_hook_options* options) noexcept {
-  if (options == nullptr) return false;
+static bool copy_valid_symbol_options(const yukiihook_c_symbol_hook_options* options,
+                                      yukiihook_c_symbol_hook_options* out) noexcept {
+  if (options == nullptr || out == nullptr) return false;
   uint32_t sym_size = 0U;
-  std::memcpy(&sym_size, options, sizeof(sym_size));
+  std::memcpy(&sym_size, static_cast<const void*>(options), sizeof(sym_size));
   constexpr size_t kV1BaseSymOpts = offsetof(yukiihook_c_symbol_hook_options, sym_version);
-  return sym_size == kV1BaseSymOpts || sym_size == sizeof(yukiihook_c_symbol_hook_options);
+  if (sym_size != kV1BaseSymOpts && sym_size != sizeof(yukiihook_c_symbol_hook_options))
+    return false;
+  *out = {};
+  std::memcpy(out, static_cast<const void*>(options), sym_size);
+  return true;
 }
 
 static int32_t fail_symbol_install_early(const yukiihook_c_symbol_hook_options* options,
                                          void** out_original, yukiihook_c_symbol_hook** out_handle,
                                          int32_t error) noexcept {
-  const bool preserve_orig = has_valid_symbol_options(options) &&
-                             should_preserve_out_original(options->install_options, out_original);
+  yukiihook_c_symbol_hook_options local_sym{};
+  const bool valid_sym = copy_valid_symbol_options(options, &local_sym);
+  const bool preserve_orig =
+      valid_sym && should_preserve_out_original(local_sym.install_options, out_original);
   if (out_original != nullptr && !preserve_orig) *out_original = nullptr;
   if (out_handle != nullptr) *out_handle = nullptr;
-  if (has_valid_symbol_options(options)) {
-    write_early_install_diag(options->install_options, error, YUKIIHOOK_C_STAGE_VALIDATE);
+  if (valid_sym) {
+    write_early_install_diag(local_sym.install_options, error, YUKIIHOOK_C_STAGE_VALIDATE);
   }
   return error;
 }
@@ -1538,8 +1652,8 @@ __attribute__((noinline)) YUKIIHOOK_API int32_t
 yukiihook_c_backtrace(const yukiihook_c_register_context* optional_context, uint32_t flags,
                       yukiihook_c_backtrace_frame* out_frames, size_t capacity,
                       size_t* out_total) YUKIIHOOK_C_NOEXCEPT {
-#if !((defined(__aarch64__) || defined(__arm__) || defined(__x86_64__)) && \
-      YUKIIHOOK_ENABLE_BACKTRACER)
+#if !(YUKIIHOOK_ARCH_SUPPORTED || YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86) || \
+    !YUKIIHOOK_ENABLE_BACKTRACER
   (void)optional_context;
   (void)flags;
   (void)out_frames;

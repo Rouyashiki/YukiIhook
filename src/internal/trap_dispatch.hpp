@@ -44,6 +44,7 @@ inline void drain_trap_tombstones(bool = false, uint64_t = 20000000ULL) noexcept
 [[nodiscard]] inline bool trap_idle() noexcept { return true; }
 [[nodiscard]] inline bool trap_has_active_or_bypassed() noexcept { return false; }
 [[nodiscard]] inline bool trap_strictly_empty() noexcept { return true; }
+[[nodiscard]] inline bool handlers_idle() noexcept { return true; }
 inline void sanitize_after_fork_child() noexcept {}
 #else
 namespace detail {
@@ -66,6 +67,8 @@ void drain_trap_tombstones(bool immediate_if_quiesced = false,
 [[nodiscard]] bool trap_idle() noexcept;
 [[nodiscard]] bool trap_has_active_or_bypassed() noexcept;
 [[nodiscard]] bool trap_strictly_empty() noexcept;
+// Observe only after excluding new entries; it does not itself retire handlers.
+[[nodiscard]] bool handlers_idle() noexcept;
 void sanitize_after_fork_child() noexcept;
 #endif  // YUKIIHOOK_ENABLE_TRAP_FALLBACK
 

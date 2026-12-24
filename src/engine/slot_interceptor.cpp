@@ -2,6 +2,7 @@
 // Copyright 2026 Rouyashiki <https://rouyashiki.org>
 
 #include "engine/internal_state.hpp"
+#include "internal/x64_listener.hpp"
 
 #pragma GCC visibility push(hidden)
 
@@ -24,7 +25,9 @@ class SlotInterceptorManager {
                                      YUKIIHOOK_C_SLOT_THUMB_CALLABLE;
     if ((flags & ~kKnownFlags) != 0U) return YUKIIHOOK_C_INVALID_ARGUMENT;
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
+    const int32_t prepared = prepare_engine_dispatch();
+    if (prepared != YUKIIHOOK_C_SUCCESS) return prepared;
     replacement =
         reinterpret_cast<void*>(strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(replacement)));
 #if defined(__aarch64__)
@@ -101,7 +104,9 @@ class SlotInterceptorManager {
         YUKIIHOOK_C_SLOT_SAFE_RECLAIM | YUKIIHOOK_C_SLOT_THUMB_CALLABLE;
     if ((flags & ~kKnownFlags) != 0U) return YUKIIHOOK_C_INVALID_ARGUMENT;
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
+    const int32_t prepared = prepare_engine_dispatch();
+    if (prepared != YUKIIHOOK_C_SUCCESS) return prepared;
 #if defined(__aarch64__)
     ensure_a64_vec_caps_initialized();
 #elif defined(__arm__)
@@ -196,7 +201,7 @@ class SlotInterceptorManager {
                                      YUKIIHOOK_C_SLOT_CHAIN_APPEND;
     if ((flags & ~kKnownFlags) != 0U) return YUKIIHOOK_C_INVALID_ARGUMENT;
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     replacement =
         reinterpret_cast<void*>(strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(replacement)));
 #if defined(__aarch64__)
@@ -301,7 +306,7 @@ class SlotInterceptorManager {
   [[nodiscard]] int32_t chain_remove(yukiihook_c_slot_interceptor* interceptor,
                                      yukiihook_c_chain_node* node_handle) noexcept {
     if (interceptor == nullptr || node_handle == nullptr) return YUKIIHOOK_C_NULL_POINTER;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     if (!is_slot_chain_node_token(node_handle)) return YUKIIHOOK_C_NOT_FOUND;
     const uint64_t token_id = decode_slot_chain_node_token(node_handle);
     if (token_id == 0U) return YUKIIHOOK_C_NOT_FOUND;
@@ -322,7 +327,7 @@ class SlotInterceptorManager {
   [[nodiscard]] int32_t chain_remove_by_token(uint64_t token_id,
                                               bool wait_callbacks = false) noexcept {
     if (token_id == 0U) return YUKIIHOOK_C_NOT_FOUND;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     prune_current_thread_unwound_frames();
     reclaim_dead_and_empty_thread_segments();
     ProxyRecord* wait_proxy = nullptr;
@@ -339,10 +344,10 @@ class SlotInterceptorManager {
       }
       if (wait_proxy == nullptr) return YUKIIHOOK_C_NOT_FOUND;
     }
-    wait_for_proxy_callbacks(wait_proxy);
+    const bool waited = wait_for_proxy_callbacks(wait_proxy);
     proxy_release(wait_proxy);
     drain_retired(false);
-    return YUKIIHOOK_C_SUCCESS;
+    return waited ? YUKIIHOOK_C_SUCCESS : YUKIIHOOK_C_CONCURRENT_UNSAFE;
 #else
     (void)wait_callbacks;
     return YUKIIHOOK_C_NOT_FOUND;
@@ -369,7 +374,9 @@ class SlotInterceptorManager {
       return YUKIIHOOK_C_INVALID_ARGUMENT;
     }
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
+    const int32_t prepared = prepare_engine_dispatch();
+    if (prepared != YUKIIHOOK_C_SUCCESS) return prepared;
 #if defined(__aarch64__)
     ensure_a64_vec_caps_initialized();
 #endif
@@ -397,6 +404,9 @@ class SlotInterceptorManager {
       return indet ? YUKIIHOOK_C_INDETERMINATE : YUKIIHOOK_C_NO_TRAMPOLINE_MAPPING;
     }
     hub->target = slot->downstream_stub;
+#if YUKIIHOOK_ARCH_X86
+    hub->slot_original_cell.store(&slot->original_value, std::memory_order_release);
+#endif
     hub->raw_target_addr = 0U;
     hub->lr_thunk_reg = 0xffU;
     __atomic_store_n(&hub->next_callable, slot->downstream_stub, __ATOMIC_RELAXED);
@@ -408,6 +418,10 @@ class SlotInterceptorManager {
 #else
     void* disp = nullptr;
 #endif
+#elif defined(__x86_64__)
+    void* disp = reinterpret_cast<void*>(yukiihook_listener_dispatch_x64);
+#elif defined(__i386__)
+    void* disp = reinterpret_cast<void*>(yukiihook_listener_dispatch_x86);
 #else
 #if YUKIIHOOK_ENABLE_LISTENER
     void* disp = (process_gcs_mode() == GcsMode::kEnabledStrict)
@@ -451,7 +465,7 @@ class SlotInterceptorManager {
     if (interceptor == nullptr || spec == nullptr || out_listener == nullptr) {
       return YUKIIHOOK_C_NULL_POINTER;
     }
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     ListenerTargetHub* hub = nullptr;
     {
       arena::LockGuard<arena::InternalMutex> lock(mutex_);
@@ -472,7 +486,7 @@ class SlotInterceptorManager {
   [[nodiscard]] int32_t listener_remove(yukiihook_c_slot_interceptor* interceptor,
                                         yukiihook_c_listener* listener) noexcept {
     if (interceptor == nullptr || listener == nullptr) return YUKIIHOOK_C_NULL_POINTER;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     ListenerTargetHub* hub = nullptr;
     {
       arena::LockGuard<arena::InternalMutex> lock(mutex_);
@@ -494,7 +508,7 @@ class SlotInterceptorManager {
                                      uint32_t* out_active_calls) noexcept {
     if (interceptor == nullptr || out_active_calls == nullptr) return YUKIIHOOK_C_NULL_POINTER;
     *out_active_calls = 0U;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     prune_current_thread_unwound_frames();
     reclaim_dead_and_empty_thread_segments();
     arena::LockGuard<arena::InternalMutex> lock(mutex_);
@@ -508,7 +522,7 @@ class SlotInterceptorManager {
 
   [[nodiscard]] int32_t release(yukiihook_c_slot_interceptor* interceptor) noexcept {
     if (interceptor == nullptr) return YUKIIHOOK_C_NULL_POINTER;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     prune_current_thread_unwound_frames();
     ListenerTargetHub* detach_hub = nullptr;
     {
@@ -574,6 +588,9 @@ class SlotInterceptorManager {
       }
       if (cur->listener_hub != nullptr) {
         detach_hub = static_cast<ListenerTargetHub*>(cur->listener_hub);
+#if YUKIIHOOK_ARCH_X86
+        detach_hub->slot_original_cell.store(nullptr, std::memory_order_release);
+#endif
         hub_acquire(detach_hub);
         cur->retired_listener_hub = detach_hub;
         cur->listener_hub = nullptr;
@@ -640,7 +657,7 @@ class SlotInterceptorManager {
     RetiredChainNode* next = nullptr;
   };
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   [[nodiscard]] bool remove_node_from_interceptor_locked(
       yukiihook_c_slot_interceptor* interceptor, uint64_t token_id,
       ProxyRecord** out_wait_proxy = nullptr) noexcept {
@@ -784,9 +801,8 @@ class SlotInterceptorManager {
     while (oom_n != nullptr) {
       HookNode* next_n = oom_n->next;
       if (oom_n->node_proxy_stub != nullptr) {
-        island_pool().release_slot_expected(raw_stub_ptr(oom_n->node_proxy_stub),
-                                            oom_n->node_proxy_stub_pooled,
-                                            oom_n->node_proxy_stub_gen);
+        release_dispatch_stub_after_quiescence(
+            oom_n->node_proxy_stub, oom_n->node_proxy_stub_pooled, oom_n->node_proxy_stub_gen);
       }
       proxy_release(oom_n->node_proxy);
       chain_detail::retire_relay_stub(oom_n->next_stub, oom_n->next_stub_pooled, false,
@@ -800,15 +816,15 @@ class SlotInterceptorManager {
     }
     if (s->closure_proxy != nullptr) {
       if (s->entry_stub != nullptr) {
-        island_pool().release_slot_expected(raw_stub_ptr(s->entry_stub), s->entry_stub_pooled,
-                                            s->entry_stub_gen);
+        release_dispatch_stub_after_quiescence(s->entry_stub, s->entry_stub_pooled,
+                                               s->entry_stub_gen);
       }
       proxy_release(static_cast<ProxyRecord*>(s->closure_proxy));
     } else if (s->kind == SlotInterceptorKind::kChain) {
       if (s->chain_entry_proxy != nullptr) {
         if (s->entry_stub != nullptr) {
-          island_pool().release_slot_expected(raw_stub_ptr(s->entry_stub), s->entry_stub_pooled,
-                                              s->entry_stub_gen);
+          release_dispatch_stub_after_quiescence(s->entry_stub, s->entry_stub_pooled,
+                                                 s->entry_stub_gen);
         }
         proxy_release(static_cast<ProxyRecord*>(s->chain_entry_proxy));
       } else if (s->entry_stub != nullptr) {
@@ -841,9 +857,8 @@ class SlotInterceptorManager {
         entry_proxy != nullptr && entry_proxy->active_calls.load(std::memory_order_acquire) != 0U;
     if (!defer && !manual_only && !node_busy && !entry_busy) {
       if (node->node_proxy_stub != nullptr) {
-        island_pool().release_slot_expected(raw_stub_ptr(node->node_proxy_stub),
-                                            node->node_proxy_stub_pooled,
-                                            node->node_proxy_stub_gen);
+        release_dispatch_stub_after_quiescence(node->node_proxy_stub, node->node_proxy_stub_pooled,
+                                               node->node_proxy_stub_gen);
       }
       proxy_release(node->node_proxy);
       chain_detail::retire_relay_stub(node->next_stub, node->next_stub_pooled, false,
@@ -900,7 +915,8 @@ class SlotInterceptorManager {
     for (size_t i = 0U; i != batch_count; ++i) {
       auto* n = static_cast<HookNode*>(batch[i]->node);
       auto* ep = static_cast<ProxyRecord*>(batch[i]->entry_proxy);
-      if (ep != nullptr || (n != nullptr && n->node_proxy != nullptr)) {
+      if (ep != nullptr || (n != nullptr && (n->node_proxy != nullptr ||
+                                             is_static_dispatch_stub(n->node_proxy_stub)))) {
         need_proxy_dispatch = true;
       }
       if (n != nullptr) {
@@ -935,7 +951,7 @@ class SlotInterceptorManager {
 #endif
 
   void drain_retired_locked(bool force) noexcept {
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     if (alloc_detail::current_reclaim_mode() == YUKIIHOOK_C_RECLAIM_NEVER) return;
     if (force) {
       while (draining_in_progress_ != 0U) {
@@ -951,9 +967,16 @@ class SlotInterceptorManager {
     constexpr size_t kRelayStubGuardBytes = 32U;
 #endif
     constexpr size_t kProxyStubGuardBytes = 32U;
-    const bool need_mt_quiesce = !single_threaded_process() &&
-                                 !detail::is_thread_batch_quiesced() &&
-                                 detail::active_backend_allows_userspace_quiesce();
+    const bool allow_mt_quiesce = !single_threaded_process() && !detail::is_thread_batch_quiesced();
+    const bool backend_quiesces_all = detail::active_backend_allows_userspace_quiesce();
+    auto node_batch_has_static_stub = [](RetiredChainNode* const* items,
+                                         size_t n) noexcept -> bool {
+      for (size_t i = 0U; i != n; ++i) {
+        auto* hn = static_cast<HookNode*>(items[i]->node);
+        if (hn != nullptr && is_static_dispatch_stub(hn->node_proxy_stub)) return true;
+      }
+      return false;
+    };
 
     for (;;) {
       constexpr size_t kBatchCap = 24U;
@@ -979,7 +1002,8 @@ class SlotInterceptorManager {
       if (batch_count == 0U) break;
 
       bool deferred_peer_busy = false;
-      if (need_mt_quiesce) {
+      if (allow_mt_quiesce &&
+          (backend_quiesces_all || node_batch_has_static_stub(batch, batch_count))) {
         if (!verify_peer_chain_node_guards_locked(batch, batch_count, kProxyStubGuardBytes,
                                                   kRelayStubGuardBytes)) {
           deferred_peer_busy = true;
@@ -989,7 +1013,8 @@ class SlotInterceptorManager {
             retired_nodes_ = batch[0];
           } else {
             for (size_t i = 0U; i != batch_count; ++i) {
-              if (verify_peer_chain_node_guards_locked(&batch[i], 1U, kProxyStubGuardBytes,
+              if ((!backend_quiesces_all && !node_batch_has_static_stub(&batch[i], 1U)) ||
+                  verify_peer_chain_node_guards_locked(&batch[i], 1U, kProxyStubGuardBytes,
                                                        kRelayStubGuardBytes)) {
                 batch[safe_count++] = batch[i];
               } else {
@@ -1014,8 +1039,8 @@ class SlotInterceptorManager {
         auto* ep = static_cast<ProxyRecord*>(item->entry_proxy);
         if (n != nullptr) {
           if (n->node_proxy_stub != nullptr) {
-            island_pool().release_slot_expected(raw_stub_ptr(n->node_proxy_stub),
-                                                n->node_proxy_stub_pooled, n->node_proxy_stub_gen);
+            release_dispatch_stub_after_quiescence(n->node_proxy_stub, n->node_proxy_stub_pooled,
+                                                   n->node_proxy_stub_gen);
           }
           proxy_release(n->node_proxy);
           chain_detail::retire_relay_stub(n->next_stub, n->next_stub_pooled, false,
@@ -1035,6 +1060,7 @@ class SlotInterceptorManager {
       HookNode* oom_candidates[kMaxOomRanges]{};
       size_t oom_cand_count = 0U;
       bool oom_overflowed = false;
+      bool oom_has_static_stub = false;
       auto collect_oom_from_slot = [&](yukiihook_c_slot_interceptor* s,
                                        bool slot_time_ok) noexcept {
         if (s->oom_retired_head == nullptr) return;
@@ -1053,27 +1079,20 @@ class SlotInterceptorManager {
             oom_overflowed = true;
             return;
           }
-          if (need_mt_quiesce) {
-            size_t needed = 0U;
-            if (hn->node_proxy_stub != nullptr) ++needed;
-            if (hn->next_stub != nullptr) ++needed;
-            if (oom_range_count + needed > kMaxOomRanges) {
+          const bool static_node = is_static_dispatch_stub(hn->node_proxy_stub);
+          if (static_node) oom_has_static_stub = true;
+          if (allow_mt_quiesce && (backend_quiesces_all || static_node)) {
+            if ((backend_quiesces_all || static_node) &&
+                !append_stub_guard_range(hn->node_proxy_stub, kProxyStubGuardBytes, oom_ranges,
+                                         &oom_range_count, kMaxOomRanges)) {
               oom_overflowed = true;
               return;
             }
-            if (hn->node_proxy_stub != nullptr) {
-              const uintptr_t b = reinterpret_cast<uintptr_t>(raw_stub_ptr(hn->node_proxy_stub));
-              if (b != 0U) {
-                oom_ranges[oom_range_count++] = {
-                    b, b + kProxyStubGuardBytes, 0U, 0U, nullptr, 0U, false};
-              }
-            }
-            if (hn->next_stub != nullptr) {
-              const uintptr_t b = reinterpret_cast<uintptr_t>(raw_stub_ptr(hn->next_stub));
-              if (b != 0U) {
-                oom_ranges[oom_range_count++] = {
-                    b, b + kRelayStubGuardBytes, 0U, 0U, nullptr, 0U, false};
-              }
+            if (backend_quiesces_all &&
+                !append_stub_guard_range(hn->next_stub, kRelayStubGuardBytes, oom_ranges,
+                                         &oom_range_count, kMaxOomRanges)) {
+              oom_overflowed = true;
+              return;
             }
           }
           oom_candidates[oom_cand_count++] = hn;
@@ -1089,14 +1108,22 @@ class SlotInterceptorManager {
         collect_oom_from_slot(ret, ret_time_ok);
       }
       bool oom_quiesce_ok = true;
-      if (oom_cand_count != 0U && need_mt_quiesce && oom_range_count != 0U) {
-        ++draining_in_progress_;
-        mutex_.unlock();
-        QuiesceGuard oom_q;
-        oom_quiesce_ok = oom_q.acquire_batch(oom_ranges, oom_range_count);
-        oom_q.release();
-        mutex_.lock();
-        if (draining_in_progress_ != 0U) --draining_in_progress_;
+      const bool oom_need_quiesce =
+          allow_mt_quiesce && (backend_quiesces_all || oom_has_static_stub);
+      if (oom_cand_count != 0U && oom_need_quiesce &&
+          (oom_range_count != 0U || oom_has_static_stub)) {
+        if (oom_overflowed || !append_dispatch_guard_ranges(true, false, false, oom_ranges,
+                                                            &oom_range_count, kMaxOomRanges)) {
+          oom_quiesce_ok = false;
+        } else if (oom_range_count != 0U) {
+          ++draining_in_progress_;
+          mutex_.unlock();
+          QuiesceGuard oom_q;
+          oom_quiesce_ok = oom_q.acquire_batch(oom_ranges, oom_range_count);
+          oom_q.release();
+          mutex_.lock();
+          if (draining_in_progress_ != 0U) --draining_in_progress_;
+        }
       }
       if (oom_cand_count != 0U && oom_quiesce_ok) {
         auto in_candidates = [&](HookNode* target) noexcept -> bool {
@@ -1119,9 +1146,8 @@ class SlotInterceptorManager {
             if (node_time_ok && hn_done && in_candidates(hn)) {
               *pp = hn->next;
               if (hn->node_proxy_stub != nullptr) {
-                island_pool().release_slot_expected(raw_stub_ptr(hn->node_proxy_stub),
-                                                    hn->node_proxy_stub_pooled,
-                                                    hn->node_proxy_stub_gen);
+                release_dispatch_stub_after_quiescence(
+                    hn->node_proxy_stub, hn->node_proxy_stub_pooled, hn->node_proxy_stub_gen);
               }
               proxy_release(hn->node_proxy);
               chain_detail::retire_relay_stub(hn->next_stub, hn->next_stub_pooled, false,
@@ -1161,35 +1187,65 @@ class SlotInterceptorManager {
         cur = next;
       }
       if (ready_head != nullptr) {
-        auto collect_slot_ranges = [&](const yukiihook_c_slot_interceptor* s,
+        auto slot_has_static_stub = [](const yukiihook_c_slot_interceptor* s) noexcept -> bool {
+          return is_static_dispatch_stub(s->entry_stub);
+        };
+        auto collect_slot_ranges = [&](const yukiihook_c_slot_interceptor* s, bool static_only,
                                        quiesce_detail::GuardRange* out_ranges, size_t* count_io,
-                                       size_t cap) noexcept -> bool {
-          auto add_stub = [&](void* stub, size_t guard_bytes) noexcept -> bool {
-            if (stub == nullptr) return true;
-            const uintptr_t base = reinterpret_cast<uintptr_t>(raw_stub_ptr(stub));
-            if (base == 0U || base > UINTPTR_MAX - guard_bytes) return true;
-            if (*count_io >= cap) return false;
-            out_ranges[(*count_io)++] = {base, base + guard_bytes, 0U, 0U, nullptr, 0U, false};
-            return true;
-          };
+                                       size_t cap, bool* need_proxy_out,
+                                       bool* need_listener_out) noexcept -> bool {
           const size_t entry_guard_bytes =
               (s->kind == SlotInterceptorKind::kChain && s->chain_entry_proxy == nullptr)
                   ? kRelayStubGuardBytes
                   : kProxyStubGuardBytes;
-          return add_stub(s->downstream_stub, kRelayStubGuardBytes) &&
-                 add_stub(s->entry_stub, entry_guard_bytes) &&
-                 add_stub(s->chain_relay_stub, kRelayStubGuardBytes);
+          const bool pure_chain_relay =
+              s->kind == SlotInterceptorKind::kChain && s->chain_entry_proxy == nullptr;
+          if (!static_only || is_static_dispatch_stub(s->entry_stub)) {
+            if (s->kind == SlotInterceptorKind::kListener)
+              *need_listener_out = true;
+            else if (!pure_chain_relay)
+              *need_proxy_out = true;
+          }
+          if (static_only) {
+            return !is_static_dispatch_stub(s->entry_stub) ||
+                   append_stub_guard_range(s->entry_stub, entry_guard_bytes, out_ranges, count_io,
+                                           cap);
+          }
+          return append_stub_guard_range(s->downstream_stub, kRelayStubGuardBytes, out_ranges,
+                                         count_io, cap) &&
+                 append_stub_guard_range(s->entry_stub, entry_guard_bytes, out_ranges, count_io,
+                                         cap) &&
+                 append_stub_guard_range(s->chain_relay_stub, kRelayStubGuardBytes, out_ranges,
+                                         count_io, cap);
         };
+        bool slots_have_static_stub = false;
+        for (yukiihook_c_slot_interceptor* s = ready_head; s != nullptr; s = s->next) {
+          if (slot_has_static_stub(s)) {
+            slots_have_static_stub = true;
+            break;
+          }
+        }
+        const bool slots_need_quiesce =
+            allow_mt_quiesce && (backend_quiesces_all || slots_have_static_stub);
         bool batch_safe = true;
-        if (need_mt_quiesce) {
+        if (slots_need_quiesce) {
           constexpr size_t kMaxRanges = 64U;
           quiesce_detail::GuardRange ranges[kMaxRanges]{};
           size_t range_count = 0U;
+          bool need_proxy_disp = false;
+          bool need_listener_disp = false;
           bool overflowed = false;
           for (yukiihook_c_slot_interceptor* s = ready_head; s != nullptr; s = s->next) {
-            if (!collect_slot_ranges(s, ranges, &range_count, kMaxRanges)) {
+            if (!collect_slot_ranges(s, !backend_quiesces_all, ranges, &range_count, kMaxRanges,
+                                     &need_proxy_disp, &need_listener_disp)) {
               overflowed = true;
               break;
+            }
+          }
+          if (!overflowed && (need_proxy_disp || need_listener_disp)) {
+            if (!append_dispatch_guard_ranges(need_proxy_disp, need_listener_disp, false, ranges,
+                                              &range_count, kMaxRanges)) {
+              overflowed = true;
             }
           }
           if (overflowed) {
@@ -1208,11 +1264,19 @@ class SlotInterceptorManager {
           yukiihook_c_slot_interceptor* s = ready_head;
           ready_head = ready_head->next;
           s->next = nullptr;
-          bool slot_safe = batch_safe;
-          if (!slot_safe && need_mt_quiesce) {
-            quiesce_detail::GuardRange single_ranges[4]{};
+          const bool this_has_static = slot_has_static_stub(s);
+          bool slot_safe = batch_safe || (!backend_quiesces_all && !this_has_static);
+          if (!slot_safe && allow_mt_quiesce && (backend_quiesces_all || this_has_static)) {
+            quiesce_detail::GuardRange single_ranges[12]{};
             size_t single_count = 0U;
-            if (collect_slot_ranges(s, single_ranges, &single_count, 4U)) {
+            bool need_proxy_disp = false;
+            bool need_listener_disp = false;
+            if (collect_slot_ranges(s, !backend_quiesces_all, single_ranges, &single_count, 12U,
+                                    &need_proxy_disp, &need_listener_disp) &&
+                (!need_proxy_disp && !need_listener_disp
+                     ? true
+                     : append_dispatch_guard_ranges(need_proxy_disp, need_listener_disp, false,
+                                                    single_ranges, &single_count, 12U))) {
               if (single_count == 0U) {
                 slot_safe = true;
               } else {
@@ -1244,37 +1308,31 @@ class SlotInterceptorManager {
   void sanitize_after_fork_child() noexcept {
     mutex_.reset_after_fork();
     draining_in_progress_ = 0U;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     auto zero_slot = [](yukiihook_c_slot_interceptor* s) noexcept {
       if (s == nullptr) return;
       if (s->closure_proxy != nullptr) {
-        static_cast<ProxyRecord*>(s->closure_proxy)
-            ->active_calls.store(0U, std::memory_order_relaxed);
+        reset_proxy_fork_counts(static_cast<ProxyRecord*>(s->closure_proxy));
       }
       if (s->chain_entry_proxy != nullptr) {
-        static_cast<ProxyRecord*>(s->chain_entry_proxy)
-            ->active_calls.store(0U, std::memory_order_relaxed);
+        reset_proxy_fork_counts(static_cast<ProxyRecord*>(s->chain_entry_proxy));
       }
       for (HookNode* n = static_cast<HookNode*>(s->chain_head); n != nullptr; n = n->next) {
-        if (n->node_proxy != nullptr) {
-          n->node_proxy->active_calls.store(0U, std::memory_order_relaxed);
-        }
+        reset_proxy_fork_counts(n->node_proxy);
       }
       for (HookNode* n = static_cast<HookNode*>(s->oom_retired_head); n != nullptr; n = n->next) {
-        if (n->node_proxy != nullptr) {
-          n->node_proxy->active_calls.store(0U, std::memory_order_relaxed);
-        }
+        reset_proxy_fork_counts(n->node_proxy);
       }
       if (s->listener_hub != nullptr) {
         auto* lhub = static_cast<ListenerTargetHub*>(s->listener_hub);
-        lhub->active_calls.store(0U, std::memory_order_relaxed);
+        reset_hub_fork_counts(lhub);
         for (yukiihook_c_listener* ln = lhub->head; ln != nullptr; ln = ln->next) {
           ln->active_callbacks.store(0U, std::memory_order_relaxed);
         }
       }
       if (s->retired_listener_hub != nullptr) {
         auto* rhub = static_cast<ListenerTargetHub*>(s->retired_listener_hub);
-        rhub->active_calls.store(0U, std::memory_order_relaxed);
+        reset_hub_fork_counts(rhub);
         for (yukiihook_c_listener* ln = rhub->head; ln != nullptr; ln = ln->next) {
           ln->active_callbacks.store(0U, std::memory_order_relaxed);
         }
@@ -1284,11 +1342,8 @@ class SlotInterceptorManager {
     for (yukiihook_c_slot_interceptor* s = retired_slots_; s != nullptr; s = s->next) zero_slot(s);
     for (RetiredChainNode* r = retired_nodes_; r != nullptr; r = r->next) {
       auto* n = static_cast<HookNode*>(r->node);
-      if (n != nullptr && n->node_proxy != nullptr) {
-        n->node_proxy->active_calls.store(0U, std::memory_order_relaxed);
-      }
-      auto* ep = static_cast<ProxyRecord*>(r->entry_proxy);
-      if (ep != nullptr) ep->active_calls.store(0U, std::memory_order_relaxed);
+      if (n != nullptr) reset_proxy_fork_counts(n->node_proxy);
+      reset_proxy_fork_counts(static_cast<ProxyRecord*>(r->entry_proxy));
     }
 #endif
   }
@@ -1299,7 +1354,7 @@ class SlotInterceptorManager {
   yukiihook_c_slot_interceptor* retired_slots_ = nullptr;
   RetiredChainNode* retired_nodes_ = nullptr;
   uint32_t draining_in_progress_ = 0U;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   uint64_t next_node_id_ = 0U;
 #endif
 };

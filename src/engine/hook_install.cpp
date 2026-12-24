@@ -3,6 +3,26 @@
 
 #include "engine/internal_state.hpp"
 
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+#include "arch/x86.hpp"
+#endif
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+#include "internal/intel_instrument_transfer.hpp"
+#include "internal/x64_carrier.hpp"
+#endif
+#if defined(__linux__) && defined(__x86_64__)
+#include "internal/x64_call.hpp"
+#include "internal/x64_entry.hpp"
+#include "internal/x64_inline.hpp"
+#include "internal/x64_listener.hpp"
+#include "internal/x64_proxy.hpp"
+#endif
+
+#if defined(__linux__) && defined(__i386__)
+#include "internal/x86_dispatch.hpp"
+#include "internal/x86_inline.hpp"
+#endif
+
 #pragma GCC visibility push(hidden)
 
 namespace yukiihook::detail::engine_internal {
@@ -24,15 +44,33 @@ void set_diag_result(yukiihook_c_install_diagnostics* diag, int32_t error, uint3
   if (selected_path != YUKIIHOOK_C_PATH_NONE) diag->selected_path = selected_path;
 }
 
+[[nodiscard]] bool copy_install_options_prefix(const yukiihook_c_install_options* options,
+                                               yukiihook_c_install_options* out,
+                                               uint32_t* size_out = nullptr) noexcept {
+  if (options == nullptr || out == nullptr) return false;
+  uint32_t opt_size = 0U;
+  memcpy(&opt_size, static_cast<const void*>(options), sizeof(opt_size));
+  if (opt_size != kInstallOptionsSizeV1Base && opt_size != sizeof(yukiihook_c_install_options))
+    return false;
+  *out = {};
+  memcpy(out, static_cast<const void*>(options), opt_size);
+  if (size_out != nullptr) *size_out = opt_size;
+  return true;
+}
+
 void record_early_diag(const yukiihook_c_install_options* options, int32_t error,
                        uint32_t stage) noexcept {
-  if (options == nullptr || options->struct_size != sizeof(yukiihook_c_install_options) ||
-      options->diagnostics == nullptr ||
-      options->diagnostics->struct_size != sizeof(yukiihook_c_install_diagnostics)) {
+  yukiihook_c_install_options local{};
+  uint32_t opt_size = 0U;
+  if (!copy_install_options_prefix(options, &local, &opt_size) ||
+      opt_size != sizeof(yukiihook_c_install_options) || local.diagnostics == nullptr) {
     return;
   }
-  reset_diagnostics(options->diagnostics);
-  set_diag_result(options->diagnostics, error, stage);
+  uint32_t diag_size = 0U;
+  memcpy(&diag_size, static_cast<const void*>(local.diagnostics), sizeof(diag_size));
+  if (diag_size != sizeof(yukiihook_c_install_diagnostics)) return;
+  reset_diagnostics(local.diagnostics);
+  set_diag_result(local.diagnostics, error, stage);
 }
 
 [[nodiscard]] int32_t parse_install_options(const yukiihook_c_install_options* options,
@@ -50,14 +88,15 @@ void record_early_diag(const yukiihook_c_install_options* options, int32_t error
 
   const yukiihook_c_patch_backend* override_backend = nullptr;
   if (options != nullptr) {
-    if (options->struct_size != kInstallOptionsSizeV1Base &&
-        options->struct_size != sizeof(yukiihook_c_install_options))
+    yukiihook_c_install_options local{};
+    uint32_t opt_size = 0U;
+    if (!copy_install_options_prefix(options, &local, &opt_size))
       return YUKIIHOOK_C_INVALID_ARGUMENT;
-    if (options->struct_size >= sizeof(yukiihook_c_install_options) &&
-        options->diagnostics != nullptr) {
-      if (options->diagnostics->struct_size != sizeof(yukiihook_c_install_diagnostics))
-        return YUKIIHOOK_C_INVALID_ARGUMENT;
-      parsed->diagnostics = options->diagnostics;
+    if (opt_size >= sizeof(yukiihook_c_install_options) && local.diagnostics != nullptr) {
+      uint32_t diag_size = 0U;
+      memcpy(&diag_size, static_cast<const void*>(local.diagnostics), sizeof(diag_size));
+      if (diag_size != sizeof(yukiihook_c_install_diagnostics)) return YUKIIHOOK_C_INVALID_ARGUMENT;
+      parsed->diagnostics = local.diagnostics;
       reset_diagnostics(parsed->diagnostics);
     }
     constexpr uint32_t kKnownFlags =
@@ -67,19 +106,19 @@ void record_early_diag(const yukiihook_c_install_options* options, int32_t error
         YUKIIHOOK_C_INSTALL_ALLOW_TRAP | YUKIIHOOK_C_INSTALL_FORCE_TRAP |
         YUKIIHOOK_C_INSTALL_CHAIN_APPEND | YUKIIHOOK_C_INSTALL_ALLOW_DEAD_INIT_CAVES |
         YUKIIHOOK_C_INSTALL_ALLOW_TANGO_MULTITHREAD | YUKIIHOOK_C_INSTALL_PENETRATE_FOREIGN_STUB;
-    if ((options->flags & ~kKnownFlags) != 0U) {
+    if ((local.flags & ~kKnownFlags) != 0U) {
       set_diag_result(parsed->diagnostics, YUKIIHOOK_C_INVALID_ARGUMENT,
                       YUKIIHOOK_C_STAGE_VALIDATE);
       return YUKIIHOOK_C_INVALID_ARGUMENT;
     }
-    parsed->prefer_relative = (options->flags & YUKIIHOOK_C_INSTALL_PREFER_RELATIVE) != 0U;
-    parsed->follow_thunk = (options->flags & YUKIIHOOK_C_INSTALL_FOLLOW_THUNK) != 0U;
-    parsed->safe_reclaim_proxy = (options->flags & YUKIIHOOK_C_INSTALL_SAFE_RECLAIM_PROXY) != 0U;
-    parsed->allow_elf_gaps = (options->flags & YUKIIHOOK_C_INSTALL_ALLOW_ELF_GAPS) != 0U;
-    parsed->no_reentrant = (options->flags & YUKIIHOOK_C_INSTALL_NO_REENTRANT) != 0U;
-    parsed->instrument_no_simd = (options->flags & YUKIIHOOK_C_INSTALL_INSTRUMENT_NO_SIMD) != 0U;
-    parsed->allow_trap = (options->flags & YUKIIHOOK_C_INSTALL_ALLOW_TRAP) != 0U;
-    parsed->force_trap = (options->flags & YUKIIHOOK_C_INSTALL_FORCE_TRAP) != 0U;
+    parsed->prefer_relative = (local.flags & YUKIIHOOK_C_INSTALL_PREFER_RELATIVE) != 0U;
+    parsed->follow_thunk = (local.flags & YUKIIHOOK_C_INSTALL_FOLLOW_THUNK) != 0U;
+    parsed->safe_reclaim_proxy = (local.flags & YUKIIHOOK_C_INSTALL_SAFE_RECLAIM_PROXY) != 0U;
+    parsed->allow_elf_gaps = (local.flags & YUKIIHOOK_C_INSTALL_ALLOW_ELF_GAPS) != 0U;
+    parsed->no_reentrant = (local.flags & YUKIIHOOK_C_INSTALL_NO_REENTRANT) != 0U;
+    parsed->instrument_no_simd = (local.flags & YUKIIHOOK_C_INSTALL_INSTRUMENT_NO_SIMD) != 0U;
+    parsed->allow_trap = (local.flags & YUKIIHOOK_C_INSTALL_ALLOW_TRAP) != 0U;
+    parsed->force_trap = (local.flags & YUKIIHOOK_C_INSTALL_FORCE_TRAP) != 0U;
 #if !YUKIIHOOK_ENABLE_TRAP_FALLBACK
     if (parsed->force_trap) {
       set_diag_result(parsed->diagnostics, YUKIIHOOK_C_FEATURE_DISABLED,
@@ -88,17 +127,16 @@ void record_early_diag(const yukiihook_c_install_options* options, int32_t error
     }
     parsed->allow_trap = false;
 #endif
-    parsed->chain_append = (options->flags & YUKIIHOOK_C_INSTALL_CHAIN_APPEND) != 0U;
-    parsed->allow_dead_init_caves =
-        (options->flags & YUKIIHOOK_C_INSTALL_ALLOW_DEAD_INIT_CAVES) != 0U;
+    parsed->chain_append = (local.flags & YUKIIHOOK_C_INSTALL_CHAIN_APPEND) != 0U;
+    parsed->allow_dead_init_caves = (local.flags & YUKIIHOOK_C_INSTALL_ALLOW_DEAD_INIT_CAVES) != 0U;
     parsed->allow_tango_multithread =
-        (options->flags & YUKIIHOOK_C_INSTALL_ALLOW_TANGO_MULTITHREAD) != 0U;
+        (local.flags & YUKIIHOOK_C_INSTALL_ALLOW_TANGO_MULTITHREAD) != 0U;
     parsed->penetrate_foreign_stub =
-        (options->flags & YUKIIHOOK_C_INSTALL_PENETRATE_FOREIGN_STUB) != 0U;
-    if (options->max_patch_size != 0U) parsed->max_patch_size = options->max_patch_size;
-    override_backend = options->backend_override;
-    parsed->pre_publish_trampoline_slot = options->pre_publish_trampoline_slot;
-    parsed->pre_publish_entry_slot = options->pre_publish_entry_slot;
+        (local.flags & YUKIIHOOK_C_INSTALL_PENETRATE_FOREIGN_STUB) != 0U;
+    if (local.max_patch_size != 0U) parsed->max_patch_size = local.max_patch_size;
+    override_backend = local.backend_override;
+    parsed->pre_publish_trampoline_slot = local.pre_publish_trampoline_slot;
+    parsed->pre_publish_entry_slot = local.pre_publish_entry_slot;
   }
   const int32_t rc = resolve_backend(override_backend, &parsed->backend);
   if (rc != YUKIIHOOK_C_SUCCESS) {
@@ -107,7 +145,7 @@ void record_early_diag(const yukiihook_c_install_options* options, int32_t error
   return rc;
 }
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
 void publish_pointer_slot(void** slot, uintptr_t value) noexcept {
   if (slot != nullptr) {
     __atomic_store_n(slot, reinterpret_cast<void*>(value), __ATOMIC_RELEASE);
@@ -135,7 +173,7 @@ void publish_pointer_slot(void** slot, uintptr_t value) noexcept {
   uintptr_t visited[8]{};
   size_t visited_count = 0U;
   for (unsigned hop = 0; hop != 8U; ++hop) {
-    if (target_registry_contains_target(addr)) break;
+    if (target_registry_contains_target(addr) || is_yukiihook_internal_code_range(addr, 1U)) break;
     visited[visited_count++] = addr;
     uint8_t thunk_buf[64]{};
     const size_t avail = read_stub_window(addr, thunk_buf);
@@ -179,7 +217,7 @@ void publish_pointer_slot(void** slot, uintptr_t value) noexcept {
   for (unsigned hop = 0; hop != 8U; ++hop) {
     const bool cur_thumb = (callable & 1U) != 0;
     const uintptr_t raw = callable & ~uintptr_t{1};
-    if (target_registry_contains_target(raw)) break;
+    if (target_registry_contains_target(raw) || is_yukiihook_internal_code_range(raw, 1U)) break;
     visited[visited_count++] = callable;
     uint8_t thunk_buf[64]{};
     const size_t avail = read_stub_window(raw, thunk_buf);
@@ -213,6 +251,28 @@ void publish_pointer_slot(void** slot, uintptr_t value) noexcept {
     callable = next;
   }
   return reinterpret_cast<void*>(callable);
+#elif YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  uintptr_t current = reinterpret_cast<uintptr_t>(target);
+  uintptr_t visited[8]{};
+  size_t count = 0U;
+  while (count != 8U && !target_registry_contains_target(current) &&
+         !is_yukiihook_internal_code_range(current, 1U)) {
+    visited[count++] = current;
+    yukiihook_c_stub_info stub{};
+    stub.struct_size = sizeof(stub);
+    if (inspect_target_stub(reinterpret_cast<void*>(current), &stub) != YUKIIHOOK_C_SUCCESS) break;
+    const bool direct = stub.kind == YUKIIHOOK_C_STUB_DIRECT_BRANCH;
+    const bool foreign =
+        stub.kind == YUKIIHOOK_C_STUB_LITERAL_JUMP || stub.kind == YUKIIHOOK_C_STUB_IMM_BUILD_JUMP;
+    if (!direct && !(penetrate_foreign_stub && foreign)) break;
+    const uintptr_t next = reinterpret_cast<uintptr_t>(stub.target_address);
+    if (next == 0U || !bounds_detail::exec_addr_readable(next, 1U)) break;
+    bool cycle = false;
+    for (size_t i = 0U; i != count; ++i) cycle = cycle || visited[i] == next;
+    if (cycle) break;
+    current = next;
+  }
+  return reinterpret_cast<void*>(current);
 #else
   (void)penetrate_foreign_stub;
   return target;
@@ -692,7 +752,7 @@ struct Arm32OwnedEntryIsland {
 
 #endif
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
 [[nodiscard]] size_t build_hook_pc_relocs(const yukiihook_c_hook& h, uintptr_t target_base,
                                           uintptr_t tramp_base,
                                           quiesce_detail::PcRelocEntry* out_relocs,
@@ -704,9 +764,12 @@ struct Arm32OwnedEntryIsland {
 #if defined(__arm__)
   const uintptr_t thumb_bit = h.thumb ? uintptr_t{1} : uintptr_t{0};
   const uint32_t rflags = h.thumb ? quiesce_detail::kRelocClearIt : 0U;
-#else
+#elif defined(__aarch64__)
   const uintptr_t thumb_bit = 0U;
   const uint32_t rflags = quiesce_detail::kRelocClearBtype;
+#else
+  const uintptr_t thumb_bit = 0U;
+  const uint32_t rflags = 0U;
 #endif
   if (h.disallow_pc_migration) {
     if (h.reloc_src_off[0] == 0U) {
@@ -716,7 +779,13 @@ struct Arm32OwnedEntryIsland {
     return 0U;
   }
   size_t count = 0U;
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  // A preserved ENDBR remains executable at the source entry. This self-map
+  // still counts as a raw migration in the native publication ledger.
+  if (h.reloc_src_off[0] != 0U) out_relocs[count++] = {target_base, target_base, 0U};
+#endif
   for (uint8_t k = 0U; k < h.reloc_map_count && count < capacity; ++k) {
+    if (h.reloc_src_off[k] < h.min_migratable_src_off) continue;
     out_relocs[count++] = {target_base + h.reloc_src_off[k],
                            (code_start + h.reloc_dst_off[k]) | thumb_bit, rflags};
   }
@@ -726,13 +795,63 @@ struct Arm32OwnedEntryIsland {
 
 [[nodiscard]] bool is_yukiihook_internal_code_range(uintptr_t addr, size_t len) noexcept {
   if (addr == 0U || len == 0U || addr > UINTPTR_MAX - len) return false;
-#if defined(__aarch64__) || defined(__arm__)
   const uintptr_t end = addr + len;
+  auto overlaps_sym_range = [addr, end](auto begin_fn, auto end_fn) noexcept {
+    const uintptr_t b = reinterpret_cast<uintptr_t>(begin_fn);
+    const uintptr_t e = reinterpret_cast<uintptr_t>(end_fn);
+    return b != 0U && b < e && addr < e && end > b;
+  };
+  (void)overlaps_sym_range;
+#if defined(__aarch64__) || defined(__arm__)
   const uintptr_t asm_begin =
       reinterpret_cast<uintptr_t>(&yukiihook_asm_dispatch_begin) & ~uintptr_t{1};
   const uintptr_t asm_end =
       reinterpret_cast<uintptr_t>(&yukiihook_asm_dispatch_end) & ~uintptr_t{1};
   if (asm_begin < asm_end && addr < asm_end && end > asm_begin) return true;
+#elif defined(__linux__) && defined(__x86_64__)
+  if (x64_carrier::contains_address_range(addr, len)) return true;
+  if (overlaps_sym_range(&yukiihook_x64_entry_slots_base, &yukiihook_x64_entry_slots_end) ||
+      overlaps_sym_range(&yukiihook_x64_call_slots_base, &yukiihook_x64_call_slots_end) ||
+      overlaps_sym_range(&yukiihook_proxy_dispatch_x64, &yukiihook_proxy_dispatch_x64_end) ||
+      overlaps_sym_range(&yukiihook_proxy_exit_x64, &yukiihook_proxy_exit_x64_end) ||
+      overlaps_sym_range(&yukiihook_x64_unwind_landingpad, &yukiihook_x64_unwind_landingpad_end)) {
+    return true;
+  }
+#if YUKIIHOOK_ENABLE_LISTENER
+  if (overlaps_sym_range(&yukiihook_listener_dispatch_x64, &yukiihook_listener_dispatch_x64_end) ||
+      overlaps_sym_range(&yukiihook_listener_exit_x64, &yukiihook_listener_exit_x64_end)) {
+    return true;
+  }
+#endif
+#if YUKIIHOOK_ENABLE_INSTRUMENT
+  if (overlaps_sym_range(&yukiihook_instrument_dispatch_x64,
+                         &yukiihook_instrument_dispatch_x64_end) ||
+      overlaps_sym_range(&yukiihook_x64_instrument_transfer_stubs_begin,
+                         &yukiihook_x64_instrument_transfer_stubs_end)) {
+    return true;
+  }
+#endif
+#elif defined(__linux__) && defined(__i386__)
+  if (x64_carrier::contains_address_range(addr, len)) return true;
+  if (overlaps_sym_range(&yukiihook_proxy_dispatch_x86, &yukiihook_proxy_dispatch_x86_end) ||
+      overlaps_sym_range(&yukiihook_x86_push_thunk_caller, &yukiihook_x86_push_thunk_caller_end) ||
+      overlaps_sym_range(&yukiihook_proxy_exit_x86, &yukiihook_proxy_exit_x86_end) ||
+      overlaps_sym_range(&yukiihook_x86_unwind_slots_base, &yukiihook_x86_unwind_slots_end) ||
+      overlaps_sym_range(&yukiihook_x86_unwind_landingpad, &yukiihook_x86_unwind_landingpad_end)) {
+    return true;
+  }
+#if YUKIIHOOK_ENABLE_LISTENER
+  if (overlaps_sym_range(&yukiihook_listener_dispatch_x86, &yukiihook_listener_dispatch_x86_end) ||
+      overlaps_sym_range(&yukiihook_listener_exit_x86, &yukiihook_listener_exit_x86_end)) {
+    return true;
+  }
+#endif
+#if YUKIIHOOK_ENABLE_INSTRUMENT
+  if (overlaps_sym_range(&yukiihook_instrument_dispatch_x86,
+                         &yukiihook_instrument_dispatch_x86_end)) {
+    return true;
+  }
+#endif
 #endif
   return trampoline_pool().contains_address(addr, len) ||
          island_pool().contains_address(addr, len) ||
@@ -769,10 +888,8 @@ struct Arm32OwnedEntryIsland {
   qitem.single_word_atomic = single_word_atomic;
   qitem.selected_path = selected_path;
   qitem.caller_pc = caller_pc;
-  qitem.pre_tramp_slot = parsed.pre_publish_trampoline_slot;
-  qitem.prev_tramp_val = prev_trampoline_slot;
-  qitem.pre_entry_slot = parsed.pre_publish_entry_slot;
-  qitem.prev_entry_val = prev_entry_slot;
+  append_tx_pre_slot(qitem, parsed.pre_publish_trampoline_slot, prev_trampoline_slot);
+  append_tx_pre_slot(qitem, parsed.pre_publish_entry_slot, prev_entry_slot);
   if (!enqueue_tx_install(qitem)) {
     if (parsed.pre_publish_trampoline_slot != nullptr) {
       __atomic_store_n(parsed.pre_publish_trampoline_slot, prev_trampoline_slot, __ATOMIC_RELEASE);
@@ -817,7 +934,7 @@ struct EntryProxyHolder {
 
   void reset() noexcept {
     if (stub != nullptr) {
-      island_pool().release_slot_expected(raw_stub_ptr(stub), stub_pooled, stub_gen);
+      release_dispatch_stub_after_quiescence(stub, stub_pooled, stub_gen);
       stub = nullptr;
       stub_gen = 0U;
       stub_pooled = false;
@@ -892,6 +1009,7 @@ template <typename ReleaseSlotsFn>
       target_addr + guard_span, &concurrent_rejected, ret_guard_start, ret_guard_end, pc_relocs,
       pc_reloc_count, &out->sync_plan, SyncOperation::Publish, &sync_done, cmodx_safe,
       published_flag);
+  scrub_pc_relocs(pc_relocs, 64U);
   if (committed == YUKIIHOOK_C_PATCH_RESULT_REJECTED) {
     out->trampoline = nullptr;
     out->proxy_record = nullptr;
@@ -993,7 +1111,7 @@ template <typename ReleaseSlotsFn>
 
 int32_t install_direct_impl(void* target, void* replacement, bool has_closure,
                             void* closure_user_data,
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
                             InstrumentRecord* inst_rec,
 #else
                             void* inst_rec,
@@ -1001,11 +1119,11 @@ int32_t install_direct_impl(void* target, void* replacement, bool has_closure,
                             const yukiihook_c_install_options* options, yukiihook_c_hook* out,
                             void** out_original, uintptr_t caller_pc,
                             bool caller_holds_engine_lock) noexcept {
-  const bool preserve_orig_slot =
-      options != nullptr &&
-      options->struct_size >= offsetof(yukiihook_c_install_options, pre_publish_trampoline_slot) +
-                                  sizeof(options->pre_publish_trampoline_slot) &&
-      out_original == options->pre_publish_trampoline_slot;
+  yukiihook_c_install_options early_opts{};
+  const bool preserve_orig_slot = out_original != nullptr &&
+                                  copy_install_options_prefix(options, &early_opts) &&
+                                  (out_original == early_opts.pre_publish_trampoline_slot ||
+                                   out_original == early_opts.pre_publish_entry_slot);
   if (out_original != nullptr && !preserve_orig_slot) *out_original = nullptr;
   if (target == nullptr || (replacement == nullptr && inst_rec == nullptr) || out == nullptr) {
     record_early_diag(options, YUKIIHOOK_C_NULL_POINTER, YUKIIHOOK_C_STAGE_VALIDATE);
@@ -1047,6 +1165,23 @@ int32_t install_direct_impl(void* target, void* replacement, bool has_closure,
       (trap_allowed && (parsed.follow_thunk || (reinterpret_cast<uintptr_t>(target) & 1U) != 0U))
           ? 2U
           : 4U;
+#elif YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  (void)caller_holds_engine_lock;
+  const bool short_allowed =
+      inst_rec == nullptr && (parsed.allow_elf_gaps || parsed.allow_dead_init_caves);
+  const size_t min_allowed_patch = trap_allowed || short_allowed ? 2U : 5U;
+  const uintptr_t raw_target_addr = reinterpret_cast<uintptr_t>(target);
+  if (raw_target_addr != 0U && is_yukiihook_internal_code_range(raw_target_addr, 1U)) {
+    set_diag_result(parsed.diagnostics, YUKIIHOOK_C_INVALID_ARGUMENT, YUKIIHOOK_C_STAGE_VALIDATE);
+    return YUKIIHOOK_C_INVALID_ARGUMENT;
+  }
+  if (parsed.follow_thunk) target = resolve_target_thunk(target, parsed.penetrate_foreign_stub);
+  const uintptr_t resolved_target_addr = reinterpret_cast<uintptr_t>(target);
+  if (resolved_target_addr != 0U && is_yukiihook_internal_code_range(resolved_target_addr, 1U)) {
+    if (parsed.diagnostics != nullptr) parsed.diagnostics->resolved_target = target;
+    set_diag_result(parsed.diagnostics, YUKIIHOOK_C_INVALID_ARGUMENT, YUKIIHOOK_C_STAGE_VALIDATE);
+    return YUKIIHOOK_C_INVALID_ARGUMENT;
+  }
 #else
   (void)trap_allowed;
   (void)caller_holds_engine_lock;
@@ -2672,7 +2807,6 @@ int32_t install_direct_impl(void* target, void* replacement, bool has_closure,
       const arm32::Error analyzed =
           arm32::analyze(target_bytes, max_readable, target_address, min_steal, thumb, &plan);
       if (analyzed != arm32::Error::None) {
-        if (plan.requires_whole_func_exclusive) needs_whole_func_exclusive = true;
         last_error = analyzed;
         last_stage = YUKIIHOOK_C_STAGE_ANALYZE;
       } else if (plan.copied_size > symbol_limit) {
@@ -3033,6 +3167,44 @@ int32_t install_direct_impl(void* target, void* replacement, bool has_closure,
         }
       });
 
+#elif defined(__linux__) && (YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86)
+  yukiihook_c_install_diagnostics local_diag{};
+  local_diag.struct_size = sizeof(local_diag);
+  yukiihook_c_install_options local_options{};
+  const yukiihook_c_install_options* effective_options = options;
+  const yukiihook_c_install_diagnostics* effective_diag = parsed.diagnostics;
+  if (effective_diag == nullptr) {
+    if (options != nullptr) {
+      (void)copy_install_options_prefix(options, &local_options);
+    } else {
+      local_options.flags = YUKIIHOOK_C_INSTALL_PREFER_RELATIVE;
+    }
+    local_options.struct_size = sizeof(local_options);
+    local_options.diagnostics = &local_diag;
+    effective_options = &local_options;
+    effective_diag = &local_diag;
+  }
+#if YUKIIHOOK_ARCH_X64
+  const int32_t result =
+      install_x64_inline(target, replacement, has_closure, closure_user_data, effective_options,
+                         out, out_original, 0U, nullptr, inst_rec, caller_holds_engine_lock);
+#else
+  const int32_t result =
+      install_x86_inline(target, replacement, has_closure, closure_user_data, effective_options,
+                         out, out_original, 0U, inst_rec, caller_holds_engine_lock);
+#endif
+  // Prepared hooks become observable only when their transaction commits.
+  if (result == YUKIIHOOK_C_SUCCESS && out->phase == HookPhase::Prepared) return result;
+  uint32_t original_words[2]{};
+  const size_t recorded_size =
+      out->copied_size < sizeof(original_words) ? out->copied_size : sizeof(original_words);
+  memcpy(original_words, out->saved, recorded_size);
+  recorder::record_event(inst_rec != nullptr ? YUKIIHOOK_C_REC_INSTRUMENT : YUKIIHOOK_C_REC_INSTALL,
+                         result, effective_diag->stage, effective_diag->selected_path,
+                         out->patched_size, reinterpret_cast<uintptr_t>(target),
+                         reinterpret_cast<uintptr_t>(out->trampoline), caller_pc, original_words,
+                         nullptr, nullptr);
+  return result;
 #else
   (void)target;
   (void)replacement;
@@ -3092,7 +3264,12 @@ int32_t install_instrument(void* address, yukiihook_c_instrument_fn callback, vo
     record_early_diag(options, YUKIIHOOK_C_NULL_POINTER, YUKIIHOOK_C_STAGE_VALIDATE);
     return YUKIIHOOK_C_NULL_POINTER;
   }
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
+  const int32_t prepared = prepare_engine_dispatch();
+  if (prepared != YUKIIHOOK_C_SUCCESS) {
+    record_early_diag(options, prepared, YUKIIHOOK_C_STAGE_VALIDATE);
+    return prepared;
+  }
   auto* inst_rec = arena::alloc_obj<InstrumentRecord>();
   if (inst_rec == nullptr) {
     record_early_diag(options, YUKIIHOOK_C_OUT_OF_MEMORY, YUKIIHOOK_C_STAGE_ALLOC_TRAMPOLINE);
@@ -3118,6 +3295,9 @@ int32_t install_instrument(void* address, yukiihook_c_instrument_fn callback, vo
 int32_t inspect_target_stub(const void* target, yukiihook_c_stub_info* out_info) noexcept {
   if (target == nullptr || out_info == nullptr) return YUKIIHOOK_C_NULL_POINTER;
   if (out_info->struct_size != sizeof(*out_info)) return YUKIIHOOK_C_INVALID_ARGUMENT;
+#if !defined(__aarch64__) && !defined(__arm__) && !YUKIIHOOK_ARCH_X64 && !YUKIIHOOK_ARCH_X86
+  return YUKIIHOOK_C_UNSUPPORTED_ARCHITECTURE;
+#else
   yukiihook_c_stub_info tmp{};
   tmp.struct_size = out_info->struct_size;
 #if defined(__aarch64__)
@@ -3139,8 +3319,6 @@ int32_t inspect_target_stub(const void* target, yukiihook_c_stub_info* out_info)
     }
     tmp.target_address = reinterpret_cast<void*>(strip_pac_insn_ptr(dst));
   }
-  *out_info = tmp;
-  return YUKIIHOOK_C_SUCCESS;
 #elif defined(__arm__)
   tmp.arch = YUKIIHOOK_C_ARCH_ARM32;
   const uintptr_t callable = reinterpret_cast<uintptr_t>(target);
@@ -3164,10 +3342,99 @@ int32_t inspect_target_stub(const void* target, yukiihook_c_stub_info* out_info)
     }
     tmp.target_address = reinterpret_cast<void*>(dst);
   }
+#else
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(target);
+  if (!page_range_executable(addr, 1U)) return YUKIIHOOK_C_INVALID_ARGUMENT;
+  tmp.arch = YUKIIHOOK_ARCH_X64 ? YUKIIHOOK_C_ARCH_X64 : YUKIIHOOK_C_ARCH_X86;
+  tmp.is_yukiihook_owned = target_registry_contains_target(addr) ? 1U : 0U;
+  uint8_t buf[64]{};
+  const size_t avail = read_stub_window(addr, buf);
+  if (avail == 0U) return YUKIIHOOK_C_PERMISSION_DENIED;
+
+  size_t off = 0U;
+  constexpr uint8_t endbr_last = YUKIIHOOK_ARCH_X64 ? 0xfaU : 0xfbU;
+  if (avail >= 4U && buf[0] == 0xf3U && buf[1] == 0x0fU && buf[2] == 0x1eU && buf[3] == endbr_last)
+    off = 4U;
+  if (off < avail && addr <= UINTPTR_MAX - off) {
+    namespace x86 = arch::x86;
+    constexpr auto mode = YUKIIHOOK_ARCH_X64 ? x86::Mode::kX64 : x86::Mode::kX86;
+    x86::DecodedInsn insn{};
+    if (x86::decode_one(mode, buf + off, avail - off, addr + off, &insn) == x86::Error::kNone) {
+      const uint8_t opcode = buf[off];
+#if YUKIIHOOK_ARCH_X64
+      // push imm32; mov dword ptr [rsp+4], imm32; ret builds a full address
+      // on the regular stack. This describes the byte shape, not CET safety.
+      if (opcode == 0x68U && avail - off >= 14U && insn.length == 5U && buf[off + 5U] == 0xc7U &&
+          buf[off + 6U] == 0x44U && buf[off + 7U] == 0x24U && buf[off + 8U] == 0x04U &&
+          buf[off + 13U] == 0xc3U) {
+        uint32_t low = 0U, high = 0U;
+        memcpy(&low, buf + off + 1U, sizeof(low));
+        memcpy(&high, buf + off + 9U, sizeof(high));
+        tmp.kind = YUKIIHOOK_C_STUB_LITERAL_JUMP;
+        tmp.stub_size = static_cast<uint32_t>(off + 14U);
+        tmp.target_address = reinterpret_cast<void*>((static_cast<uint64_t>(high) << 32U) | low);
+      } else
+#endif
+          if ((opcode == 0xe9U || opcode == 0xebU) && insn.reference == x86::Reference::kBranch &&
+              !insn.is_pointer_load) {
+        tmp.kind = YUKIIHOOK_C_STUB_DIRECT_BRANCH;
+        tmp.stub_size = static_cast<uint32_t>(off + insn.length);
+        tmp.target_address = reinterpret_cast<void*>(static_cast<uintptr_t>(insn.target));
+      } else {
+        // A fixed pointer-slot jump is not enough evidence to identify a PLT entry.
+        const size_t bnd = opcode == 0xf2U ? 1U : 0U;
+        if (avail - off >= bnd + 2U && buf[off + bnd] == 0xffU && buf[off + bnd + 1U] == 0x25U &&
+            insn.length == bnd + 6U && insn.reference == x86::Reference::kBranch &&
+            insn.is_pointer_load) {
+          const uintptr_t slot = static_cast<uintptr_t>(insn.target);
+          uintptr_t dst = 0U;
+          const bool in_window = slot >= addr && slot - addr <= avail &&
+                                 avail - static_cast<size_t>(slot - addr) >= sizeof(dst);
+          if (in_window) {
+            memcpy(&dst, buf + (slot - addr), sizeof(dst));
+            tmp.target_address = reinterpret_cast<void*>(dst);
+          } else if (read_executable_bytes(slot, &dst, sizeof(dst))) {
+            tmp.target_address = reinterpret_cast<void*>(dst);
+          }
+          tmp.kind = YUKIIHOOK_C_STUB_LITERAL_JUMP;
+          tmp.stub_size = static_cast<uint32_t>(off + insn.length);
+          if (addr <= UINTPTR_MAX - tmp.stub_size && slot == addr + tmp.stub_size &&
+              slot <= UINTPTR_MAX - sizeof(uintptr_t))
+            tmp.stub_size += static_cast<uint32_t>(sizeof(uintptr_t));
+        } else {
+          // Restrict immediate-build recognition to exact MOV imm; JMP reg forms.
+          size_t prefix = 0U;
+          bool high = false;
+          size_t imm_size = 4U;
+#if YUKIIHOOK_ARCH_X64
+          if (opcode == 0x41U || opcode == 0x48U || opcode == 0x49U) {
+            prefix = 1U;
+            high = (opcode & 1U) != 0U;
+            imm_size = (opcode & 8U) != 0U ? 8U : 4U;
+          }
+#endif
+          if (avail - off > prefix && buf[off + prefix] >= 0xb8U && buf[off + prefix] <= 0xbfU) {
+            const size_t move_size = prefix + 1U + imm_size;
+            const size_t jmp_size = high ? 3U : 2U;
+            const uint8_t reg = buf[off + prefix] - 0xb8U;
+            if (insn.length == move_size && avail - off >= move_size + jmp_size &&
+                (!high || buf[off + move_size] == 0x41U) &&
+                buf[off + move_size + (high ? 1U : 0U)] == 0xffU &&
+                buf[off + move_size + (high ? 2U : 1U)] == static_cast<uint8_t>(0xe0U | reg)) {
+              uint64_t immediate = 0U;
+              memcpy(&immediate, buf + off + prefix + 1U, imm_size);
+              tmp.kind = YUKIIHOOK_C_STUB_IMM_BUILD_JUMP;
+              tmp.stub_size = static_cast<uint32_t>(off + move_size + jmp_size);
+              tmp.target_address = reinterpret_cast<void*>(static_cast<uintptr_t>(immediate));
+            }
+          }
+        }
+      }
+    }
+  }
+#endif
   *out_info = tmp;
   return YUKIIHOOK_C_SUCCESS;
-#else
-  return YUKIIHOOK_C_UNSUPPORTED_ARCHITECTURE;
 #endif
 }
 

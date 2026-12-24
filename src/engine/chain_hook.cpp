@@ -9,7 +9,7 @@ namespace yukiihook::detail::engine_internal {
 
 namespace chain_detail {
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
 [[nodiscard]] bool alloc_relay_stub(uintptr_t slot_target_addr, bool thumb_callable,
                                     void** stub_out, bool* pooled_out, bool allow_mprotect_reuse,
                                     bool* indeterminate_out, uint64_t* gen_out,
@@ -95,13 +95,87 @@ namespace chain_detail {
   void* raw = slot.release(pooled_out, gen_out);
   *stub_out = thumb_callable ? reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(raw) | 1U) : raw;
   return true;
+#elif defined(__x86_64__)
+  // The caller owns the aligned pointer cell through every relay activation.
+  // Aligned x86 loads observe atomic pointer stores without touching GPRs,
+  // FLAGS, or the regular/shadow stack. Deferred transactions remain separate.
+  if (thumb_callable || slot_target_addr == 0U || (slot_target_addr & 7U) != 0U ||
+      slot_target_addr > UINTPTR_MAX - sizeof(uintptr_t))
+    return false;
+  constexpr size_t kCodeSize = 11U;
+  auto accept_fn = [slot_target_addr](uintptr_t address) {
+    if (address > UINTPTR_MAX - kCodeSize) return false;
+    const uintptr_t next = address + kCodeSize;
+    return slot_target_addr >= next ? slot_target_addr - next <= uintptr_t{INT32_MAX}
+                                    : next - slot_target_addr <= uintptr_t{INT32_MAX} + 1U;
+  };
+  constexpr uintptr_t kReach = uintptr_t{INT32_MAX} - 64U;
+  const uintptr_t low =
+      slot_target_addr > kReach ? slot_target_addr - kReach : raw_sys::page_size();
+  const uintptr_t high =
+      slot_target_addr <= UINTPTR_MAX - kReach ? slot_target_addr + kReach : UINTPTR_MAX;
+  auto allocate = [&](bool reuse) {
+    return island_pool().alloc_near(low, high, slot_target_addr, PROT_READ | PROT_EXEC, accept_fn,
+                                    reuse, false, false, false, tx_tid);
+  };
+  auto commit = [&](const IslandSlot& slot, bool* indeterminate) {
+    uint8_t code[kCodeSize] = {0xf3U, 0x0fU, 0x1eU, 0xfaU, 0xf2U, 0xffU, 0x25U, 0U, 0U, 0U, 0U};
+    const uintptr_t next = reinterpret_cast<uintptr_t>(slot.get()) + kCodeSize;
+    const uint32_t displacement = static_cast<uint32_t>(slot_target_addr - next);
+    memcpy(code + 7U, &displacement, sizeof(displacement));
+    return island_pool().commit_slot(slot, code, sizeof(code), indeterminate, commit_mode);
+  };
+  IslandSlot slot = allocate(allow_mprotect_reuse);
+  bool commit_indeterminate = false;
+  bool committed = slot && commit(slot, &commit_indeterminate);
+  if (!committed && !commit_indeterminate && slot && !slot.is_fresh_page()) {
+    slot.reset();
+    slot = allocate(false);
+    committed = slot && commit(slot, &commit_indeterminate);
+  }
+  if (!committed) {
+    if (commit_indeterminate) {
+      (void)slot.release();
+      if (indeterminate_out != nullptr) *indeterminate_out = true;
+    }
+    return false;
+  }
+  *stub_out = slot.release(pooled_out, gen_out);
+  return true;
+#elif defined(__i386__)
+  if (thumb_callable || slot_target_addr == 0U ||
+      (slot_target_addr & (alignof(uintptr_t) - 1U)) != 0U)
+    return false;
+  uint8_t code[10] = {0xf3U, 0x0fU, 0x1eU, 0xfbU, 0xffU, 0x25U, 0U, 0U, 0U, 0U};
+  memcpy(code + 6U, &slot_target_addr, sizeof(slot_target_addr));
+  auto accept = [](uintptr_t address) { return (address & 3U) == 0U; };
+  IslandSlot slot =
+      island_pool().alloc_any(PROT_READ | PROT_EXEC, accept, allow_mprotect_reuse, tx_tid);
+  bool uncertain = false;
+  bool committed =
+      slot && island_pool().commit_slot(slot, code, sizeof(code), &uncertain, commit_mode);
+  if (!committed && !uncertain && slot && !slot.is_fresh_page()) {
+    slot.reset();
+    slot = island_pool().alloc_any(PROT_READ | PROT_EXEC, accept, false, tx_tid);
+    committed =
+        slot && island_pool().commit_slot(slot, code, sizeof(code), &uncertain, commit_mode);
+  }
+  if (!committed) {
+    if (uncertain) {
+      (void)slot.release();
+      if (indeterminate_out != nullptr) *indeterminate_out = true;
+    }
+    return false;
+  }
+  *stub_out = slot.release(pooled_out, gen_out);
+  return true;
 #endif
 }
 #endif
 
 void retire_relay_stub(void* stub, bool pooled, bool defer, uint64_t expected_gen) noexcept {
   if (stub == nullptr) return;
-  void* raw = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(stub) & ~uintptr_t{1});
+  void* raw = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(stub) & code_pointer_mask());
   island_pool().retire_slot_expected(raw, pooled, expected_gen, defer);
 }
 
@@ -118,7 +192,7 @@ struct HookChain {
   bool entry_stub_pooled = false;
   bool is_variant_pcs = false;
   bool pending_unmapped_retire = false;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   ProxyRecord* proxy = nullptr;
   ChainActivePin* active_pin = nullptr;
   uint32_t unignorable_listeners = 0U;
@@ -137,17 +211,18 @@ class HookChainManager {
                              bool skip_provider_lease = false,
                              void** pre_publish_chain_pin_out = nullptr,
                              bool is_listener_hub_node = false) noexcept {
-    const bool preserve_tramp_slot =
-        options != nullptr &&
-        options->struct_size >= offsetof(yukiihook_c_install_options, pre_publish_trampoline_slot) +
-                                    sizeof(options->pre_publish_trampoline_slot) &&
-        original_out == options->pre_publish_trampoline_slot;
-    const bool preserve_entry_slot =
-        options != nullptr &&
-        options->struct_size >= offsetof(yukiihook_c_install_options, pre_publish_entry_slot) +
-                                    sizeof(options->pre_publish_entry_slot) &&
-        original_out == options->pre_publish_entry_slot;
-    const bool preserve_orig_slot = preserve_tramp_slot || preserve_entry_slot;
+    bool preserve_orig_slot = false;
+    if (options != nullptr && original_out != nullptr) {
+      uint32_t opt_sz = 0U;
+      raw_sys::raw_copy_bytes(&opt_sz, options, sizeof(opt_sz));
+      if (opt_sz == offsetof(yukiihook_c_install_options, diagnostics) ||
+          opt_sz == sizeof(yukiihook_c_install_options)) {
+        yukiihook_c_install_options local_opts{};
+        raw_sys::raw_copy_bytes(&local_opts, options, opt_sz);
+        preserve_orig_slot = original_out == local_opts.pre_publish_trampoline_slot ||
+                             original_out == local_opts.pre_publish_entry_slot;
+      }
+    }
     if (original_out != nullptr && !preserve_orig_slot) *original_out = nullptr;
     if (node_id_out != nullptr) *node_id_out = 0U;
     if (canonical_target_out != nullptr) *canonical_target_out = nullptr;
@@ -159,11 +234,16 @@ class HookChainManager {
     ParsedOptions parsed{};
     const int32_t opt_rc = parse_install_options(options, &parsed);
     if (opt_rc != YUKIIHOOK_C_SUCCESS) return opt_rc;
+    const int32_t dispatch_rc = prepare_engine_dispatch();
+    if (dispatch_rc != YUKIIHOOK_C_SUCCESS) {
+      set_diag_result(parsed.diagnostics, dispatch_rc, YUKIIHOOK_C_STAGE_VALIDATE);
+      return dispatch_rc;
+    }
     if (parsed.instrument_no_simd) {
       set_diag_result(parsed.diagnostics, YUKIIHOOK_C_INVALID_ARGUMENT, YUKIIHOOK_C_STAGE_VALIDATE);
       return YUKIIHOOK_C_INVALID_ARGUMENT;
     }
-#if !defined(__aarch64__) && !defined(__arm__)
+#if !YUKIIHOOK_ARCH_SUPPORTED
     (void)has_closure;
     (void)user_data;
     (void)skip_provider_lease;
@@ -174,12 +254,24 @@ class HookChainManager {
     return YUKIIHOOK_C_UNSUPPORTED_ARCHITECTURE;
 #else
     handler = reinterpret_cast<void*>(strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(handler)));
+    const uintptr_t raw_target_addr =
+        strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(target)) & code_pointer_mask();
+    if (raw_target_addr != 0U && is_yukiihook_internal_code_range(raw_target_addr, 1U)) {
+      set_diag_result(parsed.diagnostics, YUKIIHOOK_C_INVALID_ARGUMENT, YUKIIHOOK_C_STAGE_VALIDATE);
+      return YUKIIHOOK_C_INVALID_ARGUMENT;
+    }
     if (parsed.follow_thunk) {
       target = resolve_target_thunk(target, parsed.penetrate_foreign_stub);
     } else {
       target = reinterpret_cast<void*>(strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(target)));
     }
     if (parsed.diagnostics != nullptr) parsed.diagnostics->resolved_target = target;
+    const uintptr_t resolved_target_addr =
+        reinterpret_cast<uintptr_t>(target) & code_pointer_mask();
+    if (resolved_target_addr != 0U && is_yukiihook_internal_code_range(resolved_target_addr, 1U)) {
+      set_diag_result(parsed.diagnostics, YUKIIHOOK_C_INVALID_ARGUMENT, YUKIIHOOK_C_STAGE_VALIDATE);
+      return YUKIIHOOK_C_INVALID_ARGUMENT;
+    }
     if (canonical_target_out != nullptr) *canonical_target_out = target;
 
     reclaim_dead_and_empty_thread_segments();
@@ -187,12 +279,18 @@ class HookChainManager {
     drain_retired_locked(false);
 
     const bool single_thread = single_threaded_process();
-    const uintptr_t requested = reinterpret_cast<uintptr_t>(target) & ~uintptr_t{1};
+    const uintptr_t requested = reinterpret_cast<uintptr_t>(target) & code_pointer_mask();
 #if defined(__arm__)
     const bool thumb_callable = (reinterpret_cast<uintptr_t>(target) & 1U) != 0;
     const bool trap_allowed =
         parsed.allow_trap || parsed.force_trap || trap_dispatch::get_global_fallback();
     const size_t min_probe_span = (thumb_callable && trap_allowed) ? 2U : 4U;
+#elif YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+    const bool thumb_callable = false;
+    const bool trap_allowed =
+        parsed.allow_trap || parsed.force_trap || trap_dispatch::get_global_fallback();
+    const bool short_allowed = parsed.allow_elf_gaps || parsed.allow_dead_init_caves;
+    const size_t min_probe_span = (trap_allowed || short_allowed) ? 2U : 5U;
 #else
     const bool thumb_callable = false;
     const size_t min_probe_span = 4U;
@@ -208,10 +306,13 @@ class HookChainManager {
       const uintptr_t existing =
           (c->hook.target != nullptr ? reinterpret_cast<uintptr_t>(c->hook.target)
                                      : reinterpret_cast<uintptr_t>(c->target)) &
-          ~uintptr_t{1};
+          code_pointer_mask();
 #if defined(__arm__)
       const size_t existing_span =
           c->hook.saved_size > c->hook.patched_size ? c->hook.saved_size : c->hook.patched_size;
+#elif YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+      const size_t existing_span =
+          c->hook.copied_size > c->hook.patched_size ? c->hook.copied_size : c->hook.patched_size;
 #else
       const size_t existing_span = c->hook.patched_size;
 #endif
@@ -341,9 +442,8 @@ class HookChainManager {
                                     parsed.pre_publish_trampoline_slot, prev_caller_tramp,
                                     parsed.pre_publish_entry_slot, prev_caller_entry)) {
           if (node->node_proxy_stub != nullptr) {
-            island_pool().release_slot_expected(raw_stub_ptr(node->node_proxy_stub),
-                                                node->node_proxy_stub_pooled,
-                                                node->node_proxy_stub_gen);
+            release_dispatch_stub_after_quiescence(
+                node->node_proxy_stub, node->node_proxy_stub_pooled, node->node_proxy_stub_gen);
           }
           proxy_release(node->node_proxy);
           chain_detail::retire_relay_stub(node->next_stub, node->next_stub_pooled, false,
@@ -483,8 +583,29 @@ class HookChainManager {
     void* orig = nullptr;
     const uintptr_t caller_pc =
         strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
-    const int32_t rc = install_direct_impl(target, chain->entry_stub, false, nullptr, nullptr,
-                                           &local_opts, &chain->hook, &orig, caller_pc, true);
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+    // The private chain is not linked yet. Native source/carrier preparation
+    // may enter the loader, whose constructors can wait for another manager
+    // operation. Target reservation arbitrates competing installs while unlocked.
+    const pid_t install_pid = raw_sys::sys_getpid();
+    ++pending_installs_;
+    mutex_.unlock();
+#endif
+    int32_t rc = install_direct_impl(target, chain->entry_stub, false, nullptr, nullptr,
+                                     &local_opts, &chain->hook, &orig, caller_pc, true);
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+    mutex_.lock();
+    if (raw_sys::sys_getpid() == install_pid) {
+      --pending_installs_;
+    } else {
+      // A backend callback can fork despite rejected prepare_fork admission.
+      // Child sanitization already cleared pending work; do not publish its
+      // handler or decrement the new process's accounting. The failure path
+      // below retains any native owner whose patch/storage may be observable.
+      rc = YUKIIHOOK_C_FORK_CHILD_UNAVAILABLE;
+      set_diag_result(parsed.diagnostics, rc, YUKIIHOOK_C_STAGE_PATCH_BYTES);
+    }
+#endif
     if (rc != YUKIIHOOK_C_SUCCESS) {
       if (pre_publish_chain_pin_out != nullptr) {
         auto* pub_pin = static_cast<ChainActivePin*>(
@@ -493,15 +614,20 @@ class HookChainManager {
         chain_pin_release(pub_pin);
       }
       if (node->node_proxy_stub != nullptr) {
-        island_pool().release_slot_expected(raw_stub_ptr(node->node_proxy_stub),
-                                            node->node_proxy_stub_pooled,
-                                            node->node_proxy_stub_gen);
+        release_dispatch_stub_after_quiescence(node->node_proxy_stub, node->node_proxy_stub_pooled,
+                                               node->node_proxy_stub_gen);
       }
       proxy_release(node->node_proxy);
       chain_detail::retire_relay_stub(node->next_stub, node->next_stub_pooled, false,
                                       node->next_stub_gen);
       arena::free_obj(node);
-      if (chain->hook.phase == detail::HookPhase::Indeterminate && chain->hook.active) {
+      const bool indeterminate_active =
+          chain->hook.phase == detail::HookPhase::Indeterminate && chain->hook.active;
+      bool retains_native_owner = false;
+#if defined(__x86_64__) || defined(__i386__)
+      retains_native_owner = chain->hook.intel_state != nullptr;
+#endif
+      if (indeterminate_active || retains_native_owner) {
         chain->provider_instance_token = chain->hook.provider_instance_token;
         chain->trampoline = chain->hook.original;
         __atomic_store_n(&chain->head_target, chain->trampoline, __ATOMIC_RELEASE);
@@ -509,11 +635,26 @@ class HookChainManager {
           chain->proxy = static_cast<ProxyRecord*>(chain->hook.proxy_record);
           proxy_acquire(chain->proxy);
           chain->proxy->target.store(chain->trampoline, std::memory_order_seq_cst);
-          chain->proxy->bypassed.store(true, std::memory_order_release);
+          chain->proxy->bypassed.store(true, std::memory_order_seq_cst);
         }
-        chain->next = chains_;
-        chains_ = chain;
-        return YUKIIHOOK_C_INDETERMINATE;
+        if (retains_native_owner && chain->hook.restored && !chain->hook.active) {
+          // Restored source bytes do not release the native CFI owner, its
+          // embedded hook address, or published relay storage. Keep those
+          // objects while allowing a new chain to reserve this source again.
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+          const bool same_process = raw_sys::sys_getpid() == install_pid;
+#else
+          const bool same_process = true;
+#endif
+          if (same_process && chain->hook.phase != detail::HookPhase::Released) {
+            abandon_direct(&chain->hook);
+          }
+          park_bypassed_chain_locked(chain);
+        } else {
+          chain->next = chains_;
+          chains_ = chain;
+        }
+        return indeterminate_active ? YUKIIHOOK_C_INDETERMINATE : rc;
       }
       if (chain->hook.extra_active_pin != nullptr) {
         chain_pin_release(static_cast<ChainActivePin*>(chain->hook.extra_active_pin));
@@ -572,7 +713,7 @@ class HookChainManager {
 #endif
   }
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   [[nodiscard]] ChainActivePin* acquire_chain_pin(void* target) noexcept {
     if (target == nullptr) return nullptr;
     target = reinterpret_cast<void*>(strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(target)));
@@ -581,6 +722,37 @@ class HookChainManager {
     if (chain == nullptr || chain->active_pin == nullptr) return nullptr;
     chain_pin_acquire(chain->active_pin);
     return chain->active_pin;
+  }
+#endif
+
+#if YUKIIHOOK_ARCH_SUPPORTED
+  void acquire_node_active_refs(void* target, uint64_t node_id, ProxyRecord** proxy_out,
+                                ChainActivePin** pin_out) noexcept {
+    if (proxy_out != nullptr) *proxy_out = nullptr;
+    if (pin_out != nullptr) *pin_out = nullptr;
+    if (target == nullptr) return;
+    target = reinterpret_cast<void*>(strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(target)));
+    arena::LockGuard<arena::InternalMutex> lock(mutex_);
+    HookChain* chain = find_chain_locked(target);
+    if (chain == nullptr) return;
+    ProxyRecord* chosen_proxy = nullptr;
+    if (node_id != 0U) {
+      for (HookNode* cur = chain->head; cur != nullptr; cur = cur->next) {
+        if (cur->node_id == node_id) {
+          chosen_proxy = cur->node_proxy;
+          break;
+        }
+      }
+    }
+    if (chosen_proxy == nullptr) chosen_proxy = chain->proxy;
+    if (proxy_out != nullptr && chosen_proxy != nullptr) {
+      proxy_acquire(chosen_proxy);
+      *proxy_out = chosen_proxy;
+    }
+    if (pin_out != nullptr && chain->active_pin != nullptr) {
+      chain_pin_acquire(chain->active_pin);
+      *pin_out = chain->active_pin;
+    }
   }
 #endif
 
@@ -684,7 +856,9 @@ class HookChainManager {
         base_mode != YUKIIHOOK_C_UNHOOK_BYPASS_ON_FOREIGN_OVERWRITE)
       return YUKIIHOOK_C_INVALID_ARGUMENT;
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
+    if (wait_callbacks && !can_wait_for_callbacks_on_current_thread())
+      return YUKIIHOOK_C_CONCURRENT_UNSAFE;
     prune_current_thread_unwound_frames();
     ProxyRecord* wait_node_proxy = nullptr;
     ProxyRecord* wait_chain_proxy = nullptr;
@@ -739,7 +913,7 @@ class HookChainManager {
         }
         sync_chain_live_targets_locked(chain);
         redirect_retired_next_target_locked(node, next_fn, next_live);
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
         cancel_queued_tx_chain_node(node->node_id);
         if (node->node_proxy != nullptr) {
           node->node_proxy->target.store(next_fn, std::memory_order_seq_cst);
@@ -770,7 +944,7 @@ class HookChainManager {
       } else {
         void* saved_head = __atomic_load_n(&chain->head_target, __ATOMIC_RELAXED);
         __atomic_store_n(&chain->head_target, chain->trampoline, __ATOMIC_RELEASE);
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
         const bool force_defer_reclaim = (node->node_proxy == nullptr && chain->proxy == nullptr) ||
                                          has_retired_plain_node_referencing_locked(node);
 #else
@@ -781,7 +955,7 @@ class HookChainManager {
           if (rc == YUKIIHOOK_C_INDETERMINATE) {
             chain->head = nullptr;
             redirect_retired_next_target_locked(node, chain->trampoline, nullptr);
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
             cancel_queued_tx_chain_node(node->node_id);
             recompute_chain_subsequent(nullptr, chain->proxy != nullptr);
             if (node->node_proxy != nullptr) {
@@ -818,7 +992,7 @@ class HookChainManager {
           else
             prev_chain->next = chain->next;
           redirect_retired_next_target_locked(node, chain->trampoline, nullptr);
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
           cancel_queued_tx_chain_node(node->node_id);
           if (node->node_proxy != nullptr) {
             node->node_proxy->target.store(chain->trampoline, std::memory_order_seq_cst);
@@ -858,11 +1032,14 @@ class HookChainManager {
       }
     }
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     if (wait_callbacks) {
-      wait_for_proxy_callbacks(wait_node_proxy);
-      wait_for_proxy_callbacks(wait_chain_proxy);
-      wait_for_chain_pin_callbacks(wait_pin);
+      const pid_t start_pid = raw_sys::sys_getpid();
+      if (!wait_for_proxy_callbacks(wait_node_proxy) ||
+          !wait_for_proxy_callbacks(wait_chain_proxy) || !wait_for_chain_pin_callbacks(wait_pin)) {
+        result_rc = (raw_sys::sys_getpid() != start_pid) ? YUKIIHOOK_C_FORK_CHILD_UNAVAILABLE
+                                                         : YUKIIHOOK_C_CONCURRENT_UNSAFE;
+      }
       if (wait_node_proxy == nullptr && wait_chain_proxy == nullptr &&
           (wait_plain_entry_stub != nullptr || wait_plain_next_stub != nullptr) &&
           !single_threaded_process() && active_backend_allows_userspace_quiesce()) {
@@ -886,7 +1063,7 @@ class HookChainManager {
     return result_rc;
   }
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   void set_unignorable_listeners(void* target, uint32_t count) noexcept {
     if (target == nullptr) return;
     target = reinterpret_cast<void*>(strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(target)));
@@ -946,7 +1123,7 @@ class HookChainManager {
         chains_ = chain->next;
       else
         prev_chain->next = chain->next;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
       ProxyRecord* chain_proxy = chain->proxy;
       chain->proxy = nullptr;
       retire_object_locked(chain, nullptr, !sync_reclaim, chain_proxy, true, chain->active_pin);
@@ -983,7 +1160,7 @@ class HookChainManager {
       }
       sync_chain_live_targets_locked(chain);
       redirect_retired_next_target_locked(node, next_fn, next_live);
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
       cancel_queued_tx_chain_node(node->node_id);
       if (node->node_proxy != nullptr) {
         node->node_proxy->target.store(next_fn, std::memory_order_seq_cst);
@@ -997,7 +1174,7 @@ class HookChainManager {
     }
 
     redirect_retired_next_target_locked(node, chain->trampoline, nullptr);
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     cancel_queued_tx_chain_node(node->node_id);
     if (node->node_proxy != nullptr) {
       node->node_proxy->target.store(chain->trampoline, std::memory_order_seq_cst);
@@ -1021,7 +1198,7 @@ class HookChainManager {
             prev_chain->next = chain->next;
           park_bypassed_chain_locked(chain);
         }
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
         recompute_chain_subsequent(nullptr, chain->proxy != nullptr);
         retire_object_locked(nullptr, node, !sync_reclaim, chain->proxy, false, chain->active_pin);
 #else
@@ -1034,7 +1211,7 @@ class HookChainManager {
         chain->head = nullptr;
         sync_chain_live_targets_locked(chain);
         chain->pending_unmapped_retire = true;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
         retire_object_locked(nullptr, node, !sync_reclaim, chain->proxy, false, chain->active_pin);
 #else
         retire_object_locked(nullptr, node, !sync_reclaim);
@@ -1046,7 +1223,7 @@ class HookChainManager {
       chains_ = chain->next;
     else
       prev_chain->next = chain->next;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     ProxyRecord* chain_proxy = chain->proxy;
     chain->proxy = nullptr;
     retire_object_locked(chain, node, !sync_reclaim, chain_proxy, true, chain->active_pin);
@@ -1147,7 +1324,7 @@ class HookChainManager {
   void abandon_node(void* target, uint64_t match_node_id) noexcept {
     if (target == nullptr || match_node_id == 0U) return;
     target = reinterpret_cast<void*>(strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(target)));
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     prune_current_thread_unwound_frames();
 #endif
     reclaim_dead_and_empty_thread_segments();
@@ -1181,7 +1358,7 @@ class HookChainManager {
     }
     sync_chain_live_targets_locked(chain);
     redirect_retired_next_target_locked(node, next_fn, next_live);
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     disarm_abandoned_tx_chain_pre_slots(node->node_id);
     cancel_queued_tx_chain_node(node->node_id);
     if (chain->head == nullptr && chain->hook.phase == detail::HookPhase::Prepared &&
@@ -1257,7 +1434,7 @@ class HookChainManager {
           chains_ = cur->next;
         else
           prev->next = cur->next;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
         ProxyRecord* cproxy = cur->proxy;
         cur->proxy = nullptr;
         retire_object_locked(cur, nullptr, !sync_reclaim, cproxy, true, cur->active_pin);
@@ -1286,12 +1463,15 @@ class HookChainManager {
       park_bypassed_chain_locked(cur);
       return;
     }
-    (void)detach_unmapped_direct(&cur->hook);
+    if (!detach_unmapped_direct(&cur->hook)) {
+      cur->pending_unmapped_retire = true;
+      return;
+    }
     if (prev == nullptr)
       chains_ = cur->next;
     else
       prev->next = cur->next;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     ProxyRecord* cproxy = cur->proxy;
     cur->proxy = nullptr;
     retire_object_locked(cur, nullptr, !sync_reclaim, cproxy, true, cur->active_pin);
@@ -1309,7 +1489,7 @@ class HookChainManager {
     HookChain* cur = chains_;
     while (cur != nullptr) {
       HookChain* next = cur->next;
-      const uintptr_t addr = reinterpret_cast<uintptr_t>(cur->target) & ~uintptr_t{1};
+      const uintptr_t addr = reinterpret_cast<uintptr_t>(cur->target) & code_pointer_mask();
       const uint64_t tok = cur->hook.provider_instance_token != 0U
                                ? cur->hook.provider_instance_token
                                : cur->provider_instance_token;
@@ -1324,7 +1504,7 @@ class HookChainManager {
             chains_ = next;
           else
             prev->next = next;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
           ProxyRecord* cproxy = cur->proxy;
           cur->proxy = nullptr;
           retire_object_locked(cur, nullptr, !sync_reclaim, cproxy, true, cur->active_pin);
@@ -1342,22 +1522,35 @@ class HookChainManager {
     HookChain* bcur = bypassed_chains_;
     while (bcur != nullptr) {
       HookChain* bnext = bcur->next;
-      const uintptr_t addr = reinterpret_cast<uintptr_t>(bcur->target) & ~uintptr_t{1};
+      const uintptr_t addr = reinterpret_cast<uintptr_t>(bcur->target) & code_pointer_mask();
       const bool in_img =
           (instance_token != 0U && bcur->provider_instance_token == instance_token) ||
           (start < end && addr >= start && addr < end);
       if (in_img) {
-        if (bprev == nullptr)
-          bypassed_chains_ = bnext;
-        else
-          bprev->next = bnext;
-#if defined(__aarch64__) || defined(__arm__)
-        ProxyRecord* cproxy = bcur->proxy;
-        bcur->proxy = nullptr;
-        retire_object_locked(bcur, nullptr, !sync_reclaim, cproxy, true, bcur->active_pin);
+        if (!detach_unmapped_direct(&bcur->hook)) {
+          bcur->pending_unmapped_retire = true;
+          bprev = bcur;
+        } else {
+          if (bcur->hook.phase != detail::HookPhase::Released) {
+            abandon_direct(&bcur->hook);
+          }
+          if (bcur->hook.phase != detail::HookPhase::Released) {
+            bcur->pending_unmapped_retire = true;
+            bprev = bcur;
+          } else {
+            if (bprev == nullptr)
+              bypassed_chains_ = bnext;
+            else
+              bprev->next = bnext;
+#if YUKIIHOOK_ARCH_SUPPORTED
+            ProxyRecord* cproxy = bcur->proxy;
+            bcur->proxy = nullptr;
+            retire_object_locked(bcur, nullptr, !sync_reclaim, cproxy, true, bcur->active_pin);
 #else
-        retire_object_locked(bcur, nullptr, !sync_reclaim);
+            retire_object_locked(bcur, nullptr, !sync_reclaim);
 #endif
+          }
+        }
       } else {
         bprev = bcur;
       }
@@ -1372,16 +1565,16 @@ class HookChainManager {
 
   [[nodiscard]] bool has_active_calls_in_range(uint64_t instance_token, uintptr_t start,
                                                uintptr_t end) noexcept {
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     arena::LockGuard<arena::InternalMutex> lock(mutex_);
     auto proxy_in_range_and_busy = [&](const ProxyRecord* p) noexcept -> bool {
       if (p == nullptr || p->active_calls.load(std::memory_order_acquire) == 0U) return false;
-      const uintptr_t paddr = p->target_address & ~uintptr_t{1};
+      const uintptr_t paddr = p->target_address & code_pointer_mask();
       return (instance_token != 0U && p->instance_token == instance_token) ||
              (start < end && paddr >= start && paddr < end);
     };
     for (const HookChain* c = chains_; c != nullptr; c = c->next) {
-      const uintptr_t addr = reinterpret_cast<uintptr_t>(c->target) & ~uintptr_t{1};
+      const uintptr_t addr = reinterpret_cast<uintptr_t>(c->target) & code_pointer_mask();
       const bool in_img =
           (instance_token != 0U && c->hook.provider_instance_token == instance_token) ||
           (start < end && addr >= start && addr < end);
@@ -1401,7 +1594,7 @@ class HookChainManager {
       }
     }
     for (const HookChain* c = bypassed_chains_; c != nullptr; c = c->next) {
-      const uintptr_t addr = reinterpret_cast<uintptr_t>(c->target) & ~uintptr_t{1};
+      const uintptr_t addr = reinterpret_cast<uintptr_t>(c->target) & code_pointer_mask();
       const bool in_img = (instance_token != 0U && c->provider_instance_token == instance_token) ||
                           (start < end && addr >= start && addr < end);
       if (!in_img) continue;
@@ -1418,7 +1611,8 @@ class HookChainManager {
       if (item.node != nullptr && proxy_in_range_and_busy(item.node->node_proxy)) return true;
       if (item.chain != nullptr && item.active_pin != nullptr &&
           item.active_pin->active_calls.load(std::memory_order_acquire) != 0U) {
-        const uintptr_t addr = reinterpret_cast<uintptr_t>(item.chain->target) & ~uintptr_t{1};
+        const uintptr_t addr =
+            reinterpret_cast<uintptr_t>(item.chain->target) & code_pointer_mask();
         if ((instance_token != 0U && item.chain->hook.provider_instance_token == instance_token) ||
             (start < end && addr >= start && addr < end)) {
           return true;
@@ -1446,26 +1640,26 @@ class HookChainManager {
     reclaim_dead_and_empty_thread_segments();
     arena::LockGuard<arena::InternalMutex> lock(mutex_);
     drain_retired_locked(false);
-    return draining_in_progress_ == 0U && chains_ == nullptr && retired_count_ == 0U &&
-           overflow_head_ == nullptr;
+    return pending_installs_ == 0U && draining_in_progress_ == 0U && chains_ == nullptr &&
+           retired_count_ == 0U && overflow_head_ == nullptr;
   }
 
   [[nodiscard]] bool has_any_chains() noexcept {
     arena::LockGuard<arena::InternalMutex> lock(mutex_);
-    return chains_ != nullptr || bypassed_chains_ != nullptr;
+    return pending_installs_ != 0U || chains_ != nullptr || bypassed_chains_ != nullptr;
   }
 
   [[nodiscard]] bool strictly_empty() noexcept {
     arena::LockGuard<arena::InternalMutex> lock(mutex_);
-    return draining_in_progress_ == 0U && chains_ == nullptr && bypassed_chains_ == nullptr &&
-           retired_count_ == 0U && overflow_head_ == nullptr;
+    return pending_installs_ == 0U && draining_in_progress_ == 0U && chains_ == nullptr &&
+           bypassed_chains_ == nullptr && retired_count_ == 0U && overflow_head_ == nullptr;
   }
 
  private:
   struct RetiredObject {
     HookChain* chain = nullptr;
     HookNode* node = nullptr;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     ProxyRecord* proxy = nullptr;
     ChainActivePin* active_pin = nullptr;
 #endif
@@ -1492,7 +1686,7 @@ class HookChainManager {
     // Phase 1: Clear is_chain_subsequent on newly promoted heads and set it on newly appended
     // non-head nodes before publishing next_target / head_target. Defer setting it on the
     // previous live head until after head_target flips away from it.
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     {
       bool seen_proxy = chain->proxy != nullptr;
       for (HookNode* cur = chain->head; cur != nullptr; cur = cur->next) {
@@ -1513,10 +1707,10 @@ class HookChainManager {
     for (HookNode* cur = chain->head; cur != nullptr; cur = cur->next) ++count;
     HookNode* inline_nodes[64]{};
     HookNode** nodes = inline_nodes;
-    HookNode** heap_nodes = nullptr;
+    void* heap_nodes = nullptr;
     if (count > 64U) {
-      heap_nodes = static_cast<HookNode**>(arena::alloc_bytes(count * sizeof(HookNode*)));
-      if (heap_nodes != nullptr) nodes = heap_nodes;
+      heap_nodes = arena::alloc_bytes(count * sizeof(HookNode*));
+      if (heap_nodes != nullptr) nodes = static_cast<HookNode**>(heap_nodes);
     }
     if (count <= 64U || heap_nodes != nullptr) {
       size_t idx = 0U;
@@ -1556,7 +1750,7 @@ class HookChainManager {
 
     // Phase 3: Now that head_target points to live_head, mark any displaced previous head as
     // subsequent.
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     {
       bool seen_proxy = chain->proxy != nullptr;
       for (HookNode* cur = chain->head; cur != nullptr; cur = cur->next) {
@@ -1575,7 +1769,7 @@ class HookChainManager {
     if (chain == nullptr) return;
     chain->head = nullptr;
     arena::mark_bypassed_pinned(chain);
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     if (chain->active_pin != nullptr) arena::mark_bypassed_pinned(chain->active_pin);
     if (chain->proxy != nullptr) arena::mark_bypassed_pinned(chain->proxy);
     if (chain->entry_stub != nullptr) {
@@ -1589,11 +1783,17 @@ class HookChainManager {
 
   static void destroy_objects(HookChain* chain, HookNode* node, bool defer) noexcept {
     if (node != nullptr) {
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
       if (node->node_proxy_stub != nullptr) {
-        island_pool().retire_slot_expected(raw_stub_ptr(node->node_proxy_stub),
-                                           node->node_proxy_stub_pooled, node->node_proxy_stub_gen,
-                                           defer);
+        if (is_static_dispatch_stub(node->node_proxy_stub)) {
+          // The caller must retire all entry users and metadata/CFI readers.
+          release_dispatch_stub_after_quiescence(
+              node->node_proxy_stub, node->node_proxy_stub_pooled, node->node_proxy_stub_gen);
+        } else {
+          island_pool().retire_slot_expected(raw_stub_ptr(node->node_proxy_stub),
+                                             node->node_proxy_stub_pooled,
+                                             node->node_proxy_stub_gen, defer);
+        }
       }
       proxy_release(node->node_proxy);
 #endif
@@ -1602,7 +1802,7 @@ class HookChainManager {
       arena::free_obj(node);
     }
     if (chain != nullptr) {
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
       chain_pin_release(chain->active_pin);
       chain->active_pin = nullptr;
 #endif
@@ -1615,7 +1815,7 @@ class HookChainManager {
   [[nodiscard]] bool has_retired_plain_node_referencing_locked(
       const HookNode* removed_node) const noexcept {
     if (removed_node == nullptr) return false;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     auto matches = [&](const HookNode* n) noexcept -> bool {
       return n != nullptr && n->node_proxy == nullptr && n->live_next_node == removed_node;
     };
@@ -1640,11 +1840,11 @@ class HookChainManager {
       if (n->live_next_node == removed_node) {
         n->live_next_node = new_next_node;
         __atomic_store_n(&n->next_target, new_target, __ATOMIC_RELEASE);
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
         if (n->node_proxy != nullptr && old_target != nullptr &&
             n->node_proxy->target.load(std::memory_order_acquire) == old_target) {
           n->node_proxy->target.store(new_target, std::memory_order_seq_cst);
-          n->node_proxy->bypassed.store(true, std::memory_order_release);
+          n->node_proxy->bypassed.store(true, std::memory_order_seq_cst);
         }
 #endif
       }
@@ -1673,7 +1873,7 @@ class HookChainManager {
     chunk->items[chunk->count++] = obj;
   }
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   void retire_object_locked(HookChain* chain, HookNode* node, bool defer, ProxyRecord* proxy,
                             bool take_proxy_ref, ChainActivePin* active_pin) noexcept {
     if (node != nullptr && node->node_proxy == nullptr && proxy == nullptr) {
@@ -1716,15 +1916,16 @@ class HookChainManager {
     const uint64_t grace = manual_only ? UINT64_MAX : alloc_detail::current_reclaim_grace_ns();
     if (!never_reclaim) {
       if (node != nullptr && node->next_stub != nullptr) {
-        void* raw =
-            reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(node->next_stub) & ~uintptr_t{1});
+        void* raw = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(node->next_stub) &
+                                            code_pointer_mask());
         island_pool().retire_slot_expected(raw, node->next_stub_pooled, node->next_stub_gen, true,
                                            grace);
         node->next_stub = nullptr;
         node->next_stub_gen = 0U;
         node->next_stub_pooled = false;
       }
-      if (node != nullptr && node->node_proxy_stub != nullptr) {
+      if (node != nullptr && node->node_proxy_stub != nullptr &&
+          !is_static_dispatch_stub(node->node_proxy_stub)) {
         island_pool().retire_slot_expected(raw_stub_ptr(node->node_proxy_stub),
                                            node->node_proxy_stub_pooled, node->node_proxy_stub_gen,
                                            true, grace);
@@ -1733,8 +1934,8 @@ class HookChainManager {
         node->node_proxy_stub_pooled = false;
       }
       if (chain != nullptr && chain->entry_stub != nullptr) {
-        void* raw =
-            reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(chain->entry_stub) & ~uintptr_t{1});
+        void* raw = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(chain->entry_stub) &
+                                            code_pointer_mask());
         island_pool().retire_slot_expected(raw, chain->entry_stub_pooled, chain->entry_stub_gen,
                                            true, grace);
         chain->entry_stub = nullptr;
@@ -1764,7 +1965,7 @@ class HookChainManager {
                                              bool force) noexcept {
     const bool time_ok = force || (item.ready_ns != UINT64_MAX && now >= item.ready_ns);
     if (!time_ok) return false;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     const bool chain_done =
         item.proxy == nullptr || item.proxy->active_calls.load(std::memory_order_seq_cst) == 0U;
     const bool node_done =
@@ -1779,7 +1980,7 @@ class HookChainManager {
   }
 
   static void destroy_retired_item(const RetiredObject& item) noexcept {
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     destroy_objects(item.chain, item.node, false);
     if (item.proxy != nullptr) proxy_release(item.proxy);
     if (item.active_pin != nullptr) chain_pin_release(item.active_pin);
@@ -1789,11 +1990,13 @@ class HookChainManager {
 #endif
   }
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   static bool collect_retired_guards(const RetiredObject& item, quiesce_detail::GuardRange* ranges,
                                      size_t* range_count, size_t range_cap,
                                      bool* need_proxy) noexcept {
-    if (item.proxy != nullptr || (item.node != nullptr && item.node->node_proxy != nullptr)) {
+    if (item.proxy != nullptr ||
+        (item.node != nullptr && (item.node->node_proxy != nullptr ||
+                                  is_static_dispatch_stub(item.node->node_proxy_stub)))) {
       *need_proxy = true;
     }
     if (item.chain != nullptr &&
@@ -1855,10 +2058,16 @@ class HookChainManager {
     }
     if (retired_count_ == 0U && overflow_head_ == nullptr) return;
     const uint64_t now = force ? UINT64_MAX : alloc_detail::monotonic_ns();
-#if defined(__aarch64__) || defined(__arm__)
-    const bool need_mt_quiesce = !single_threaded_process() &&
-                                 !detail::is_thread_batch_quiesced() &&
-                                 detail::active_backend_allows_userspace_quiesce();
+#if YUKIIHOOK_ARCH_SUPPORTED
+    const bool allow_mt_quiesce = !single_threaded_process() && !detail::is_thread_batch_quiesced();
+    const bool backend_quiesces_all = detail::active_backend_allows_userspace_quiesce();
+    auto batch_has_static_stub = [](const RetiredObject* items, size_t n) noexcept -> bool {
+      for (size_t i = 0U; i != n; ++i) {
+        if (items[i].node != nullptr && is_static_dispatch_stub(items[i].node->node_proxy_stub))
+          return true;
+      }
+      return false;
+    };
 #endif
     for (;;) {
       constexpr size_t kBatchCap = 16U;
@@ -1906,8 +2115,8 @@ class HookChainManager {
 
       if (batch_count == 0U) break;
       bool deferred_peer_busy = false;
-#if defined(__aarch64__) || defined(__arm__)
-      if (need_mt_quiesce) {
+#if YUKIIHOOK_ARCH_SUPPORTED
+      if (allow_mt_quiesce && (backend_quiesces_all || batch_has_static_stub(batch, batch_count))) {
         if (!verify_peer_guards_locked(batch, batch_count)) {
           deferred_peer_busy = true;
           size_t safe_count = 0U;
@@ -1915,7 +2124,8 @@ class HookChainManager {
             push_retired_locked(batch[0]);
           } else {
             for (size_t i = 0U; i != batch_count; ++i) {
-              if (verify_peer_guards_locked(&batch[i], 1U)) {
+              if ((!backend_quiesces_all && !batch_has_static_stub(&batch[i], 1U)) ||
+                  verify_peer_guards_locked(&batch[i], 1U)) {
                 batch[safe_count++] = batch[i];
               } else {
                 push_retired_locked(batch[i]);
@@ -1941,46 +2151,33 @@ class HookChainManager {
  public:
   void sanitize_after_fork_child() noexcept {
     mutex_.reset_after_fork();
+    pending_installs_ = 0U;
     draining_in_progress_ = 0U;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
     for (HookChain* c = chains_; c != nullptr; c = c->next) {
-      if (c->proxy != nullptr) c->proxy->active_calls.store(0U, std::memory_order_relaxed);
-      if (c->active_pin != nullptr) {
-        c->active_pin->active_calls.store(0U, std::memory_order_relaxed);
-      }
+      reset_proxy_fork_counts(c->proxy);
+      reset_chain_pin_fork_counts(c->active_pin);
       for (HookNode* n = c->head; n != nullptr; n = n->next) {
-        if (n->node_proxy != nullptr) {
-          n->node_proxy->active_calls.store(0U, std::memory_order_relaxed);
-        }
+        reset_proxy_fork_counts(n->node_proxy);
       }
     }
     for (HookChain* c = bypassed_chains_; c != nullptr; c = c->next) {
-      if (c->proxy != nullptr) c->proxy->active_calls.store(0U, std::memory_order_relaxed);
-      if (c->active_pin != nullptr) {
-        c->active_pin->active_calls.store(0U, std::memory_order_relaxed);
-      }
+      reset_proxy_fork_counts(c->proxy);
+      reset_chain_pin_fork_counts(c->active_pin);
     }
     for (size_t i = 0U; i != retired_count_; ++i) {
-      if (retired_[i].proxy != nullptr) {
-        retired_[i].proxy->active_calls.store(0U, std::memory_order_relaxed);
-      }
-      if (retired_[i].active_pin != nullptr) {
-        retired_[i].active_pin->active_calls.store(0U, std::memory_order_relaxed);
-      }
-      if (retired_[i].node != nullptr && retired_[i].node->node_proxy != nullptr) {
-        retired_[i].node->node_proxy->active_calls.store(0U, std::memory_order_relaxed);
+      reset_proxy_fork_counts(retired_[i].proxy);
+      reset_chain_pin_fork_counts(retired_[i].active_pin);
+      if (retired_[i].node != nullptr) {
+        reset_proxy_fork_counts(retired_[i].node->node_proxy);
       }
     }
     for (OverflowChunk* oc = overflow_head_; oc != nullptr; oc = oc->next) {
       for (size_t i = 0U; i != oc->count; ++i) {
-        if (oc->items[i].proxy != nullptr) {
-          oc->items[i].proxy->active_calls.store(0U, std::memory_order_relaxed);
-        }
-        if (oc->items[i].active_pin != nullptr) {
-          oc->items[i].active_pin->active_calls.store(0U, std::memory_order_relaxed);
-        }
-        if (oc->items[i].node != nullptr && oc->items[i].node->node_proxy != nullptr) {
-          oc->items[i].node->node_proxy->active_calls.store(0U, std::memory_order_relaxed);
+        reset_proxy_fork_counts(oc->items[i].proxy);
+        reset_chain_pin_fork_counts(oc->items[i].active_pin);
+        if (oc->items[i].node != nullptr) {
+          reset_proxy_fork_counts(oc->items[i].node->node_proxy);
         }
       }
     }
@@ -1989,6 +2186,7 @@ class HookChainManager {
 
  private:
   arena::InternalMutex mutex_{};
+  size_t pending_installs_ = 0U;
   HookChain* chains_ = nullptr;
   HookChain* bypassed_chains_ = nullptr;
 #if YUKIIHOOK_ARCH_SUPPORTED
@@ -2072,7 +2270,7 @@ bool chain_manager_detach_if_staged_in_tx(void* target, void* handler) noexcept 
   return chain_manager().detach_if_staged_in_tx(target, handler);
 }
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
 void chain_manager_set_unignorable_listeners(void* target, uint32_t count) noexcept {
   chain_manager().set_unignorable_listeners(target, count);
 }
@@ -2096,7 +2294,7 @@ inline void finalize_chain_node_handle(InlineChainNodeHandle* handle, int32_t rc
   handle->target = canonical != nullptr ? canonical : target;
   handle->node_id = nid;
   yukiihook_c_chain_node* opaque = to_opaque_chain_node(handle);
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   if (current_thread_in_transaction()) {
     bind_tx_chain_handle(nid, opaque);
   }
@@ -2143,17 +2341,18 @@ int32_t chain_hook_closure_install(void* target, void* replacement, void* user_d
   if (caller_pc == 0U) {
     caller_pc = strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
   }
-  const bool preserve_tramp_slot =
-      options != nullptr &&
-      options->struct_size >= offsetof(yukiihook_c_install_options, pre_publish_trampoline_slot) +
-                                  sizeof(options->pre_publish_trampoline_slot) &&
-      out_original == options->pre_publish_trampoline_slot;
-  const bool preserve_entry_slot =
-      options != nullptr &&
-      options->struct_size >= offsetof(yukiihook_c_install_options, pre_publish_entry_slot) +
-                                  sizeof(options->pre_publish_entry_slot) &&
-      out_original == options->pre_publish_entry_slot;
-  const bool preserve_orig_slot = preserve_tramp_slot || preserve_entry_slot;
+  bool preserve_orig_slot = false;
+  if (options != nullptr && out_original != nullptr) {
+    uint32_t opt_sz = 0U;
+    raw_sys::raw_copy_bytes(&opt_sz, options, sizeof(opt_sz));
+    if (opt_sz == offsetof(yukiihook_c_install_options, diagnostics) ||
+        opt_sz == sizeof(yukiihook_c_install_options)) {
+      yukiihook_c_install_options local_opts{};
+      raw_sys::raw_copy_bytes(&local_opts, options, opt_sz);
+      preserve_orig_slot = out_original == local_opts.pre_publish_trampoline_slot ||
+                           out_original == local_opts.pre_publish_entry_slot;
+    }
+  }
   if (out_original != nullptr && !preserve_orig_slot) *out_original = nullptr;
   if (out_node != nullptr) *out_node = nullptr;
   if (target == nullptr || replacement == nullptr || out_node == nullptr) {
@@ -2215,6 +2414,13 @@ int32_t chain_hook_uninstall_node(yukiihook_c_chain_node* node, uint32_t unhook_
         base_mode != YUKIIHOOK_C_UNHOOK_BYPASS_ON_FOREIGN_OVERWRITE) {
       return YUKIIHOOK_C_INVALID_ARGUMENT;
     }
+#if YUKIIHOOK_ARCH_SUPPORTED
+    if (wait_callbacks && !can_wait_for_callbacks_on_current_thread()) {
+      return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+    }
+#else
+    (void)wait_callbacks;
+#endif
     inline_chain_node_release(h);
     return YUKIIHOOK_C_SUCCESS;
   }
@@ -2263,6 +2469,24 @@ bool chain_node_is_tx_indeterminate(const yukiihook_c_chain_node* node) noexcept
   if (node == nullptr || is_slot_chain_node_token(node)) return false;
   return as_inline_chain_node(node)->tx_indeterminate.load(std::memory_order_acquire);
 }
+
+namespace engine_internal {
+void chain_node_acquire_active_refs(const yukiihook_c_chain_node* node, ProxyRecord** proxy_out,
+                                    ChainActivePin** pin_out) noexcept {
+  if (proxy_out != nullptr) *proxy_out = nullptr;
+  if (pin_out != nullptr) *pin_out = nullptr;
+#if YUKIIHOOK_ARCH_SUPPORTED
+  if (node == nullptr || is_slot_chain_node_token(node)) return;
+  const InlineChainNodeHandle* h = as_inline_chain_node(node);
+  if (h->rolled_back.load(std::memory_order_acquire) || h->target == nullptr || h->node_id == 0U) {
+    return;
+  }
+  chain_manager().acquire_node_active_refs(h->target, h->node_id, proxy_out, pin_out);
+#else
+  (void)node;
+#endif
+}
+}  // namespace engine_internal
 
 }  // namespace yukiihook::detail
 

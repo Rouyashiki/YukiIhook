@@ -54,6 +54,13 @@ namespace yukiihook::detail {
 }
 
 [[nodiscard]] inline bool symbol_monitor_active_on_current_thread() noexcept { return false; }
+inline void symbol_monitor_bypass_enter() noexcept {}
+inline void symbol_monitor_bypass_leave() noexcept {}
+[[nodiscard]] inline bool symbol_native_operation_allowed_on_current_thread() noexcept {
+  return false;
+}
+[[nodiscard]] inline void* symbol_native_pin_begin(uintptr_t) noexcept { return nullptr; }
+inline void symbol_native_pin_end(void*) noexcept {}
 
 [[nodiscard]] inline int32_t symbol_hook_uninstall(yukiihook_c_symbol_hook*, uint32_t,
                                                    uintptr_t = 0U) noexcept {
@@ -64,6 +71,7 @@ inline void symbol_hook_abandon(yukiihook_c_symbol_hook*) noexcept {}
 inline void enqueue_deferred_abandon_symbol_hook(yukiihook_c_symbol_hook*) noexcept {}
 [[nodiscard]] inline bool has_deferred_abandon_symbol_hooks() noexcept { return false; }
 inline void drain_deferred_abandon_symbol_hooks() noexcept {}
+inline void drain_symbol_orig_relays(bool) noexcept {}
 
 [[nodiscard]] inline int32_t symbol_hook_status_query(const yukiihook_c_symbol_hook*,
                                                       yukiihook_c_symbol_hook_status*) noexcept {
@@ -127,6 +135,16 @@ inline void linker_monitor_shutdown() noexcept {}
                                         uintptr_t caller_pc = 0U) noexcept;
 
 [[nodiscard]] bool symbol_monitor_active_on_current_thread() noexcept;
+void symbol_monitor_bypass_enter() noexcept;
+void symbol_monitor_bypass_leave() noexcept;
+[[nodiscard]] bool symbol_native_operation_allowed_on_current_thread() noexcept;
+[[nodiscard]] void* symbol_native_pin_begin(uintptr_t address) noexcept;
+void symbol_native_pin_end(void* token) noexcept;
+
+// Release one loader reference owned by a native source Lease after its code
+// and unwind readers are quiescent. Only this exact close bypasses the user
+// preclose restore/drain protocol; nested user closes keep that protocol.
+[[nodiscard]] int symbol_native_source_pin_close(void* handle) noexcept;
 
 [[nodiscard]] int32_t symbol_hook_uninstall(yukiihook_c_symbol_hook* handle, uint32_t unhook_mode,
                                             uintptr_t caller_pc = 0U) noexcept;
@@ -135,6 +153,7 @@ void symbol_hook_abandon(yukiihook_c_symbol_hook* handle) noexcept;
 void enqueue_deferred_abandon_symbol_hook(yukiihook_c_symbol_hook* handle) noexcept;
 [[nodiscard]] bool has_deferred_abandon_symbol_hooks() noexcept;
 void drain_deferred_abandon_symbol_hooks() noexcept;
+void drain_symbol_orig_relays(bool force) noexcept;
 
 [[nodiscard]] int32_t symbol_hook_status_query(const yukiihook_c_symbol_hook* handle,
                                                yukiihook_c_symbol_hook_status* out_status) noexcept;

@@ -20,29 +20,6 @@ if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android)$")
     message(FATAL_ERROR "YukiIhook targets Linux and Android only")
 endif()
 
-include(CheckCXXSourceCompiles)
-include(CheckCXXCompilerFlag)
-
-if(NOT DEFINED YUKIIHOOK_TARGET_IS_ARM64)
-    set(_yh_saved_try_compile_type "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
-    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
-    check_cxx_source_compiles("
-#if !defined(__aarch64__)
-#error not arm64
-#endif
-int yukiihook_arm64_probe(void) { return 0; }
-" YUKIIHOOK_TARGET_IS_ARM64)
-    set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_yh_saved_try_compile_type}")
-    unset(_yh_saved_try_compile_type)
-endif()
-if(YUKIIHOOK_TARGET_IS_ARM64 AND NOT DEFINED YUKIIHOOK_HAS_BRANCH_PROTECTION)
-    set(_yh_saved_try_compile_type "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
-    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
-    check_cxx_compiler_flag("-mbranch-protection=standard" YUKIIHOOK_HAS_BRANCH_PROTECTION)
-    set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_yh_saved_try_compile_type}")
-    unset(_yh_saved_try_compile_type)
-endif()
-
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(YUKIIHOOK_WERROR "Treat compiler warnings as errors" ${PROJECT_IS_TOP_LEVEL})
 set(YUKIIHOOK_COMPILE_OPTIONS -Wall -Wextra -Wpedantic)
@@ -57,7 +34,7 @@ endif()
 option(YUKIIHOOK_LTO "Enable Full LTO for YukiIhook Release builds" OFF)
 
 if(ANDROID)
-    set(_yukiihook_abis arm64-v8a armeabi-v7a)
+    set(_yukiihook_abis arm64-v8a armeabi-v7a x86_64 x86)
     set(_yukiihook_abi "${ANDROID_ABI}")
     if(_yukiihook_abi STREQUAL "" AND DEFINED CMAKE_ANDROID_ARCH_ABI)
         set(_yukiihook_abi "${CMAKE_ANDROID_ARCH_ABI}")

@@ -287,7 +287,7 @@ void check_dynsym([[maybe_unused]] const char* file) {
     if (i == kCount) break;
     image.hash[4 + i] = i + 2;
     assert(offset + kLengths[i] + 1 + sizeof("bad") <= sizeof(image.strings));
-    std::memset(image.strings + offset, 'a' + i, kLengths[i]);
+    std::memset(image.strings + offset, static_cast<int>('a' + i), kLengths[i]);
     if (i == 1) image.strings[offset + 1] = '.';
     offset += kLengths[i] + 1;
   }

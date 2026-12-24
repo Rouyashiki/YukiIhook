@@ -129,6 +129,8 @@ struct FileIdentity {
 
 struct alignas(16) CacheBlob {
   std::atomic<uint32_t> refs{1U};
+  // Older Android kernels retain the userspace pointer for the lifetime of the mapping.
+  char vma_name[32]{};
   size_t map_bytes = 0;
   uint64_t generation = 0;
   FileIdentity key{};

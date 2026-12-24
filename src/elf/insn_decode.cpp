@@ -5,10 +5,12 @@
 
 #if YUKIIHOOK_ENABLE_PATTERN_SCAN
 
+#include <algorithm>
 #include <cstring>
 
 #include "arch/arm32.hpp"
 #include "arch/arm64.hpp"
+#include "arch/x86.hpp"
 #include "internal/bounds.hpp"
 #include "internal/patch_backend.hpp"
 #include "internal/raw_sys.hpp"
@@ -321,6 +323,159 @@ bool decode_arm32_bytes(const uint8_t* code, size_t len, uint32_t pc, bool thumb
   }
 }
 
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+#if YUKIIHOOK_ARCH_X86
+// Recognize a compiler get-PC thunk followed by ADD and a disp32 memory
+// reference. An incomplete or different sequence remains an ordinary CALL.
+static bool decode_x86_pic_reference(uintptr_t addr, const uint8_t* first,
+                                     const arch::x86::DecodedInsn& call,
+                                     yukiihook_c_insn_target_info& info,
+                                     bool& is_ptr_load) noexcept {
+  if (call.length != 5U || first[0] != 0xe8U || call.reference != arch::x86::Reference::kCall ||
+      addr > UINTPTR_MAX - 7U)
+    return false;
+  uintptr_t thunk_addr = static_cast<uintptr_t>(call.target);
+  uint8_t thunk[8]{};
+  if (!detail::read_executable_bytes(thunk_addr, thunk, 4U)) return false;
+  if (thunk[0] == 0xf3U && thunk[1] == 0x0fU && thunk[2] == 0x1eU && thunk[3] == 0xfbU) {
+    if (thunk_addr > UINTPTR_MAX - 4U) return false;
+    thunk_addr += 4U;
+    if (!detail::read_executable_bytes(thunk_addr, thunk, 4U)) return false;
+  }
+  const uint8_t reg = (thunk[1] >> 3U) & 7U;
+  const uint8_t mod = thunk[1] >> 6U;
+  if (thunk[0] != 0x8bU || (thunk[1] & 7U) != 4U || mod == 3U || thunk[2] != 0x24U || reg == 4U)
+    return false;
+  const size_t displacement_size = mod == 0U ? 0U : (mod == 1U ? 1U : 4U);
+  if (displacement_size != 0U &&
+      (thunk_addr > UINTPTR_MAX - (4U + displacement_size) ||
+       !detail::read_executable_bytes(thunk_addr + 4U, thunk + 4U, displacement_size)))
+    return false;
+  for (size_t i = 0U; i < displacement_size; ++i) {
+    if (thunk[3U + i] != 0U) return false;
+  }
+  if (thunk[3U + displacement_size] != 0xc3U) return false;
+
+  uint8_t add[6]{};
+  if (!detail::read_executable_bytes(addr + 5U, add, 2U)) return false;
+  const bool eax_imm32 = add[0] == 0x05U && reg == 0U;
+  if (!eax_imm32 && ((add[0] != 0x81U && add[0] != 0x83U) || add[1] != (0xc0U | reg))) return false;
+  const size_t add_size = eax_imm32 ? 5U : (add[0] == 0x81U ? 6U : 3U);
+  if (addr > UINTPTR_MAX - (5U + add_size + 6U) ||
+      !detail::read_executable_bytes(addr + 7U, add + 2U, add_size - 2U))
+    return false;
+  uint32_t adjustment = 0U;
+  if (add_size != 3U) {
+    std::memcpy(&adjustment, add + (eax_imm32 ? 1U : 2U), sizeof(adjustment));
+  } else {
+    adjustment = add[2] | ((add[2] & 0x80U) != 0U ? 0xffffff00U : 0U);
+  }
+  uint8_t memory[6]{};
+  if (!detail::read_executable_bytes(addr + 5U + add_size, memory, sizeof(memory)) ||
+      (memory[0] != 0x8bU && memory[0] != 0x8dU) ||
+      (memory[1] & 0xc7U) != static_cast<uint8_t>(0x80U | reg))
+    return false;
+  uint32_t displacement = 0U;
+  std::memcpy(&displacement, memory + 2U, sizeof(displacement));
+  const uint32_t target = static_cast<uint32_t>(addr) + 5U + adjustment + displacement;
+  info.arch = YUKIIHOOK_C_ARCH_X86;
+  info.ref_kind = memory[0] == 0x8dU ? YUKIIHOOK_C_INSN_REF_CODE_OR_DATA_ADDR
+                                     : YUKIIHOOK_C_INSN_REF_MEM_LOAD_STORE;
+  info.insn_size = static_cast<uint32_t>(5U + add_size + sizeof(memory));
+  info.target_address = reinterpret_cast<void*>(static_cast<uintptr_t>(target));
+  is_ptr_load = memory[0] == 0x8bU;
+  return true;
+}
+#endif
+#if YUKIIHOOK_ARCH_X64
+// Match a complete MOVABS followed by a near indirect CALL/JMP through the
+// same register. Any other sequence retains the single-instruction result.
+static bool decode_x64_imm_branch(uintptr_t addr, const uint8_t* first,
+                                  const arch::x86::DecodedInsn& mov,
+                                  yukiihook_c_insn_target_info& info, bool& is_ptr_load) noexcept {
+  if (mov.length != 10U || (first[0] != 0x48U && first[0] != 0x49U) || first[1] < 0xb8U ||
+      first[1] > 0xbfU || addr > UINTPTR_MAX - 12U)
+    return false;
+  const uint8_t loaded_reg = static_cast<uint8_t>((first[1] & 7U) | ((first[0] & 1U) << 3U));
+  uint8_t branch[3]{};
+  if (!detail::read_executable_bytes(addr + 10U, branch, 2U)) return false;
+  size_t branch_size = 2U;
+  uint8_t rex = 0U;
+  size_t offset = 0U;
+  if (branch[0] == 0x40U || branch[0] == 0x41U || branch[0] == 0x48U || branch[0] == 0x49U) {
+    if (addr > UINTPTR_MAX - 13U || !detail::read_executable_bytes(addr + 12U, branch + 2U, 1U))
+      return false;
+    rex = branch[0];
+    offset = 1U;
+    branch_size = 3U;
+  }
+  const uint8_t modrm = branch[offset + 1U];
+  const uint8_t group = (modrm >> 3U) & 7U;
+  const uint8_t branch_reg = static_cast<uint8_t>((modrm & 7U) | ((rex & 1U) << 3U));
+  if (branch[offset] != 0xffU || (modrm & 0xc0U) != 0xc0U || (group != 2U && group != 4U) ||
+      branch_reg != loaded_reg)
+    return false;
+  uint64_t target = 0U;
+  std::memcpy(&target, first + 2U, sizeof(target));
+  info.arch = YUKIIHOOK_C_ARCH_X64;
+  info.ref_kind = group == 2U ? YUKIIHOOK_C_INSN_REF_CALL : YUKIIHOOK_C_INSN_REF_BRANCH;
+  info.insn_size = static_cast<uint32_t>(10U + branch_size);
+  info.target_address = reinterpret_cast<void*>(static_cast<uintptr_t>(target));
+  is_ptr_load = false;
+  return true;
+}
+#endif
+static int32_t decode_x86_target(uintptr_t addr, yukiihook_c_insn_target_info& info,
+                                 bool& is_ptr_load, uint32_t flags) noexcept {
+  namespace x86 = arch::x86;
+  constexpr auto mode = YUKIIHOOK_ARCH_X64 ? x86::Mode::kX64 : x86::Mode::kX86;
+  const size_t page_size = raw_sys::page_size();
+  if (page_size == 0) return YUKIIHOOK_C_INVALID_ARGUMENT;
+  uint8_t bytes[x86::kMaxInsnSize]{};
+  const size_t first = std::min(sizeof(bytes), page_size - addr % page_size);
+  if (!detail::read_executable_bytes(addr, bytes, first)) return YUKIIHOOK_C_INVALID_ARGUMENT;
+  x86::DecodedInsn d{};
+  auto err = x86::decode_one(mode, bytes, first, addr, &d);
+  if (err == x86::Error::kTruncated && first < sizeof(bytes)) {
+    if (addr > UINTPTR_MAX - first ||
+        !detail::read_executable_bytes(addr + first, bytes + first, sizeof(bytes) - first))
+      return YUKIIHOOK_C_INVALID_ARGUMENT;
+    err = x86::decode_one(mode, bytes, sizeof(bytes), addr, &d);
+  }
+  if (err != x86::Error::kNone) return YUKIIHOOK_C_UNSUPPORTED_INSTRUCTION;
+#if YUKIIHOOK_ARCH_X86
+  if ((flags & YUKIIHOOK_C_DECODE_SINGLE_INSN) == 0U &&
+      decode_x86_pic_reference(addr, bytes, d, info, is_ptr_load))
+    return YUKIIHOOK_C_SUCCESS;
+#elif YUKIIHOOK_ARCH_X64
+  if ((flags & YUKIIHOOK_C_DECODE_SINGLE_INSN) == 0U &&
+      decode_x64_imm_branch(addr, bytes, d, info, is_ptr_load))
+    return YUKIIHOOK_C_SUCCESS;
+#endif
+  switch (d.reference) {
+    case x86::Reference::kBranch:
+      info.ref_kind = YUKIIHOOK_C_INSN_REF_BRANCH;
+      break;
+    case x86::Reference::kCall:
+      info.ref_kind = YUKIIHOOK_C_INSN_REF_CALL;
+      break;
+    case x86::Reference::kAddress:
+      info.ref_kind = YUKIIHOOK_C_INSN_REF_CODE_OR_DATA_ADDR;
+      break;
+    case x86::Reference::kMemory:
+      info.ref_kind = YUKIIHOOK_C_INSN_REF_MEM_LOAD_STORE;
+      break;
+    case x86::Reference::kNone:
+      return YUKIIHOOK_C_UNSUPPORTED_INSTRUCTION;
+  }
+  info.insn_size = d.length;
+  info.arch = YUKIIHOOK_ARCH_X64 ? YUKIIHOOK_C_ARCH_X64 : YUKIIHOOK_C_ARCH_X86;
+  info.target_address = reinterpret_cast<void*>(static_cast<uintptr_t>(d.target));
+  is_ptr_load = d.is_pointer_load;
+  return YUKIIHOOK_C_SUCCESS;
+}
+#endif
+
 int32_t decode_live_insn_target(const void* insn_address, uint32_t flags,
                                 yukiihook_c_insn_target_info* out_info) noexcept {
   if (insn_address == nullptr || out_info == nullptr) return YUKIIHOOK_C_NULL_POINTER;
@@ -387,6 +542,12 @@ int32_t decode_live_insn_target(const void* insn_address, uint32_t flags,
                           nullptr, &tmp, &is_ptr_load)) {
     return YUKIIHOOK_C_UNSUPPORTED_INSTRUCTION;
   }
+#elif YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  if ((flags & (YUKIIHOOK_C_DECODE_ARM | YUKIIHOOK_C_DECODE_THUMB)) != 0)
+    return YUKIIHOOK_C_INVALID_ARGUMENT;
+  const int32_t rc =
+      decode_x86_target(reinterpret_cast<uintptr_t>(insn_address), tmp, is_ptr_load, flags);
+  if (rc != YUKIIHOOK_C_SUCCESS) return rc;
 #else
   (void)insn_address;
   (void)is_ptr_load;
@@ -394,10 +555,10 @@ int32_t decode_live_insn_target(const void* insn_address, uint32_t flags,
 #endif
 
   if ((flags & YUKIIHOOK_C_DECODE_DEREF_GOT) != 0U && is_ptr_load &&
-      tmp.ref_kind == YUKIIHOOK_C_INSN_REF_MEM_LOAD_STORE && tmp.target_address != nullptr) {
+      (tmp.target_address != nullptr || YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86)) {
     uintptr_t ptr_val = 0U;
     const uintptr_t slot_addr = reinterpret_cast<uintptr_t>(tmp.target_address);
-    if (!sig_guard::safe_read_bytes(slot_addr, &ptr_val, sizeof(ptr_val))) {
+    if (!detail::read_executable_bytes(slot_addr, &ptr_val, sizeof(ptr_val))) {
       return YUKIIHOOK_C_NOT_FOUND;
     }
     tmp.target_address = reinterpret_cast<void*>(strip_pac_insn_ptr(ptr_val));

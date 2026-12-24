@@ -62,6 +62,7 @@
     yukiihook_c_notify_image_event;
     yukiihook_c_prepare_fork;
     yukiihook_c_register_image_observer;
+    yukiihook_c_register_unwind_provider;
     yukiihook_c_resolve_address;
     yukiihook_c_resolve_image_symbol;
     yukiihook_c_resolve_symbol;

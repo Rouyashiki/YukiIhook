@@ -551,7 +551,7 @@ bool decode_lzma2_stream(Lzma2Decoder& dec, size_t dict_cap, const uint8_t* src,
           ((static_cast<size_t>(src[pos]) << 8U) | static_cast<size_t>(src[pos + 1U])) + 1U;
       pos += 2U;
       if (chunk_len > limit - pos || chunk_len > SIZE_MAX - out.size ||
-          !out.reserve(out.size + chunk_len)) {
+          !out.reserve(out.size + chunk_len) || out.data == nullptr) {
         return false;
       }
       memcpy(out.data + out.size, src + pos, chunk_len);

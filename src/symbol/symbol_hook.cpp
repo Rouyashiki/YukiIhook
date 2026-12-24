@@ -18,8 +18,10 @@
 #include "internal/fork_guard.hpp"
 #include "internal/patch_backend.hpp"
 #include "internal/pool.hpp"
+#include "internal/quiesce.hpp"
 #include "internal/raw_sys.hpp"
 #include "internal/recorder.hpp"
+#include "internal/unwind_provider.hpp"
 
 #pragma GCC visibility push(hidden)
 
@@ -94,7 +96,7 @@ void release_callback_dispatch(CallbackDispatch& cb) noexcept {
   }
 }
 
-#if defined(__ANDROID__) && (defined(__aarch64__) || defined(__arm__))
+#if defined(__ANDROID__) && YUKIIHOOK_ARCH_SUPPORTED
 struct DeferredCbNode {
   CallbackDispatch cb{};
   DeferredCbNode* next = nullptr;
@@ -290,7 +292,7 @@ void invoke_and_release_callback(CallbackDispatch& cb) noexcept {
   release_callback_dispatch(cb);
 }
 
-#if defined(__ANDROID__) && (defined(__aarch64__) || defined(__arm__))
+#if defined(__ANDROID__) && YUKIIHOOK_ARCH_SUPPORTED
 void enqueue_dlclose_deferred_cb(CallbackDispatch& cb) noexcept {
   enqueue_deferred_cb_in(dlclose_deferred_cbs_table(), cb);
 }
@@ -321,23 +323,33 @@ SymbolHookManager& symbol_manager() noexcept {
     void** out_original, yukiihook_c_symbol_hook** out_handle, uintptr_t caller_pc) noexcept {
   yukiihook_c_install_diagnostics* early_diag = nullptr;
   bool preserve_out_original = false;
+  constexpr size_t kV1BaseSymOpts = offsetof(yukiihook_c_symbol_hook_options, sym_version);
+  constexpr size_t kV1BaseOpts = offsetof(yukiihook_c_install_options, diagnostics);
   if (options != nullptr) {
-    constexpr size_t kV1BaseSymOpts = offsetof(yukiihook_c_symbol_hook_options, sym_version);
-    if ((options->struct_size == kV1BaseSymOpts ||
-         options->struct_size == sizeof(yukiihook_c_symbol_hook_options)) &&
-        options->install_options != nullptr) {
-      const yukiihook_c_install_options* iopts = options->install_options;
-      constexpr size_t kV1BaseOpts = offsetof(yukiihook_c_install_options, diagnostics);
-      if (iopts->struct_size == sizeof(yukiihook_c_install_options) ||
-          iopts->struct_size == kV1BaseOpts) {
-        if (iopts->struct_size == sizeof(yukiihook_c_install_options) &&
-            iopts->diagnostics != nullptr &&
-            iopts->diagnostics->struct_size == sizeof(yukiihook_c_install_diagnostics)) {
-          early_diag = iopts->diagnostics;
-        }
-        if (out_original != nullptr && (iopts->pre_publish_trampoline_slot == out_original ||
-                                        iopts->pre_publish_entry_slot == out_original)) {
-          preserve_out_original = true;
+    uint32_t sym_opt_size = 0U;
+    memcpy(&sym_opt_size, static_cast<const void*>(options), sizeof(sym_opt_size));
+    if (sym_opt_size == kV1BaseSymOpts || sym_opt_size == sizeof(yukiihook_c_symbol_hook_options)) {
+      yukiihook_c_symbol_hook_options early_sym{};
+      memcpy(&early_sym, static_cast<const void*>(options), sym_opt_size);
+      if (early_sym.install_options != nullptr) {
+        uint32_t iopt_size = 0U;
+        memcpy(&iopt_size, static_cast<const void*>(early_sym.install_options), sizeof(iopt_size));
+        if (iopt_size == sizeof(yukiihook_c_install_options) || iopt_size == kV1BaseOpts) {
+          yukiihook_c_install_options early_iopts{};
+          memcpy(&early_iopts, static_cast<const void*>(early_sym.install_options), iopt_size);
+          if (iopt_size == sizeof(yukiihook_c_install_options) &&
+              early_iopts.diagnostics != nullptr) {
+            uint32_t diag_size = 0U;
+            memcpy(&diag_size, static_cast<const void*>(early_iopts.diagnostics),
+                   sizeof(diag_size));
+            if (diag_size == sizeof(yukiihook_c_install_diagnostics)) {
+              early_diag = early_iopts.diagnostics;
+            }
+          }
+          if (out_original != nullptr && (early_iopts.pre_publish_trampoline_slot == out_original ||
+                                          early_iopts.pre_publish_entry_slot == out_original)) {
+            preserve_out_original = true;
+          }
         }
       }
     }
@@ -366,6 +378,8 @@ SymbolHookManager& symbol_manager() noexcept {
   if ((kind == SymHookKind::kReplace || kind == SymHookKind::kClosure) && replacement == nullptr) {
     return fail_validate(YUKIIHOOK_C_NULL_POINTER, early_diag);
   }
+  yukiihook_c_invocation_listener normalized_listener{};
+  bool have_normalized_listener = false;
   if (kind == SymHookKind::kAttach) {
     if (listener == nullptr) {
       return fail_validate(YUKIIHOOK_C_NULL_POINTER, early_diag);
@@ -374,20 +388,28 @@ SymbolHookManager& symbol_manager() noexcept {
     constexpr uint32_t kKnownListenerFlags = YUKIIHOOK_C_LISTENER_NO_SIMD |
                                              YUKIIHOOK_C_LISTENER_UNIGNORABLE |
                                              YUKIIHOOK_C_LISTENER_FILTER_TID;
+    uint32_t listener_size = 0U;
+    memcpy(&listener_size, static_cast<const void*>(listener), sizeof(listener_size));
     const bool valid_sz =
-        listener->struct_size == kListenerSizeV1Base || listener->struct_size == sizeof(*listener);
-    const bool valid_flags = (listener->flags & ~kKnownListenerFlags) == 0U;
-    bool valid_ext = true;
-    if ((listener->flags & YUKIIHOOK_C_LISTENER_FILTER_TID) != 0U) {
-      valid_ext = listener->struct_size >= sizeof(*listener) && listener->target_tid > 0 &&
-                  listener->reserved == 0U;
-    } else if (listener->struct_size >= sizeof(*listener)) {
-      valid_ext = listener->target_tid == 0 && listener->reserved == 0U;
-    }
-    if (!valid_sz || !valid_flags || !valid_ext ||
-        (listener->on_enter == nullptr && listener->on_leave == nullptr)) {
+        listener_size == kListenerSizeV1Base || listener_size == sizeof(*listener);
+    if (!valid_sz) {
       return fail_validate(YUKIIHOOK_C_INVALID_ARGUMENT, early_diag);
     }
+    memcpy(&normalized_listener, static_cast<const void*>(listener), listener_size);
+    normalized_listener.struct_size = sizeof(normalized_listener);
+    const bool valid_flags = (normalized_listener.flags & ~kKnownListenerFlags) == 0U;
+    bool valid_ext = true;
+    if ((normalized_listener.flags & YUKIIHOOK_C_LISTENER_FILTER_TID) != 0U) {
+      valid_ext = listener_size >= sizeof(*listener) && normalized_listener.target_tid > 0 &&
+                  normalized_listener.reserved == 0U;
+    } else if (listener_size >= sizeof(*listener)) {
+      valid_ext = normalized_listener.target_tid == 0 && normalized_listener.reserved == 0U;
+    }
+    if (!valid_flags || !valid_ext ||
+        (normalized_listener.on_enter == nullptr && normalized_listener.on_leave == nullptr)) {
+      return fail_validate(YUKIIHOOK_C_INVALID_ARGUMENT, early_diag);
+    }
+    have_normalized_listener = true;
   }
   if (kind == SymHookKind::kInstrument && instrument_fn == nullptr) {
     return fail_validate(YUKIIHOOK_C_NULL_POINTER, early_diag);
@@ -406,57 +428,67 @@ SymbolHookManager& symbol_manager() noexcept {
   const char* sym_version = nullptr;
   uint32_t resolve_flags = YUKIIHOOK_C_RESOLVE_DEFAULT;
   if (options != nullptr) {
-    constexpr size_t kV1BaseSymOpts = offsetof(yukiihook_c_symbol_hook_options, sym_version);
-    if (options->struct_size != kV1BaseSymOpts &&
-        options->struct_size != sizeof(yukiihook_c_symbol_hook_options)) {
+    uint32_t sym_opt_size = 0U;
+    memcpy(&sym_opt_size, static_cast<const void*>(options), sizeof(sym_opt_size));
+    if (sym_opt_size != kV1BaseSymOpts && sym_opt_size != sizeof(yukiihook_c_symbol_hook_options)) {
       return fail_validate(YUKIIHOOK_C_INVALID_ARGUMENT, nullptr);
     }
+    yukiihook_c_symbol_hook_options local_sym_opts{};
+    memcpy(&local_sym_opts, static_cast<const void*>(options), sym_opt_size);
     constexpr uint32_t kKnownSymFlags =
         YUKIIHOOK_C_SYM_HOOK_CHAIN | YUKIIHOOK_C_SYM_HOOK_AUTO_REHOOK;
-    if ((options->flags & ~kKnownSymFlags) != 0U) {
+    if ((local_sym_opts.flags & ~kKnownSymFlags) != 0U) {
       return fail_validate(YUKIIHOOK_C_INVALID_ARGUMENT, early_diag);
     }
     if ((kind == SymHookKind::kAttach || kind == SymHookKind::kInstrument) &&
-        (options->flags & YUKIIHOOK_C_SYM_HOOK_CHAIN) != 0U) {
+        (local_sym_opts.flags & YUKIIHOOK_C_SYM_HOOK_CHAIN) != 0U) {
       return fail_validate(YUKIIHOOK_C_INVALID_ARGUMENT, early_diag);
     }
-    sym_flags = options->flags;
-    install_opts = options->install_options;
-    callback = options->callback;
-    user_data = options->user_data;
-    if (options->struct_size >= sizeof(yukiihook_c_symbol_hook_options)) {
-      if (options->reserved != 0U ||
-          (options->resolve_flags & ~elf_sym::kAllKnownResolveFlags) != 0U) {
+    sym_flags = local_sym_opts.flags;
+    install_opts = local_sym_opts.install_options;
+    callback = local_sym_opts.callback;
+    user_data = local_sym_opts.user_data;
+    if (sym_opt_size >= sizeof(yukiihook_c_symbol_hook_options)) {
+      if (local_sym_opts.reserved != 0U ||
+          (local_sym_opts.resolve_flags & ~elf_sym::kAllKnownResolveFlags) != 0U) {
         return fail_validate(YUKIIHOOK_C_INVALID_ARGUMENT, early_diag);
       }
-      if (options->resolve_flags != 0U) {
-        resolve_flags = options->resolve_flags;
+      if (local_sym_opts.resolve_flags != 0U) {
+        resolve_flags = local_sym_opts.resolve_flags;
         if ((resolve_flags & elf_sym::kAllResolveSourcesMask) == 0U) {
           resolve_flags |= YUKIIHOOK_C_RESOLVE_DEFAULT;
         }
       }
-      if (options->sym_version != nullptr && options->sym_version[0] != '\0') {
-        if (strlen(options->sym_version) >= 64U) {
+      if (local_sym_opts.sym_version != nullptr && local_sym_opts.sym_version[0] != '\0') {
+        if (strlen(local_sym_opts.sym_version) >= 64U) {
           return fail_validate(YUKIIHOOK_C_INVALID_ARGUMENT, early_diag);
         }
-        sym_version = options->sym_version;
+        sym_version = local_sym_opts.sym_version;
       }
     }
   }
 
   yukiihook_c_install_diagnostics* caller_diag = nullptr;
+  yukiihook_c_install_options normalized_iopts{};
+  bool have_normalized_iopts = false;
+  yukiihook_c_patch_backend normalized_backend_override{};
+  bool have_normalized_backend_override = false;
   if (install_opts != nullptr) {
-    constexpr size_t kV1BaseOpts = offsetof(yukiihook_c_install_options, diagnostics);
-    if (install_opts->struct_size != kV1BaseOpts &&
-        install_opts->struct_size != sizeof(yukiihook_c_install_options)) {
+    uint32_t iopt_size = 0U;
+    memcpy(&iopt_size, static_cast<const void*>(install_opts), sizeof(iopt_size));
+    if (iopt_size != kV1BaseOpts && iopt_size != sizeof(yukiihook_c_install_options)) {
       return fail_validate(YUKIIHOOK_C_INVALID_ARGUMENT, nullptr);
     }
-    if (install_opts->struct_size >= sizeof(yukiihook_c_install_options) &&
-        install_opts->diagnostics != nullptr) {
-      if (install_opts->diagnostics->struct_size != sizeof(yukiihook_c_install_diagnostics)) {
+    memcpy(&normalized_iopts, static_cast<const void*>(install_opts), iopt_size);
+    normalized_iopts.struct_size = sizeof(yukiihook_c_install_options);
+    if (iopt_size >= sizeof(yukiihook_c_install_options) &&
+        normalized_iopts.diagnostics != nullptr) {
+      uint32_t diag_size = 0U;
+      memcpy(&diag_size, static_cast<const void*>(normalized_iopts.diagnostics), sizeof(diag_size));
+      if (diag_size != sizeof(yukiihook_c_install_diagnostics)) {
         return fail_validate(YUKIIHOOK_C_INVALID_ARGUMENT, nullptr);
       }
-      caller_diag = install_opts->diagnostics;
+      caller_diag = normalized_iopts.diagnostics;
     }
     constexpr uint32_t kKnownInstallFlags =
         YUKIIHOOK_C_INSTALL_PREFER_RELATIVE | YUKIIHOOK_C_INSTALL_FOLLOW_THUNK |
@@ -471,21 +503,30 @@ SymbolHookManager& symbol_manager() noexcept {
 #else
         2U;
 #endif
-    if ((install_opts->flags & ~kKnownInstallFlags) != 0U ||
-        (install_opts->max_patch_size != 0U && install_opts->max_patch_size < kMinPatchSize) ||
+    if ((normalized_iopts.flags & ~kKnownInstallFlags) != 0U ||
+        (normalized_iopts.max_patch_size != 0U &&
+         normalized_iopts.max_patch_size < kMinPatchSize) ||
         (kind != SymHookKind::kInstrument &&
-         (install_opts->flags & YUKIIHOOK_C_INSTALL_INSTRUMENT_NO_SIMD) != 0U) ||
-        ((install_opts->flags & YUKIIHOOK_C_INSTALL_CHAIN_APPEND) != 0U &&
+         (normalized_iopts.flags & YUKIIHOOK_C_INSTALL_INSTRUMENT_NO_SIMD) != 0U) ||
+        ((normalized_iopts.flags & YUKIIHOOK_C_INSTALL_CHAIN_APPEND) != 0U &&
          (sym_flags & YUKIIHOOK_C_SYM_HOOK_CHAIN) == 0U)) {
       return fail_validate(YUKIIHOOK_C_INVALID_ARGUMENT, caller_diag);
     }
-    if (install_opts->backend_override != nullptr) {
-      yukiihook_c_patch_backend resolved_backend{};
-      const int32_t brc = resolve_backend(install_opts->backend_override, &resolved_backend);
+#if !YUKIIHOOK_ENABLE_TRAP_FALLBACK
+    if ((normalized_iopts.flags & YUKIIHOOK_C_INSTALL_FORCE_TRAP) != 0U) {
+      return fail_validate(YUKIIHOOK_C_FEATURE_DISABLED, caller_diag);
+    }
+#endif
+    if (normalized_iopts.backend_override != nullptr) {
+      const int32_t brc =
+          resolve_backend(normalized_iopts.backend_override, &normalized_backend_override);
       if (brc != YUKIIHOOK_C_SUCCESS) {
         return fail_validate(brc, caller_diag);
       }
+      have_normalized_backend_override = true;
     }
+    normalized_iopts.diagnostics = nullptr;
+    have_normalized_iopts = true;
   }
 
   auto* entry = arena::alloc_obj<yukiihook_c_symbol_hook>();
@@ -511,25 +552,17 @@ SymbolHookManager& symbol_manager() noexcept {
   entry->replacement = replacement;
   entry->hook_user_data = hook_user_data;
   entry->offset_bytes = offset_bytes;
-  if (listener != nullptr) {
-    entry->saved_listener = {};
-    memcpy(&entry->saved_listener, listener, listener->struct_size);
-    entry->saved_listener.struct_size = sizeof(yukiihook_c_invocation_listener);
+  if (have_normalized_listener) {
+    entry->saved_listener = normalized_listener;
   }
   entry->instrument_fn = instrument_fn;
   entry->sym_flags = sym_flags;
   entry->callback = callback;
   entry->user_data = user_data;
-  if (install_opts != nullptr) {
-    entry->saved_install_opts = {};
-    memcpy(&entry->saved_install_opts, install_opts, install_opts->struct_size);
-    entry->saved_install_opts.struct_size = sizeof(yukiihook_c_install_options);
-    entry->saved_install_opts.diagnostics = nullptr;
-    if (install_opts->backend_override != nullptr) {
-      const uint32_t bsz = install_opts->backend_override->struct_size;
-      entry->saved_backend_override = {};
-      memcpy(&entry->saved_backend_override, install_opts->backend_override, bsz);
-      entry->saved_backend_override.struct_size = sizeof(yukiihook_c_patch_backend);
+  if (have_normalized_iopts) {
+    entry->saved_install_opts = normalized_iopts;
+    if (have_normalized_backend_override) {
+      entry->saved_backend_override = normalized_backend_override;
       entry->has_backend_override = true;
       entry->saved_install_opts.backend_override = &entry->saved_backend_override;
     }
@@ -542,7 +575,7 @@ SymbolHookManager& symbol_manager() noexcept {
                                      (resolve_flags & YUKIIHOOK_C_RESOLVE_PROVIDER) != 0U;
   const bool need_native_monitor = native_supported && !provider_only_request;
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   if (need_native_monitor) {
     ensure_linker_symbols_resolved();
   }
@@ -581,6 +614,15 @@ SymbolHookManager& symbol_manager() noexcept {
     arena::LockGuard<arena::InternalMutex> op_lock(op_mutex_);
     MonitorGuard guard;
     if (need_native_monitor) {
+      if (monitor_operation_) {
+        // A concurrent bootstrap has not yet established event coverage.
+        // Do not publish a pending request that could miss the next load.
+        const NativeManagerUnlock unlocked(op_mutex_);
+        release_pending_batch_leases(&pre_item, 1U);
+        release_symbol_hook(entry);
+        release_symbol_hook(entry);
+        return fail_validate(YUKIIHOOK_C_CONCURRENT_UNSAFE, caller_diag);
+      }
       ensure_monitor_locked();
     } else {
       arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
@@ -742,6 +784,9 @@ SymbolHookManager& symbol_manager() noexcept {
   yukiihook_c_hook* live_direct = nullptr;
   yukiihook_c_chain_node* live_chain_node = nullptr;
   yukiihook_c_listener* live_listener = nullptr;
+  yukiihook_c_hook* inactive_abandon_direct = nullptr;
+  yukiihook_c_chain_node* inactive_abandon_chain = nullptr;
+  yukiihook_c_listener* inactive_abandon_listener = nullptr;
   void* live_resolved_addr = nullptr;
   void* live_replacement = nullptr;
   ActiveMappedCheck live_mapped_check{};
@@ -771,7 +816,7 @@ SymbolHookManager& symbol_manager() noexcept {
       arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
       for (yukiihook_c_symbol_hook* cur = entries_; cur != nullptr; cur = cur->next) {
         if (cur == handle) {
-          if (cur->uninstalling) return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+          if (cur->uninstalling || cur->installing) return YUKIIHOOK_C_CONCURRENT_UNSAFE;
           target_id = cur->id;
           if (armed_suppress_id == 0U) {
             ++cur->suppress_rehook_count;
@@ -779,16 +824,7 @@ SymbolHookManager& symbol_manager() noexcept {
           }
           if (cur->state == YUKIIHOOK_C_SYM_STATE_INSTALLED) {
             was_installed = true;
-            mapped_check = {cur->id,
-                            cur->resolved_addr,
-                            cur->dso_base,
-                            cur->dso_end,
-                            cur->dso_phdr,
-                            cur->dso_phnum,
-                            cur->instance_token,
-                            cur->namespace_id,
-                            cur->target_is_anonymous,
-                            false};
+            mapped_check = ActiveMappedCheck::from_entry(*cur);
           }
           break;
         }
@@ -823,7 +859,7 @@ SymbolHookManager& symbol_manager() noexcept {
       }
       {
         arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
-        if (cur->uninstalling) {
+        if (cur->uninstalling || cur->installing) {
           if (temp_lease != 0ULL) image_provider_detail::release_lease(temp_lease);
           return YUKIIHOOK_C_CONCURRENT_UNSAFE;
         }
@@ -859,11 +895,24 @@ SymbolHookManager& symbol_manager() noexcept {
 
           if (!still_mapped) {
             rc = teardown_installed_entry_locked(cur, false, base_mode, caller_pc);
-            unlink_entry_locked(cur);
-            armed_suppress_id = 0U;
+            if (rc != YUKIIHOOK_C_CONCURRENT_UNSAFE) {
+              unlink_entry_locked(cur);
+              armed_suppress_id = 0U;
+            }
           } else {
             arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
             cur->uninstalling = true;
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+            if (cur->orig_relay != nullptr && cur->orig_relay->active_proxy == nullptr &&
+                cur->orig_relay->active_chain_pin == nullptr && cur->direct_hook != nullptr) {
+              cur->orig_relay->active_proxy =
+                  static_cast<engine_internal::ProxyRecord*>(cur->direct_hook->proxy_record);
+              engine_internal::proxy_acquire(cur->orig_relay->active_proxy);
+              cur->orig_relay->active_chain_pin =
+                  static_cast<engine_internal::ChainActivePin*>(cur->direct_hook->extra_active_pin);
+              engine_internal::chain_pin_acquire(cur->orig_relay->active_chain_pin);
+            }
+#endif
             need_live_teardown = true;
             live_kind = cur->kind;
             live_sym_flags = cur->sym_flags;
@@ -876,6 +925,15 @@ SymbolHookManager& symbol_manager() noexcept {
           }
         }
       } else {
+        {
+          arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+          inactive_abandon_listener = cur->listener_handle;
+          cur->listener_handle = nullptr;
+          inactive_abandon_chain = cur->chain_node;
+          cur->chain_node = nullptr;
+          inactive_abandon_direct = cur->direct_hook;
+          cur->direct_hook = nullptr;
+        }
         unlink_entry_locked(cur);
         armed_suppress_id = 0U;
       }
@@ -894,6 +952,13 @@ SymbolHookManager& symbol_manager() noexcept {
     if (temp_lease != 0ULL) image_provider_detail::release_lease(temp_lease);
     return YUKIIHOOK_C_CONCURRENT_UNSAFE;
   }
+  if (!need_live_teardown && rc == YUKIIHOOK_C_CONCURRENT_UNSAFE) {
+    if (temp_lease != 0ULL) image_provider_detail::release_lease(temp_lease);
+    return rc;
+  }
+  if (inactive_abandon_listener != nullptr) abandon_listener(inactive_abandon_listener);
+  if (inactive_abandon_chain != nullptr) abandon_chain_node(inactive_abandon_chain);
+  if (inactive_abandon_direct != nullptr) abandon_direct(inactive_abandon_direct);
 
   if (need_live_teardown) {
     if (live_kind == SymHookKind::kAttach) {
@@ -924,6 +989,11 @@ SymbolHookManager& symbol_manager() noexcept {
     }
 
     bool abort_stay_active = false;
+    yukiihook_c_listener* post_abandon_listener = nullptr;
+    yukiihook_c_chain_node* post_abandon_chain = nullptr;
+    yukiihook_c_chain_node* post_detach_chain = nullptr;
+    yukiihook_c_hook* post_abandon_direct = nullptr;
+    yukiihook_c_hook* post_free_direct = nullptr;
     {
       image_provider_detail::AmbientOpScope prov_op_scope;
       arena::LockGuard<arena::InternalMutex> op_lock(op_mutex_);
@@ -943,13 +1013,30 @@ SymbolHookManager& symbol_manager() noexcept {
           cur->tx_rolled_back_while_uninstalling = false;
           cur->tx_indeterminate_while_uninstalling = false;
         }
+        auto detach_all_inner = [&]() noexcept {
+          post_abandon_listener = cur->listener_handle;
+          cur->listener_handle = nullptr;
+          post_abandon_chain = cur->chain_node;
+          cur->chain_node = nullptr;
+          post_abandon_direct = cur->direct_hook;
+          cur->direct_hook = nullptr;
+        };
         if (tx_done && tx_indeterminate && rc != YUKIIHOOK_C_SUCCESS) {
           if ((live_sym_flags & YUKIIHOOK_C_SYM_HOOK_CHAIN) != 0U &&
               (rc == YUKIIHOOK_C_INDETERMINATE || rc == YUKIIHOOK_C_NOT_FOUND)) {
             // chain_hook_uninstall_node already released cur->chain_node.
             cur->chain_node = nullptr;
           }
-          abandon_inner_handles_locked(cur);
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+          {
+            arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+            if (cur->orig_relay != nullptr &&
+                __atomic_load_n(&cur->orig_relay->target, __ATOMIC_ACQUIRE) != nullptr) {
+              cur->orig_relay->pinned_live = true;
+            }
+          }
+#endif
+          detach_all_inner();
           unlink_entry_locked(cur);
           rc = YUKIIHOOK_C_INDETERMINATE;
         } else if (tx_done && tx_rolled_back && rc != YUKIIHOOK_C_SUCCESS) {
@@ -958,14 +1045,14 @@ SymbolHookManager& symbol_manager() noexcept {
           } else if ((live_sym_flags & YUKIIHOOK_C_SYM_HOOK_CHAIN) != 0U) {
             if (cur->chain_node != nullptr &&
                 (rc == YUKIIHOOK_C_CONCURRENT_UNSAFE || rc == YUKIIHOOK_C_PATCH_REJECTED)) {
-              detach_unmapped_chain_node(cur->chain_node);
+              post_detach_chain = cur->chain_node;
             }
             cur->chain_node = nullptr;
           } else if (cur->direct_hook != nullptr) {
             if (cur->direct_hook->active || cur->direct_hook->phase != HookPhase::Released) {
-              abandon_direct(cur->direct_hook);
+              post_abandon_direct = cur->direct_hook;
             } else {
-              free_hook_handle(cur->direct_hook);
+              post_free_direct = cur->direct_hook;
             }
             cur->direct_hook = nullptr;
           }
@@ -973,7 +1060,7 @@ SymbolHookManager& symbol_manager() noexcept {
           rc = YUKIIHOOK_C_SUCCESS;
         } else if (rc == YUKIIHOOK_C_CONCURRENT_UNSAFE || rc == YUKIIHOOK_C_PATCH_REJECTED) {
           if (cur->abandoned.load(std::memory_order_acquire)) {
-            abandon_inner_handles_locked(cur);
+            detach_all_inner();
             unlink_entry_locked(cur);
             rc = YUKIIHOOK_C_SUCCESS;
           } else if (!recheck_still_mapped) {
@@ -989,17 +1076,31 @@ SymbolHookManager& symbol_manager() noexcept {
           } else if ((live_sym_flags & YUKIIHOOK_C_SYM_HOOK_CHAIN) != 0U) {
             cur->chain_node = nullptr;
           } else if (cur->direct_hook != nullptr) {
-            if (rc == YUKIIHOOK_C_SUCCESS) {
-              free_hook_handle(cur->direct_hook);
+            if (rc == YUKIIHOOK_C_SUCCESS || cur->direct_hook->phase == HookPhase::Released) {
+              post_free_direct = cur->direct_hook;
             } else {
-              abandon_direct(cur->direct_hook);
+              post_abandon_direct = cur->direct_hook;
             }
             cur->direct_hook = nullptr;
           }
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+          if (rc == YUKIIHOOK_C_INDETERMINATE || post_abandon_direct != nullptr) {
+            arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+            if (cur->orig_relay != nullptr &&
+                __atomic_load_n(&cur->orig_relay->target, __ATOMIC_ACQUIRE) != nullptr) {
+              cur->orig_relay->pinned_live = true;
+            }
+          }
+#endif
           unlink_entry_locked(cur);
         }
       }
     }
+    if (post_abandon_listener != nullptr) abandon_listener(post_abandon_listener);
+    if (post_abandon_chain != nullptr) abandon_chain_node(post_abandon_chain);
+    if (post_detach_chain != nullptr) detach_unmapped_chain_node(post_detach_chain);
+    if (post_abandon_direct != nullptr) abandon_direct(post_abandon_direct);
+    if (post_free_direct != nullptr) free_hook_handle(post_free_direct);
     if (abort_stay_active) {
       recorder::record_event(YUKIIHOOK_C_REC_SYM_UNINSTALL, rc, 0U, 0U, 0U, rec_addr, 0U, caller_pc,
                              nullptr, rec_lib, rec_sym);
@@ -1021,8 +1122,9 @@ SymbolHookManager& symbol_manager() noexcept {
 
 void SymbolHookManager::abandon(yukiihook_c_symbol_hook* handle) noexcept {
   if (handle == nullptr) return;
-  bool unlinked_here = false;
-  bool drain_concurrent_uninstall = false;
+  bool wait_install = false;
+  const pid_t self_tid = raw_sys::sys_gettid();
+  const SymbolHookPin call_pin(handle);
   {
     image_provider_detail::AmbientOpScope prov_op_scope;
     arena::LockGuard<arena::InternalMutex> op_lock(op_mutex_);
@@ -1036,36 +1138,71 @@ void SymbolHookManager::abandon(yukiihook_c_symbol_hook* handle) noexcept {
     }
     if (cur == nullptr) return;
     cur->abandoned.store(true, std::memory_order_release);
+    bool drain_concurrent_uninstall = false;
     {
       arena::LockGuard<arena::InternalMutex> cb_lock(cur->cb_mutex);
       cur->cb_disarmed.store(true, std::memory_order_release);
     }
     {
       arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
-      cur->saved_install_opts.pre_publish_trampoline_slot = nullptr;
-      cur->saved_install_opts.pre_publish_entry_slot = nullptr;
-      cur->callback = nullptr;
-      cur->user_data = nullptr;
-      cur->hook_user_data = nullptr;
-      cur->saved_listener = {};
-      if (cur->uninstalling) {
-        retain_symbol_hook(cur);
+      if (cur->installing) {
+        // The installer owns an immutable snapshot until its native operation
+        // finishes. Other threads wait outside both manager locks; recursive
+        // callbacks leave final cleanup to the installing thread.
+        wait_install = cur->installing_tid != self_tid;
         drain_concurrent_uninstall = true;
+        retain_symbol_hook(cur);
+      }
+      if (!cur->installing) {
+        cur->saved_install_opts.pre_publish_trampoline_slot = nullptr;
+        cur->saved_install_opts.pre_publish_entry_slot = nullptr;
+        cur->callback = nullptr;
+        cur->user_data = nullptr;
+        cur->hook_user_data = nullptr;
+        cur->saved_listener = {};
+        if (cur->uninstalling) {
+          retain_symbol_hook(cur);
+          drain_concurrent_uninstall = true;
+        }
       }
     }
     if (!drain_concurrent_uninstall) {
-      abandon_inner_handles_locked(cur);
+      yukiihook_c_listener* ab_listener = nullptr;
+      yukiihook_c_chain_node* ab_chain = nullptr;
+      yukiihook_c_hook* ab_direct = nullptr;
+      {
+        arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+        cur->uninstalling = true;
+        ab_listener = cur->listener_handle;
+        cur->listener_handle = nullptr;
+        ab_chain = cur->chain_node;
+        cur->chain_node = nullptr;
+        ab_direct = cur->direct_hook;
+        cur->direct_hook = nullptr;
+      }
+      {
+        const NativeManagerUnlock unlocked(op_mutex_);
+        if (ab_listener != nullptr) abandon_listener(ab_listener);
+        if (ab_chain != nullptr) abandon_chain_node(ab_chain);
+        if (ab_direct != nullptr) abandon_direct(ab_direct);
+      }
+      {
+        arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+        cur->uninstalling = false;
+      }
       unlink_entry_locked(cur);
-      unlinked_here = true;
     }
   }
-  if (drain_concurrent_uninstall) {
-    drain_entry_observer_calls(handle);
-    release_symbol_hook(handle);
-  } else if (unlinked_here) {
-    drain_entry_observer_calls(handle);
-    release_symbol_hook(handle);
+  while (wait_install) {
+    {
+      arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+      wait_install = handle->installing;
+    }
+    if (wait_install) raw_sys::sys_sched_yield();
   }
+  // Both the unlinked entry and a concurrent uninstall leave one reference here.
+  drain_entry_observer_calls(handle);
+  release_symbol_hook(handle);
 }
 
 [[nodiscard]] int32_t SymbolHookManager::status_query(
@@ -1084,16 +1221,29 @@ void SymbolHookManager::abandon(yukiihook_c_symbol_hook* handle) noexcept {
 }
 
 [[nodiscard]] bool SymbolHookManager::idle() noexcept {
-  arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
-  return entries_ == nullptr && observers_ == nullptr && !monitor_initialized_;
+  {
+    arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+    if (entries_ != nullptr || observers_ != nullptr || monitor_initialized_ ||
+        monitor_operation_) {
+      return false;
+    }
+  }
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  arena::LockGuard<arena::InternalMutex> relay_lock(retired_relay_mutex_);
+  if (retired_relays_ != nullptr) return false;
+#endif
+  return true;
 }
 
 [[nodiscard]] int32_t SymbolHookManager::prepare_trim_idle() noexcept {
   drain_deferred_fork_overflows();
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  drain_orig_relays(true);
+#endif
   bool need_shutdown = false;
   {
     arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
-    if (entries_ != nullptr || observers_ != nullptr) {
+    if (entries_ != nullptr || observers_ != nullptr || monitor_operation_) {
       return YUKIIHOOK_C_INVALID_ARGUMENT;
     }
     need_shutdown = monitor_initialized_ ||
@@ -1106,13 +1256,21 @@ void SymbolHookManager::abandon(yukiihook_c_symbol_hook* handle) noexcept {
   if (need_shutdown) {
     shutdown_monitor();
   }
-  arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
-  if (entries_ != nullptr || observers_ != nullptr) {
-    return YUKIIHOOK_C_INVALID_ARGUMENT;
+  {
+    arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+    if (entries_ != nullptr || observers_ != nullptr) {
+      return YUKIIHOOK_C_INVALID_ARGUMENT;
+    }
+    if (monitor_initialized_ || monitor_operation_ || seen_sys_images_ != nullptr) {
+      return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+    }
   }
-  if (monitor_initialized_ || seen_sys_images_ != nullptr) {
-    return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  {
+    arena::LockGuard<arena::InternalMutex> relay_lock(retired_relay_mutex_);
+    if (retired_relays_ != nullptr) return YUKIIHOOK_C_INVALID_ARGUMENT;
   }
+#endif
   return YUKIIHOOK_C_SUCCESS;
 }
 
@@ -1129,8 +1287,57 @@ bool SymbolHookManager::entry_matches_view(const yukiihook_c_symbol_hook& e,
       return e.dso_base >= view.mapping_start && e.dso_end <= view_end;
     }
     if (e.resolved_addr != nullptr) {
+      const uintptr_t addr = clean_code_address(reinterpret_cast<uintptr_t>(e.resolved_addr));
+      return addr >= view.mapping_start && addr < view_end;
+    }
+  }
+  return false;
+}
+
+void SymbolHookManager::set_installing_state_locked(yukiihook_c_symbol_hook* e, pid_t tid,
+                                                    uint64_t instance_token, uintptr_t dso_base,
+                                                    uintptr_t dso_end, void* target_addr,
+                                                    bool is_anonymous) noexcept {
+  e->installing = true;
+  e->installing_tid = tid;
+  e->installing_instance_token = instance_token;
+  e->installing_dso_base = dso_base;
+  e->installing_dso_end = dso_end;
+  e->installing_target_addr = target_addr;
+  e->installing_target_is_anonymous = is_anonymous;
+}
+
+void SymbolHookManager::clear_installing_state_locked(yukiihook_c_symbol_hook* e) noexcept {
+  e->installing = false;
+  e->installing_tid = 0;
+  e->installing_instance_token = 0U;
+  e->installing_dso_base = 0U;
+  e->installing_dso_end = 0U;
+  e->installing_target_addr = nullptr;
+  e->installing_target_is_anonymous = false;
+}
+
+bool SymbolHookManager::installing_entry_matches_view_locked(
+    const yukiihook_c_symbol_hook& e, const yukiihook_c_image_view& view) noexcept {
+  if (!e.installing) return false;
+  if (view.instance_token != 0U || e.installing_instance_token != 0U) {
+    return view.instance_token != 0U && e.installing_instance_token == view.instance_token;
+  }
+  if (view.mapping_size != 0U) {
+    const uintptr_t view_end = view.mapping_size <= UINTPTR_MAX - view.mapping_start
+                                   ? view.mapping_start + view.mapping_size
+                                   : UINTPTR_MAX;
+    if (e.installing_dso_base < e.installing_dso_end) {
+      if (e.installing_target_is_anonymous) {
+        return e.installing_dso_base >= view.mapping_start && e.installing_dso_end <= view_end;
+      }
+      if (e.installing_dso_base < view_end && view.mapping_start < e.installing_dso_end) {
+        return true;
+      }
+    }
+    if (e.installing_target_addr != nullptr) {
       const uintptr_t addr =
-          strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(e.resolved_addr)) & ~uintptr_t{1};
+          clean_code_address(reinterpret_cast<uintptr_t>(e.installing_target_addr));
       return addr >= view.mapping_start && addr < view_end;
     }
   }
@@ -1138,33 +1345,48 @@ bool SymbolHookManager::entry_matches_view(const yukiihook_c_symbol_hook& e,
 }
 
 [[nodiscard]] bool SymbolHookManager::reset_entry_on_unload(yukiihook_c_symbol_hook* e) noexcept {
-  arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
-  const bool was_notified = e->notified_installed;
-  e->notified_installed = false;
-  e->install_epoch = ++next_install_epoch_;
-  e->resolved_addr = nullptr;
-  e->original = nullptr;
-  e->dso_load_bias = 0;
-  e->dso_base = 0;
-  e->dso_end = 0;
-  e->dso_phdr = nullptr;
-  e->dso_phnum = 0;
-  e->dso_image_flags = 0U;
-  e->dso_image_name[0] = '\0';
-  e->instance_token = 0;
-  e->namespace_id = 0;
-  e->phdr_hash = 0ULL;
-  e->have_phdr_hash = false;
-  e->have_vma_id = false;
-  e->vma_inode = 0ULL;
-  e->vma_dev_major = 0U;
-  e->vma_dev_minor = 0U;
-  e->vma_file_offset = 0ULL;
-  e->target_is_anonymous = false;
-  e->last_error = YUKIIHOOK_C_SUCCESS;
-  e->state = (e->sym_flags & YUKIIHOOK_C_SYM_HOOK_AUTO_REHOOK) != 0U
-                 ? YUKIIHOOK_C_SYM_STATE_PENDING
-                 : YUKIIHOOK_C_SYM_STATE_CANCELLED;
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  SymOrigRelay* relay_to_retire = nullptr;
+  engine_internal::ProxyRecord* old_proxy = nullptr;
+  engine_internal::ChainActivePin* old_pin = nullptr;
+#endif
+  bool was_notified = false;
+  {
+    arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+    was_notified = e->notified_installed;
+    e->install_epoch = ++next_install_epoch_;
+    e->resolved_addr = nullptr;
+    clear_entry_inactive_metadata_locked(e);
+    e->last_error = YUKIIHOOK_C_SUCCESS;
+    e->state = (e->sym_flags & YUKIIHOOK_C_SYM_HOOK_AUTO_REHOOK) != 0U
+                   ? YUKIIHOOK_C_SYM_STATE_PENDING
+                   : YUKIIHOOK_C_SYM_STATE_CANCELLED;
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+    if (e->orig_relay != nullptr) {
+      const bool active = relay_has_active_calls(e->orig_relay);
+      if ((e->sym_flags & YUKIIHOOK_C_SYM_HOOK_AUTO_REHOOK) == 0U || active) {
+        if (!active && !e->orig_relay->pinned_live && e->orig_relay->active_proxy == nullptr &&
+            e->orig_relay->active_chain_pin == nullptr) {
+          __atomic_store_n(&e->orig_relay->target, nullptr, __ATOMIC_RELEASE);
+        }
+        relay_to_retire = e->orig_relay;
+        e->orig_relay = nullptr;
+      } else {
+        if (!e->orig_relay->pinned_live) {
+          __atomic_store_n(&e->orig_relay->target, nullptr, __ATOMIC_RELEASE);
+        }
+        old_proxy = e->orig_relay->active_proxy;
+        e->orig_relay->active_proxy = nullptr;
+        old_pin = e->orig_relay->active_chain_pin;
+        e->orig_relay->active_chain_pin = nullptr;
+      }
+    }
+#endif
+  }
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  release_orig_relay_refs(old_proxy, old_pin);
+  if (relay_to_retire != nullptr) retire_orig_relay(relay_to_retire, false);
+#endif
   return was_notified;
 }
 
@@ -1227,29 +1449,44 @@ void SymbolHookManager::disarm_suppress_rehook(uint64_t target_id,
 }
 
 void SymbolHookManager::unlink_entry_locked(yukiihook_c_symbol_hook* target) noexcept {
-  arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
-  yukiihook_c_symbol_hook* prev = nullptr;
-  yukiihook_c_symbol_hook* cur = entries_;
-  while (cur != nullptr && cur != target) {
-    prev = cur;
-    cur = cur->next;
-  }
-  if (cur != nullptr) {
-    {
-      arena::LockGuard<arena::InternalMutex> cb_lock(cur->cb_mutex);
-      cur->cb_disarmed.store(true, std::memory_order_release);
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  SymOrigRelay* relay_to_retire = nullptr;
+  const bool was_abandoned = target != nullptr && target->abandoned.load(std::memory_order_acquire);
+#endif
+  {
+    arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+    yukiihook_c_symbol_hook* prev = nullptr;
+    yukiihook_c_symbol_hook* cur = entries_;
+    while (cur != nullptr && cur != target) {
+      prev = cur;
+      cur = cur->next;
     }
-    if (prev == nullptr)
-      entries_ = cur->next;
-    else
-      prev->next = cur->next;
-    cur->next = nullptr;
-    cur->unlinked = true;
-    cur->suppress_rehook_count = 0U;
-    cur->notified_installed = false;
-    cur->install_epoch = ++next_install_epoch_;
-    cur->state = YUKIIHOOK_C_SYM_STATE_CANCELLED;
+    if (cur != nullptr) {
+      {
+        arena::LockGuard<arena::InternalMutex> cb_lock(cur->cb_mutex);
+        cur->cb_disarmed.store(true, std::memory_order_release);
+      }
+      if (prev == nullptr)
+        entries_ = cur->next;
+      else
+        prev->next = cur->next;
+      cur->next = nullptr;
+      cur->unlinked = true;
+      cur->suppress_rehook_count = 0U;
+      cur->notified_installed = false;
+      cur->tx_pending = false;
+      cur->install_epoch = ++next_install_epoch_;
+      clear_installing_state_locked(cur);
+      cur->state = YUKIIHOOK_C_SYM_STATE_CANCELLED;
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+      relay_to_retire = cur->orig_relay;
+      cur->orig_relay = nullptr;
+#endif
+    }
   }
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  if (relay_to_retire != nullptr) retire_orig_relay(relay_to_retire, was_abandoned);
+#endif
 }
 
 bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_hook& e) noexcept {
@@ -1263,96 +1500,151 @@ bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_h
   return e.direct_hook == nullptr || can_unhook_direct_now(e.direct_hook);
 }
 
+bool SymbolHookManager::entry_owned_by_tx_locked(const yukiihook_c_symbol_hook& e) noexcept {
+  if (e.tx_pending) return true;
+  if (e.direct_hook != nullptr && (e.direct_hook->queued_in_tx.load(std::memory_order_acquire) ||
+                                   e.direct_hook->tx_committing.load(std::memory_order_acquire))) {
+    return true;
+  }
+  return false;
+}
+
 [[nodiscard]] int32_t SymbolHookManager::teardown_installed_entry_locked(
     yukiihook_c_symbol_hook* e, bool still_mapped, uint32_t unhook_mode,
     uintptr_t caller_pc) noexcept {
+  const SymbolHookPin teardown_pin(e);
   yukiihook_c_image_view eview{};
-  const yukiihook_c_image_view* bind_view = nullptr;
-  if (e->instance_token != 0U && e->dso_end > e->dso_base) {
-    eview.struct_size = sizeof(eview);
-    eview.flags = e->dso_image_flags |
-                  (!still_mapped ? static_cast<uint32_t>(YUKIIHOOK_C_IMAGE_FLAG_CLOSING) : 0U);
-    eview.instance_token = e->instance_token;
-    eview.namespace_id = e->namespace_id;
-    eview.load_bias = e->dso_load_bias;
-    eview.mapping_start = e->dso_base;
-    eview.mapping_size = e->dso_end - e->dso_base;
-    eview.program_headers = e->dso_phdr;
-    eview.program_header_count = e->dso_phnum;
-    eview.name = e->dso_image_name;
-    bind_view = &eview;
-  }
-  ScopedBindAmbientView amb_bind(bind_view);
-
-  int32_t rc = YUKIIHOOK_C_SUCCESS;
-  if (e->kind == SymHookKind::kAttach) {
-    if (e->listener_handle != nullptr) {
-      if (still_mapped) {
-        rc = detach_listener(e->listener_handle, unhook_mode, caller_pc);
-        if (rc == YUKIIHOOK_C_SUCCESS || rc == YUKIIHOOK_C_INDETERMINATE ||
-            rc == YUKIIHOOK_C_NOT_FOUND) {
-          e->listener_handle = nullptr;
-        }
-      } else {
-        detach_unmapped_listener(e->listener_handle);
-        e->listener_handle = nullptr;
-      }
+  char dso_name_copy[sizeof(e->dso_image_name)]{};
+  bool have_eview = false;
+  SymHookKind kind = SymHookKind::kReplace;
+  uint32_t sym_flags = 0U;
+  void* resolved_addr = nullptr;
+  void* replacement = nullptr;
+  yukiihook_c_listener* listener_h = nullptr;
+  yukiihook_c_chain_node* chain_n = nullptr;
+  yukiihook_c_hook* direct_h = nullptr;
+  {
+    arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+    if (e->installing || e->uninstalling) return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+    e->uninstalling = true;
+    kind = e->kind;
+    sym_flags = e->sym_flags;
+    resolved_addr = e->resolved_addr;
+    replacement = e->replacement;
+    listener_h = e->listener_handle;
+    chain_n = e->chain_node;
+    direct_h = e->direct_hook;
+    if (e->instance_token != 0U && e->dso_end > e->dso_base) {
+      eview.struct_size = sizeof(eview);
+      eview.flags = e->dso_image_flags |
+                    (!still_mapped ? static_cast<uint32_t>(YUKIIHOOK_C_IMAGE_FLAG_CLOSING) : 0U);
+      eview.instance_token = e->instance_token;
+      eview.namespace_id = e->namespace_id;
+      eview.load_bias = e->dso_load_bias;
+      eview.mapping_start = e->dso_base;
+      eview.mapping_size = e->dso_end - e->dso_base;
+      eview.program_headers = e->dso_phdr;
+      eview.program_header_count = e->dso_phnum;
+      memcpy(dso_name_copy, e->dso_image_name, sizeof(dso_name_copy));
+      dso_name_copy[sizeof(dso_name_copy) - 1U] = '\0';
+      eview.name = dso_name_copy;
+      have_eview = true;
     }
-    return rc;
   }
+  bool clear_listener = false;
+  bool clear_chain = false;
+  bool clear_direct = false;
+  int32_t result = YUKIIHOOK_C_CONCURRENT_UNSAFE;
+  {
+    const NativeManagerUnlock unlocked(op_mutex_);
+    result = [&]() noexcept -> int32_t {
+      ScopedBindAmbientView amb_bind(have_eview ? &eview : nullptr);
 
-  if ((e->sym_flags & YUKIIHOOK_C_SYM_HOOK_CHAIN) != 0U) {
-    if (e->chain_node != nullptr) {
-      if (still_mapped) {
-        rc = chain_hook_uninstall_node(e->chain_node, unhook_mode, caller_pc);
-        if (rc == YUKIIHOOK_C_SUCCESS || rc == YUKIIHOOK_C_INDETERMINATE ||
-            rc == YUKIIHOOK_C_NOT_FOUND) {
-          e->chain_node = nullptr;
+      int32_t rc = YUKIIHOOK_C_SUCCESS;
+      if (kind == SymHookKind::kAttach) {
+        if (listener_h != nullptr) {
+          if (still_mapped) {
+            rc = detach_listener(listener_h, unhook_mode, caller_pc);
+            if (rc == YUKIIHOOK_C_SUCCESS || rc == YUKIIHOOK_C_INDETERMINATE ||
+                rc == YUKIIHOOK_C_NOT_FOUND) {
+              clear_listener = true;
+            }
+          } else {
+            detach_unmapped_listener(listener_h);
+            clear_listener = true;
+          }
         }
-      } else {
-        detach_unmapped_chain_node(e->chain_node);
-        e->chain_node = nullptr;
+        return rc;
+      }
+
+      if ((sym_flags & YUKIIHOOK_C_SYM_HOOK_CHAIN) != 0U) {
+        if (chain_n != nullptr) {
+          if (still_mapped) {
+            rc = chain_hook_uninstall_node(chain_n, unhook_mode, caller_pc);
+            if (rc == YUKIIHOOK_C_SUCCESS || rc == YUKIIHOOK_C_INDETERMINATE ||
+                rc == YUKIIHOOK_C_NOT_FOUND) {
+              clear_chain = true;
+            }
+          } else {
+            detach_unmapped_chain_node(chain_n);
+            clear_chain = true;
+          }
+          return rc;
+        }
+        if (still_mapped) {
+          rc = chain_hook_uninstall(resolved_addr, replacement, unhook_mode, caller_pc);
+        } else {
+          detach_unmapped_chain(resolved_addr, replacement);
+        }
+        return rc;
+      }
+
+      if (direct_h != nullptr) {
+        if (still_mapped) {
+          rc = uninstall_direct(direct_h, unhook_mode, caller_pc);
+          if (rc == YUKIIHOOK_C_SUCCESS) {
+            free_hook_handle(direct_h);
+            clear_direct = true;
+          } else if (rc != YUKIIHOOK_C_INVALID_ARGUMENT && rc != YUKIIHOOK_C_CONCURRENT_UNSAFE &&
+                     rc != YUKIIHOOK_C_FORK_CHILD_UNAVAILABLE && rc != YUKIIHOOK_C_PATCH_REJECTED) {
+            abandon_direct(direct_h);
+            clear_direct = true;
+          }
+        } else {
+          if (detach_unmapped_direct(direct_h)) {
+            free_hook_handle(direct_h);
+            clear_direct = true;
+          } else {
+            return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+          }
+        }
       }
       return rc;
-    }
-    if (still_mapped) {
-      rc = chain_hook_uninstall(e->resolved_addr, e->replacement, unhook_mode, caller_pc);
-    } else {
-      detach_unmapped_chain(e->resolved_addr, e->replacement);
-    }
-    return rc;
+    }();
   }
-
-  if (e->direct_hook != nullptr) {
-    if (still_mapped) {
-      rc = uninstall_direct(e->direct_hook, unhook_mode, caller_pc);
-      if (rc == YUKIIHOOK_C_SUCCESS) {
-        free_hook_handle(e->direct_hook);
-        e->direct_hook = nullptr;
-      } else if (rc != YUKIIHOOK_C_CONCURRENT_UNSAFE && rc != YUKIIHOOK_C_PATCH_REJECTED) {
-        abandon_direct(e->direct_hook);
-        e->direct_hook = nullptr;
-      }
-    } else {
-      if (detach_unmapped_direct(e->direct_hook)) {
-        free_hook_handle(e->direct_hook);
-      }
-      e->direct_hook = nullptr;
-    }
+  {
+    arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+    if (clear_listener && e->listener_handle == listener_h) e->listener_handle = nullptr;
+    if (clear_chain && e->chain_node == chain_n) e->chain_node = nullptr;
+    if (clear_direct && e->direct_hook == direct_h) e->direct_hook = nullptr;
+    e->uninstalling = false;
   }
-  return rc;
+  if (e->abandoned.load(std::memory_order_acquire)) enqueue_deferred_abandon_symbol_hook(e);
+  return result;
 }
 
 [[nodiscard]] int32_t SymbolHookManager::activate_resolved_entry_locked(
     yukiihook_c_symbol_hook* entry, const PendingResolveItem& query,
     yukiihook_c_install_diagnostics* caller_diag, CallbackDispatch* cb_out, uintptr_t caller_pc,
-    EffDsoResolveReq* eff_req_out, bool skip_live_vma_recheck) noexcept {
+    EffDsoResolveReq* eff_req_out, bool skip_live_vma_recheck,
+    bool suppress_installed_cb) noexcept {
   if (eff_req_out != nullptr) *eff_req_out = {};
   if (entry->abandoned.load(std::memory_order_acquire) || entry->unlinked) {
     return YUKIIHOOK_C_NOT_FOUND;
   }
   {
     arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+    if (entry->installing || entry->uninstalling) return YUKIIHOOK_C_CONCURRENT_UNSAFE;
     if (entry->suppress_rehook_count != 0U) return YUKIIHOOK_C_SUCCESS;
   }
   if (!query.dso_found) return YUKIIHOOK_C_SUCCESS;
@@ -1365,6 +1657,13 @@ bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_h
     }
     {
       arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+      clear_entry_inactive_metadata_locked(entry);
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+      if (entry->orig_relay != nullptr && !entry->orig_relay->pinned_live &&
+          !relay_has_active_calls(entry->orig_relay)) {
+        __atomic_store_n(&entry->orig_relay->target, nullptr, __ATOMIC_RELEASE);
+      }
+#endif
       if (set_resolved) entry->resolved_addr = fail_addr;
       entry->last_error = err;
       entry->state = YUKIIHOOK_C_SYM_STATE_FAILED;
@@ -1396,6 +1695,14 @@ bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_h
          ((entry->resolve_flags & YUKIIHOOK_C_RESOLVE_PROVIDER) != 0U && have_provider));
     if (keep_pending_for_multi_instance) {
       arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+      clear_entry_inactive_metadata_locked(entry);
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+      if (entry->orig_relay != nullptr && !entry->orig_relay->pinned_live &&
+          !relay_has_active_calls(entry->orig_relay)) {
+        __atomic_store_n(&entry->orig_relay->target, nullptr, __ATOMIC_RELEASE);
+      }
+#endif
+      entry->resolved_addr = nullptr;
       entry->last_error = YUKIIHOOK_C_NOT_FOUND;
       return YUKIIHOOK_C_NOT_FOUND;
     }
@@ -1409,6 +1716,14 @@ bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_h
                                     query.dso_phnum, query.have_phdr_hash, query.phdr_hash)) {
     if ((entry->sym_flags & YUKIIHOOK_C_SYM_HOOK_AUTO_REHOOK) != 0U) {
       arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+      clear_entry_inactive_metadata_locked(entry);
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+      if (entry->orig_relay != nullptr && !entry->orig_relay->pinned_live &&
+          !relay_has_active_calls(entry->orig_relay)) {
+        __atomic_store_n(&entry->orig_relay->target, nullptr, __ATOMIC_RELEASE);
+      }
+#endif
+      entry->resolved_addr = nullptr;
       entry->state = YUKIIHOOK_C_SYM_STATE_PENDING;
       return YUKIIHOOK_C_SUCCESS;
     }
@@ -1485,6 +1800,20 @@ bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_h
   }
 
   const bool active_tx = in_current_transaction();
+  const SymHookKind kind = entry->kind;
+  const uint32_t sym_flags = entry->sym_flags;
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  SymOrigRelay* active_orig_relay = nullptr;
+  const bool use_orig_relay = (kind == SymHookKind::kReplace || kind == SymHookKind::kClosure);
+  if (use_orig_relay) {
+    const int32_t relay_rc = ensure_orig_relay(entry, &active_orig_relay);
+    if (relay_rc != YUKIIHOOK_C_SUCCESS) {
+      local_diag.error = relay_rc;
+      local_diag.stage = YUKIIHOOK_C_STAGE_ALLOC_TRAMPOLINE;
+      return fail_activation(relay_rc, target_for_install, true, &local_diag);
+    }
+  }
+#endif
   SymTxCtx* tx_ctx = active_tx ? arena::alloc_obj<SymTxCtx>() : nullptr;
   if (active_tx && tx_ctx == nullptr) {
     local_diag.error = YUKIIHOOK_C_OUT_OF_MEMORY;
@@ -1496,72 +1825,244 @@ bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_h
   yukiihook_c_hook* direct_h = nullptr;
   yukiihook_c_chain_node* chain_n = nullptr;
   yukiihook_c_listener* listener_h = nullptr;
-  for (unsigned attempt = 0U; attempt != 12U; ++attempt) {
-    local_diag = {};
-    local_diag.struct_size = sizeof(local_diag);
-    if (entry->kind == SymHookKind::kAttach) {
-      rc = attach_listener(target_for_install, &entry->saved_listener, &local_opts, &listener_h,
-                           true, caller_pc);
-    } else if (entry->kind == SymHookKind::kInstrument) {
-      direct_h = alloc_hook_handle();
-      if (direct_h == nullptr) {
-        rc = YUKIIHOOK_C_OUT_OF_MEMORY;
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  void* prev_relay_target = nullptr;
+  void** user_pre_tramp_slot = nullptr;
+  void* prev_user_tramp = nullptr;
+  bool has_user_pre_tramp = false;
+  void** user_pre_entry_slot = nullptr;
+  void* prev_user_entry = nullptr;
+  bool has_user_pre_entry = false;
+  if (active_orig_relay != nullptr) {
+    prev_relay_target = __atomic_load_n(&active_orig_relay->target, __ATOMIC_ACQUIRE);
+    if (local_opts.struct_size >=
+            offsetof(yukiihook_c_install_options, pre_publish_trampoline_slot) +
+                sizeof(local_opts.pre_publish_trampoline_slot) &&
+        local_opts.pre_publish_trampoline_slot != nullptr) {
+      user_pre_tramp_slot = local_opts.pre_publish_trampoline_slot;
+      prev_user_tramp = __atomic_load_n(user_pre_tramp_slot, __ATOMIC_ACQUIRE);
+      has_user_pre_tramp = true;
+      __atomic_store_n(user_pre_tramp_slot, active_orig_relay->code, __ATOMIC_RELEASE);
+    }
+    if (local_opts.struct_size >= offsetof(yukiihook_c_install_options, pre_publish_entry_slot) +
+                                      sizeof(local_opts.pre_publish_entry_slot) &&
+        local_opts.pre_publish_entry_slot != nullptr) {
+      user_pre_entry_slot = local_opts.pre_publish_entry_slot;
+      if (user_pre_entry_slot != user_pre_tramp_slot) {
+        prev_user_entry = __atomic_load_n(user_pre_entry_slot, __ATOMIC_ACQUIRE);
+        has_user_pre_entry = true;
+        __atomic_store_n(user_pre_entry_slot, active_orig_relay->code, __ATOMIC_RELEASE);
+      }
+    }
+    local_opts.struct_size = sizeof(local_opts);
+    local_opts.pre_publish_trampoline_slot = &active_orig_relay->target;
+    local_opts.pre_publish_entry_slot = nullptr;
+  }
+#endif
+  void* const replacement = entry->replacement;
+  void* const hook_data = entry->hook_user_data;
+  const auto instrument_fn = entry->instrument_fn;
+  const auto saved_listener = entry->saved_listener;
+  const pid_t install_pid = raw_sys::sys_getpid();
+  const SymbolHookPin install_pin(entry);
+  auto handle_failed_direct = [&]() noexcept -> bool {
+    if (direct_h->phase == HookPhase::RestoredPendingReclaim) {
+      if (uninstall_direct(direct_h, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES, caller_pc) ==
+          YUKIIHOOK_C_SUCCESS) {
+        free_hook_handle(direct_h);
+      } else {
+        abandon_direct(direct_h);
+      }
+      direct_h = nullptr;
+      return true;
+    }
+    if (direct_h->phase == HookPhase::Indeterminate
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+        || direct_h->intel_state != nullptr
+#endif
+    ) {
+      abandon_direct(direct_h);
+      direct_h = nullptr;
+      return true;
+    }
+    free_hook_handle(direct_h);
+    direct_h = nullptr;
+    return false;
+  };
+  {
+    arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+    set_installing_state_locked(entry, raw_sys::sys_gettid(), query.instance_token, query.dso_base,
+                                query.dso_end, target_for_install, query.target_is_anonymous);
+  }
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  struct ActiveRelayRefsGuard {
+    engine_internal::ProxyRecord* proxy = nullptr;
+    engine_internal::ChainActivePin* pin = nullptr;
+    ~ActiveRelayRefsGuard() { release_orig_relay_refs(proxy, pin); }
+  } active_refs{};
+#endif
+  {
+    const NativeManagerUnlock unlocked(op_mutex_);
+    for (unsigned attempt = 0U; attempt != 12U; ++attempt) {
+      local_diag = {};
+      local_diag.struct_size = sizeof(local_diag);
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+      UnwindProviderError provider_error{};
+      if (!prepare_unwind_providers_if_needed(&provider_error)) {
+        rc = unwind_preflight_error(provider_error);
+        local_diag.error = rc;
+        local_diag.stage = YUKIIHOOK_C_STAGE_VALIDATE;
         break;
       }
-      direct_h->skip_provider_lease = true;
-      rc = install_instrument(target_for_install, entry->instrument_fn, entry->hook_user_data,
-                              &local_opts, direct_h, caller_pc);
-      if (rc != YUKIIHOOK_C_SUCCESS) {
-        if (direct_h->phase == HookPhase::Indeterminate) {
-          abandon_direct(direct_h);
-          direct_h = nullptr;
+#endif
+      if (kind == SymHookKind::kAttach) {
+        rc = attach_listener(target_for_install, &saved_listener, &local_opts, &listener_h, true,
+                             caller_pc);
+      } else if (kind == SymHookKind::kInstrument) {
+        direct_h = alloc_hook_handle();
+        if (direct_h == nullptr) {
+          rc = YUKIIHOOK_C_OUT_OF_MEMORY;
           break;
         }
-        free_hook_handle(direct_h);
-        direct_h = nullptr;
-      }
-    } else if ((entry->sym_flags & YUKIIHOOK_C_SYM_HOOK_CHAIN) != 0U) {
-      void** chain_slot = entry->has_install_opts &&
-                                  entry->saved_install_opts.pre_publish_trampoline_slot != nullptr
-                              ? entry->saved_install_opts.pre_publish_trampoline_slot
-                              : &orig;
-      if (entry->kind == SymHookKind::kClosure) {
-        rc = chain_hook_closure_install(target_for_install, entry->replacement,
-                                        entry->hook_user_data, &local_opts, chain_slot, &chain_n,
-                                        true, caller_pc);
+        direct_h->skip_provider_lease = true;
+        rc = install_instrument(target_for_install, instrument_fn, hook_data, &local_opts, direct_h,
+                                caller_pc);
+        if (rc != YUKIIHOOK_C_SUCCESS && handle_failed_direct()) break;
+      } else if ((sym_flags & YUKIIHOOK_C_SYM_HOOK_CHAIN) != 0U) {
+        void** chain_slot = local_opts.pre_publish_trampoline_slot != nullptr
+                                ? local_opts.pre_publish_trampoline_slot
+                                : &orig;
+        if (kind == SymHookKind::kClosure) {
+          rc = chain_hook_closure_install(target_for_install, replacement, hook_data, &local_opts,
+                                          chain_slot, &chain_n, true, caller_pc);
+        } else {
+          rc = chain_hook_install(target_for_install, replacement, &local_opts, chain_slot, true,
+                                  caller_pc, &chain_n);
+        }
+        if (rc == YUKIIHOOK_C_SUCCESS && chain_slot != &orig) {
+          orig = __atomic_load_n(chain_slot, __ATOMIC_ACQUIRE);
+        }
       } else {
-        rc = chain_hook_install(target_for_install, entry->replacement, &local_opts, chain_slot,
-                                true, caller_pc, &chain_n);
-      }
-      if (rc == YUKIIHOOK_C_SUCCESS && chain_slot != &orig) {
-        orig = __atomic_load_n(chain_slot, __ATOMIC_ACQUIRE);
-      }
-    } else {
-      direct_h = alloc_hook_handle();
-      if (direct_h == nullptr) {
-        rc = YUKIIHOOK_C_OUT_OF_MEMORY;
-        break;
-      }
-      direct_h->skip_provider_lease = true;
-      if (entry->kind == SymHookKind::kClosure) {
-        rc = install_closure_direct(target_for_install, entry->replacement, entry->hook_user_data,
-                                    &local_opts, direct_h, &orig, caller_pc);
-      } else {
-        rc = install_direct(target_for_install, entry->replacement, &local_opts, direct_h, &orig,
-                            caller_pc);
-      }
-      if (rc != YUKIIHOOK_C_SUCCESS) {
-        if (direct_h->phase == HookPhase::Indeterminate) {
-          abandon_direct(direct_h);
-          direct_h = nullptr;
+        direct_h = alloc_hook_handle();
+        if (direct_h == nullptr) {
+          rc = YUKIIHOOK_C_OUT_OF_MEMORY;
           break;
         }
-        free_hook_handle(direct_h);
+        direct_h->skip_provider_lease = true;
+        if (kind == SymHookKind::kClosure) {
+          rc = install_closure_direct(target_for_install, replacement, hook_data, &local_opts,
+                                      direct_h, &orig, caller_pc);
+        } else {
+          rc = install_direct(target_for_install, replacement, &local_opts, direct_h, &orig,
+                              caller_pc);
+        }
+        if (rc != YUKIIHOOK_C_SUCCESS && handle_failed_direct()) break;
+      }
+      if (rc != YUKIIHOOK_C_CONCURRENT_UNSAFE) break;
+      raw_sys::sys_sched_yield();
+    }
+    if (rc != YUKIIHOOK_C_SUCCESS) {
+      if (listener_h != nullptr) {
+        abandon_listener(listener_h);
+        listener_h = nullptr;
+      }
+      if (chain_n != nullptr) {
+        abandon_chain_node(chain_n);
+        chain_n = nullptr;
+      }
+      if (direct_h != nullptr) {
+        abandon_direct(direct_h);
         direct_h = nullptr;
       }
     }
-    if (rc != YUKIIHOOK_C_CONCURRENT_UNSAFE) break;
-    raw_sys::sys_sched_yield();
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+    else if (active_orig_relay != nullptr && raw_sys::sys_getpid() == install_pid &&
+             !entry->abandoned.load(std::memory_order_acquire)) {
+      if (direct_h != nullptr) {
+        active_refs.proxy = static_cast<engine_internal::ProxyRecord*>(direct_h->proxy_record);
+        engine_internal::proxy_acquire(active_refs.proxy);
+        active_refs.pin = static_cast<engine_internal::ChainActivePin*>(direct_h->extra_active_pin);
+        engine_internal::chain_pin_acquire(active_refs.pin);
+      } else if (chain_n != nullptr) {
+        engine_internal::chain_node_acquire_active_refs(chain_n, &active_refs.proxy,
+                                                        &active_refs.pin);
+      }
+    }
+#endif
+  }
+  if (raw_sys::sys_getpid() != install_pid) {
+    // Reentrant fork invalidates the in-flight admission. Preserve native
+    // owners in the child without announcing a completed SymbolHook.
+    {
+      arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+      entry->direct_hook = direct_h;
+      entry->chain_node = chain_n;
+      entry->listener_handle = listener_h;
+      clear_installing_state_locked(entry);
+    }
+    arena::free_obj(tx_ctx);
+    return fail_activation(YUKIIHOOK_C_FORK_CHILD_UNAVAILABLE, target_for_install, true, nullptr);
+  }
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  const bool indeterminate_relay_published =
+      active_orig_relay != nullptr && rc == YUKIIHOOK_C_INDETERMINATE && [&]() noexcept {
+        void* const cur = __atomic_load_n(&active_orig_relay->target, __ATOMIC_ACQUIRE);
+        return cur != nullptr && cur != prev_relay_target;
+      }();
+  if (indeterminate_relay_published) {
+    active_orig_relay->pinned_live = true;
+  }
+#endif
+  if (entry->abandoned.load(std::memory_order_acquire)) {
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+    if (active_orig_relay != nullptr && rc != YUKIIHOOK_C_SUCCESS &&
+        !indeterminate_relay_published) {
+      if (has_user_pre_tramp && user_pre_tramp_slot != nullptr) {
+        __atomic_store_n(user_pre_tramp_slot, prev_user_tramp, __ATOMIC_RELEASE);
+      }
+      if (has_user_pre_entry && user_pre_entry_slot != nullptr) {
+        __atomic_store_n(user_pre_entry_slot, prev_user_entry, __ATOMIC_RELEASE);
+      }
+      if (!active_orig_relay->pinned_live && !relay_has_active_calls(active_orig_relay)) {
+        __atomic_store_n(&active_orig_relay->target, nullptr, __ATOMIC_RELEASE);
+      }
+    }
+#endif
+    {
+      const NativeManagerUnlock unlocked(op_mutex_);
+      if (listener_h != nullptr) abandon_listener(listener_h);
+      if (chain_n != nullptr) abandon_chain_node(chain_n);
+      if (direct_h != nullptr) abandon_direct(direct_h);
+    }
+    {
+      arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+      clear_installing_state_locked(entry);
+    }
+    unlink_entry_locked(entry);
+    release_symbol_hook(entry);
+    arena::free_obj(tx_ctx);
+    return YUKIIHOOK_C_NOT_FOUND;
+  }
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  if (active_orig_relay != nullptr) {
+    if (rc == YUKIIHOOK_C_SUCCESS) {
+      orig = active_orig_relay->code;
+    } else if (!indeterminate_relay_published) {
+      if (has_user_pre_tramp && user_pre_tramp_slot != nullptr) {
+        __atomic_store_n(user_pre_tramp_slot, prev_user_tramp, __ATOMIC_RELEASE);
+      }
+      if (has_user_pre_entry && user_pre_entry_slot != nullptr) {
+        __atomic_store_n(user_pre_entry_slot, prev_user_entry, __ATOMIC_RELEASE);
+      }
+      if (!active_orig_relay->pinned_live && !relay_has_active_calls(active_orig_relay)) {
+        __atomic_store_n(&active_orig_relay->target, nullptr, __ATOMIC_RELEASE);
+      }
+    }
+  }
+#endif
+  {
+    arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+    clear_installing_state_locked(entry);
   }
 
   if (caller_diag != nullptr &&
@@ -1579,9 +2080,8 @@ bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_h
     uint32_t eff_dev_maj = query.vma_dev_major;
     uint32_t eff_dev_min = query.vma_dev_minor;
     uint64_t eff_file_off = query.vma_file_offset;
-    if (effective_target != target_for_install && effective_target != nullptr) {
-      const uintptr_t eff_raw =
-          strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(effective_target)) & ~uintptr_t{1};
+    if (effective_target != query.resolved_addr && effective_target != nullptr) {
+      const uintptr_t eff_raw = clean_code_address(reinterpret_cast<uintptr_t>(effective_target));
       if (query.instance_token == 0U) {
         snapshot_vma_identity(eff_raw, &eff_have_vma, &eff_inode, &eff_dev_maj, &eff_dev_min,
                               &eff_file_off);
@@ -1601,14 +2101,16 @@ bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_h
       arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
       epoch = ++next_install_epoch_;
       entry->install_epoch = epoch;
+      entry->tx_pending = active_tx;
       entry->tx_done_while_uninstalling = false;
       entry->tx_rolled_back_while_uninstalling = false;
       entry->tx_indeterminate_while_uninstalling = false;
-      entry->notified_installed = !active_tx;
+      entry->notified_installed = !active_tx || suppress_installed_cb;
       entry->direct_hook = direct_h;
       entry->chain_node = chain_n;
       entry->listener_handle = listener_h;
       entry->resolved_addr = effective_target;
+      entry->symbol_addr = query.resolved_addr;
       entry->original = orig;
       entry->dso_load_bias = query.dso_load_bias;
       entry->dso_base = query.dso_base;
@@ -1629,7 +2131,20 @@ bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_h
       entry->target_is_anonymous = provisional_anon;
       entry->last_error = YUKIIHOOK_C_SUCCESS;
       entry->state = YUKIIHOOK_C_SYM_STATE_INSTALLED;
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+      if (active_orig_relay != nullptr) {
+        engine_internal::ProxyRecord* swap_proxy = active_orig_relay->active_proxy;
+        active_orig_relay->active_proxy = active_refs.proxy;
+        active_refs.proxy = swap_proxy;
+        engine_internal::ChainActivePin* swap_pin = active_orig_relay->active_chain_pin;
+        active_orig_relay->active_chain_pin = active_refs.pin;
+        active_refs.pin = swap_pin;
+      }
+#endif
     }
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+    release_orig_relay_refs(active_refs.proxy, active_refs.pin);
+#endif
     bool deferred_cb_to_tx = false;
     if (active_tx && tx_ctx != nullptr) {
       retain_symbol_hook(entry);
@@ -1641,7 +2156,23 @@ bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_h
       tx_ctx->direct_h = direct_h;
       tx_ctx->chain_n = chain_n;
       tx_ctx->listener_h = listener_h;
-      if (register_tx_lifecycle_callback(
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+      tx_ctx->orig_relay = active_orig_relay;
+      if (tx_ctx->orig_relay != nullptr) {
+        tx_ctx->orig_relay->tx_refs.fetch_add(1U, std::memory_order_relaxed);
+      }
+      const bool attached_user_slots =
+          (!has_user_pre_tramp && !has_user_pre_entry)
+              ? true
+              : attach_tx_extra_pre_slots(
+                    direct_h, chain_n, has_user_pre_tramp ? user_pre_tramp_slot : nullptr,
+                    prev_user_tramp, has_user_pre_entry ? user_pre_entry_slot : nullptr,
+                    prev_user_entry);
+#else
+      const bool attached_user_slots = true;
+#endif
+      if (attached_user_slots &&
+          register_tx_lifecycle_callback(
               [](void* raw, bool committed) noexcept {
                 auto* c = static_cast<SymTxCtx*>(raw);
                 CallbackDispatch deferred_cb{};
@@ -1656,7 +2187,8 @@ bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_h
                     arena::LockGuard<arena::InternalMutex> op_lock(c->mgr->op_mutex_);
                     arena::LockGuard<arena::InternalMutex> st_lock(c->mgr->state_mutex_);
                     yukiihook_c_symbol_hook* e = c->entry;
-                    if (!e->unlinked && e->state == YUKIIHOOK_C_SYM_STATE_INSTALLED &&
+                    if (!e->abandoned.load(std::memory_order_acquire) && !e->unlinked &&
+                        e->state == YUKIIHOOK_C_SYM_STATE_INSTALLED &&
                         e->install_epoch == c->epoch && e->resolved_addr == c->resolved_addr &&
                         e->direct_hook == c->direct_h && e->chain_node == c->chain_n &&
                         e->listener_handle == c->listener_h) {
@@ -1668,10 +2200,12 @@ bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_h
                       const bool any_indet = direct_indet || chain_indet || listener_indet;
                       if (e->uninstalling) {
                         // Hand off teardown ownership to the in-flight uninstall() call.
+                        e->tx_pending = false;
                         e->tx_done_while_uninstalling = true;
                         e->tx_rolled_back_while_uninstalling = true;
                         if (any_indet) e->tx_indeterminate_while_uninstalling = true;
                       } else {
+                        e->tx_pending = false;
                         if (direct_indet) {
                           to_abandon = dh;
                         } else {
@@ -1685,6 +2219,19 @@ bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_h
                         if (listener_indet) {
                           listener_to_abandon = e->listener_handle;
                         }
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+                        if (e->orig_relay != nullptr) {
+                          if (any_indet) {
+                            if (__atomic_load_n(&e->orig_relay->target, __ATOMIC_ACQUIRE) !=
+                                nullptr) {
+                              e->orig_relay->pinned_live = true;
+                            }
+                          } else if (!e->orig_relay->pinned_live &&
+                                     !relay_has_active_calls(e->orig_relay)) {
+                            __atomic_store_n(&e->orig_relay->target, nullptr, __ATOMIC_RELEASE);
+                          }
+                        }
+#endif
                         e->direct_hook = nullptr;
                         e->chain_node = nullptr;
                         e->listener_handle = nullptr;
@@ -1740,7 +2287,8 @@ bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_h
                     arena::LockGuard<arena::InternalMutex> op_lock(c->mgr->op_mutex_);
                     arena::LockGuard<arena::InternalMutex> st_lock(c->mgr->state_mutex_);
                     yukiihook_c_symbol_hook* e = c->entry;
-                    if (!e->unlinked && e->state == YUKIIHOOK_C_SYM_STATE_INSTALLED &&
+                    if (!e->abandoned.load(std::memory_order_acquire) && !e->unlinked &&
+                        e->state == YUKIIHOOK_C_SYM_STATE_INSTALLED &&
                         e->install_epoch == c->epoch && e->resolved_addr == c->resolved_addr &&
                         e->direct_hook == c->direct_h && e->chain_node == c->chain_n &&
                         e->listener_handle == c->listener_h) {
@@ -1750,9 +2298,17 @@ bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_h
                       const bool listener_indet = listener_is_tx_indeterminate(e->listener_handle);
                       const bool any_indet = direct_indet || chain_indet || listener_indet;
                       if (e->uninstalling) {
+                        e->tx_pending = false;
                         e->tx_done_while_uninstalling = true;
                         if (any_indet) e->tx_indeterminate_while_uninstalling = true;
                       } else if (any_indet) {
+                        e->tx_pending = false;
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+                        if (e->orig_relay != nullptr &&
+                            __atomic_load_n(&e->orig_relay->target, __ATOMIC_ACQUIRE) != nullptr) {
+                          e->orig_relay->pinned_live = true;
+                        }
+#endif
                         to_abandon = e->direct_hook;
                         chain_to_abandon = e->chain_node;
                         listener_to_abandon = e->listener_handle;
@@ -1774,6 +2330,7 @@ bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_h
                                          nullptr};
                         }
                       } else {
+                        e->tx_pending = false;
                         e->notified_installed = true;
                         if (e->callback != nullptr) {
                           retain_symbol_hook(e);
@@ -1796,12 +2353,22 @@ bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_h
                   if (to_abandon != nullptr) abandon_direct(to_abandon);
                 }
                 invoke_and_release_callback(deferred_cb);
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+                if (c->orig_relay != nullptr) {
+                  c->orig_relay->tx_refs.fetch_sub(1U, std::memory_order_acq_rel);
+                }
+#endif
                 release_symbol_hook(c->entry);
                 arena::free_obj(c);
               },
               tx_ctx)) {
         deferred_cb_to_tx = true;
       } else {
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+        if (tx_ctx->orig_relay != nullptr) {
+          tx_ctx->orig_relay->tx_refs.fetch_sub(1U, std::memory_order_acq_rel);
+        }
+#endif
         release_symbol_hook(entry);
         arena::free_obj(tx_ctx);
         (void)teardown_installed_entry_locked(entry, true, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES);
@@ -1809,7 +2376,22 @@ bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_h
           arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
           entry->resolved_addr = effective_target;
           entry->original = nullptr;
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+          if (!attached_user_slots) {
+            if (has_user_pre_tramp && user_pre_tramp_slot != nullptr) {
+              __atomic_store_n(user_pre_tramp_slot, prev_user_tramp, __ATOMIC_RELEASE);
+            }
+            if (has_user_pre_entry && user_pre_entry_slot != nullptr) {
+              __atomic_store_n(user_pre_entry_slot, prev_user_entry, __ATOMIC_RELEASE);
+            }
+          }
+          if (entry->orig_relay != nullptr && !entry->orig_relay->pinned_live &&
+              !relay_has_active_calls(entry->orig_relay)) {
+            __atomic_store_n(&entry->orig_relay->target, nullptr, __ATOMIC_RELEASE);
+          }
+#endif
           entry->notified_installed = false;
+          entry->tx_pending = false;
           entry->last_error = YUKIIHOOK_C_OUT_OF_MEMORY;
           entry->state = YUKIIHOOK_C_SYM_STATE_FAILED;
         }
@@ -1828,7 +2410,8 @@ bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_h
         return YUKIIHOOK_C_OUT_OF_MEMORY;
       }
     }
-    if (!deferred_cb_to_tx && cb_out != nullptr && entry->callback != nullptr) {
+    if (!suppress_installed_cb && !deferred_cb_to_tx && cb_out != nullptr &&
+        entry->callback != nullptr) {
       release_callback_dispatch(*cb_out);
       retain_symbol_hook(entry);
       const uint64_t cb_epoch = register_pending_installed_cb(entry, raw_sys::sys_gettid());
@@ -1843,13 +2426,22 @@ bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_h
     }
   } else {
     if (tx_ctx != nullptr) arena::free_obj(tx_ctx);
+#if defined(__x86_64__) || defined(__i386__)
+    constexpr size_t kMinExecProbe = 1U;
+#else
+    constexpr size_t kMinExecProbe = 2U;
+#endif
     const bool unmapped_mid_install =
         rc != YUKIIHOOK_C_INDETERMINATE && rc != YUKIIHOOK_C_UNSUPPORTED_ARCHITECTURE &&
         (entry->sym_flags & YUKIIHOOK_C_SYM_HOOK_AUTO_REHOOK) != 0U &&
         !bounds_detail::exec_addr_readable(
-            strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(effective_target)) & ~uintptr_t{1}, 2U);
+            clean_code_address(reinterpret_cast<uintptr_t>(effective_target)), kMinExecProbe);
     if (unmapped_mid_install) {
       arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+      clear_entry_inactive_metadata_locked(entry);
+      entry->direct_hook = nullptr;
+      entry->chain_node = nullptr;
+      entry->listener_handle = nullptr;
       entry->resolved_addr = nullptr;
       entry->last_error = YUKIIHOOK_C_SUCCESS;
       entry->state = YUKIIHOOK_C_SYM_STATE_PENDING;
@@ -1857,8 +2449,10 @@ bool SymbolHookManager::can_teardown_entry_now_locked(const yukiihook_c_symbol_h
     }
     {
       arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
-      entry->chain_node = chain_n;
-      entry->listener_handle = listener_h;
+      clear_entry_inactive_metadata_locked(entry);
+      entry->direct_hook = nullptr;
+      entry->chain_node = nullptr;
+      entry->listener_handle = nullptr;
       entry->resolved_addr = effective_target;
       entry->last_error = rc;
       entry->state = YUKIIHOOK_C_SYM_STATE_FAILED;
@@ -1877,9 +2471,20 @@ void SymbolHookManager::sanitize_after_fork_child(pid_t parent_tid, pid_t child_
   sync_sys_mutex_.reset_after_fork();
   op_mutex_.reset_after_fork();
   state_mutex_.reset_after_fork();
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  retired_relay_mutex_.reset_after_fork();
+#endif
+  monitor_operation_ = false;
   for (yukiihook_c_symbol_hook* e = entries_; e != nullptr; e = e->next) {
     e->uninstalling = false;
+    clear_installing_state_locked(e);
     e->suppress_rehook_count = 0U;
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+    if (e->orig_relay != nullptr) {
+      engine_internal::reset_proxy_fork_counts(e->orig_relay->active_proxy);
+      engine_internal::reset_chain_pin_fork_counts(e->orig_relay->active_chain_pin);
+    }
+#endif
     e->cb_mutex.reset_after_fork();
     ActiveObserverCall** pp = &e->active_calls;
     while (*pp != nullptr) {
@@ -1933,6 +2538,12 @@ void SymbolHookManager::sanitize_after_fork_child(pid_t parent_tid, pid_t child_
       }
     }
   }
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  for (SymOrigRelay* r = retired_relays_; r != nullptr; r = r->retired_next) {
+    engine_internal::reset_proxy_fork_counts(r->active_proxy);
+    engine_internal::reset_chain_pin_fork_counts(r->active_chain_pin);
+  }
+#endif
 }
 
 [[nodiscard]] bool SymbolHookManager::has_deferred_fork_overflows() const noexcept {
@@ -1948,6 +2559,136 @@ void SymbolHookManager::drain_deferred_fork_overflows() noexcept {
     cur = next;
   }
 }
+
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+int32_t SymbolHookManager::ensure_orig_relay(yukiihook_c_symbol_hook* entry,
+                                             SymOrigRelay** out_relay) noexcept {
+  if (out_relay == nullptr) return YUKIIHOOK_C_INVALID_ARGUMENT;
+  {
+    arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+    if (entry->orig_relay != nullptr) {
+      *out_relay = entry->orig_relay;
+      return YUKIIHOOK_C_SUCCESS;
+    }
+  }
+  auto* relay = arena::alloc_obj<SymOrigRelay>();
+  if (relay == nullptr) return YUKIIHOOK_C_OUT_OF_MEMORY;
+  auto slot = island_pool().alloc_any(
+      PROT_READ | PROT_EXEC, [](uintptr_t) noexcept { return true; },
+      !symbol_monitor_active_on_current_thread(), 0);
+  if (!slot) {
+    arena::free_obj(relay);
+    return YUKIIHOOK_C_NO_TRAMPOLINE_MAPPING;
+  }
+  const uintptr_t slot_addr = reinterpret_cast<uintptr_t>(&relay->target);
+#if YUKIIHOOK_ARCH_X64
+  uint8_t stub[18]{0xf3U, 0x0fU, 0x1eU, 0xfaU, 0x49U, 0xbbU};
+  const uint64_t val64 = static_cast<uint64_t>(slot_addr);
+  for (size_t i = 0U; i != 8U; ++i)
+    stub[6U + i] = static_cast<uint8_t>((val64 >> (i * 8U)) & 0xffU);
+  stub[14] = 0x3eU;
+  stub[15] = 0x41U;
+  stub[16] = 0xffU;
+  stub[17] = 0x23U;
+#else
+  uint8_t stub[11]{0xf3U, 0x0fU, 0x1eU, 0xfbU, 0x3eU, 0xffU, 0x25U};
+  const uint32_t val32 = static_cast<uint32_t>(slot_addr);
+  for (size_t i = 0U; i != 4U; ++i)
+    stub[7U + i] = static_cast<uint8_t>((val32 >> (i * 8U)) & 0xffU);
+#endif
+  bool indeterminate = false;
+  if (!island_pool().commit_slot(slot, stub, sizeof(stub), &indeterminate)) {
+    if (indeterminate) {
+      arena::mark_bypassed_pinned(relay);
+      void* dead_code = slot.release(&relay->pooled, &relay->pool_gen);
+      relay->code = dead_code;
+      island_pool().set_slot_bypassed_expected(dead_code, relay->pooled, relay->pool_gen, true);
+      return YUKIIHOOK_C_INDETERMINATE;
+    }
+    arena::free_obj(relay);
+    return YUKIIHOOK_C_NO_TRAMPOLINE_MAPPING;
+  }
+  relay->code = slot.release(&relay->pooled, &relay->pool_gen);
+  arena::LockGuard<arena::InternalMutex> st_lock(state_mutex_);
+  entry->orig_relay = relay;
+  *out_relay = relay;
+  return YUKIIHOOK_C_SUCCESS;
+}
+
+void SymbolHookManager::retire_orig_relay(SymOrigRelay* relay, bool abandoned_live) noexcept {
+  if (relay == nullptr) return;
+  if ((abandoned_live || relay->pinned_live) &&
+      __atomic_load_n(&relay->target, __ATOMIC_ACQUIRE) != nullptr) {
+    release_orig_relay_refs(relay->active_proxy, relay->active_chain_pin);
+    arena::mark_bypassed_pinned(relay);
+    if (relay->code != nullptr) {
+      island_pool().set_slot_bypassed_expected(relay->code, relay->pooled, relay->pool_gen, true);
+    }
+    return;
+  }
+  if (relay->active_proxy == nullptr && relay->active_chain_pin == nullptr) {
+    __atomic_store_n(&relay->target, nullptr, __ATOMIC_RELEASE);
+  }
+  relay->retired_ready_ns = alloc_detail::ready_ns_after(alloc_detail::current_reclaim_grace_ns());
+  arena::LockGuard<arena::InternalMutex> lock(retired_relay_mutex_);
+  relay->retired_next = retired_relays_;
+  retired_relays_ = relay;
+}
+
+void SymbolHookManager::drain_orig_relays(bool force) noexcept {
+  if (alloc_detail::current_reclaim_mode() == YUKIIHOOK_C_RECLAIM_NEVER) return;
+  const uint64_t now = raw_sys::sys_clock_monotonic_ns();
+  for (;;) {
+    SymOrigRelay* candidate = nullptr;
+    {
+      arena::LockGuard<arena::InternalMutex> lock(retired_relay_mutex_);
+      SymOrigRelay** pp = &retired_relays_;
+      while (*pp != nullptr) {
+        SymOrigRelay* cur = *pp;
+        if (cur->tx_refs.load(std::memory_order_acquire) == 0U && !relay_has_active_calls(cur) &&
+            (force || now >= cur->retired_ready_ns)) {
+          *pp = cur->retired_next;
+          cur->retired_next = nullptr;
+          candidate = cur;
+          break;
+        }
+        pp = &cur->retired_next;
+      }
+    }
+    if (candidate == nullptr) break;
+    __atomic_store_n(&candidate->target, nullptr, __ATOMIC_RELEASE);
+    bool busy = false;
+    if (candidate->code != nullptr && !single_threaded_process() && !is_thread_batch_quiesced()) {
+      const uintptr_t begin = reinterpret_cast<uintptr_t>(candidate->code);
+      const uintptr_t end = begin + (YUKIIHOOK_ARCH_X64 ? 18U : 11U);
+      quiesce_detail::GuardRange range{begin, end, 0U, 0U, nullptr, 0U, false};
+      acquire_userspace_patch_lock();
+      QuiesceGuard guard;
+      busy = !guard.acquire_batch(&range, 1U);
+      guard.release();
+      release_userspace_patch_lock();
+    }
+    if (busy) {
+      candidate->retired_ready_ns =
+          alloc_detail::ready_ns_after(alloc_detail::current_reclaim_grace_ns());
+      arena::LockGuard<arena::InternalMutex> lock(retired_relay_mutex_);
+      candidate->retired_next = retired_relays_;
+      retired_relays_ = candidate;
+      break;
+    }
+    release_orig_relay_refs(candidate->active_proxy, candidate->active_chain_pin);
+    if (candidate->code != nullptr) {
+      island_pool().release_slot_expected(candidate->code, candidate->pooled, candidate->pool_gen);
+      candidate->code = nullptr;
+    }
+    arena::free_obj(candidate);
+  }
+}
+
+void retire_symbol_orig_relay(SymOrigRelay* relay, bool abandoned_live) noexcept {
+  symbol_manager().retire_orig_relay(relay, abandoned_live);
+}
+#endif
 
 }  // namespace yukiihook::detail::symbol_internal
 
@@ -2045,7 +2786,7 @@ int32_t symbol_hook_trim_idle_tls(bool single_threaded) noexcept {
   if (!symbol_internal::linker_monitor_trim_idle_tables(single_threaded)) {
     return YUKIIHOOK_C_CONCURRENT_UNSAFE;
   }
-#if defined(__ANDROID__) && (defined(__aarch64__) || defined(__arm__))
+#if defined(__ANDROID__) && YUKIIHOOK_ARCH_SUPPORTED
   if (!symbol_internal::trim_all_deferred_cbs_tables(single_threaded)) {
     return YUKIIHOOK_C_CONCURRENT_UNSAFE;
   }
@@ -2055,7 +2796,7 @@ int32_t symbol_hook_trim_idle_tls(bool single_threaded) noexcept {
 
 bool symbol_hook_sanitize_after_fork_child(pid_t parent_tid, pid_t child_tid) noexcept {
   symbol_internal::linker_monitor_sanitize_after_fork_child(parent_tid, child_tid);
-#if defined(__ANDROID__) && (defined(__aarch64__) || defined(__arm__))
+#if defined(__ANDROID__) && YUKIIHOOK_ARCH_SUPPORTED
   symbol_internal::sanitize_all_deferred_cbs_after_fork_child(parent_tid);
 #endif
   symbol_internal::symbol_manager().sanitize_after_fork_child(parent_tid, child_tid);
@@ -2064,6 +2805,14 @@ bool symbol_hook_sanitize_after_fork_child(pid_t parent_tid, pid_t child_tid) no
 
 void symbol_hook_drain_deferred_fork_cleanup() noexcept {
   symbol_internal::symbol_manager().drain_deferred_fork_overflows();
+}
+
+void drain_symbol_orig_relays(bool force) noexcept {
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  symbol_internal::symbol_manager().drain_orig_relays(force);
+#else
+  (void)force;
+#endif
 }
 
 }  // namespace yukiihook::detail

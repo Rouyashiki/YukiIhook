@@ -37,6 +37,13 @@
 #endif
 #include "internal/symbol_hook.hpp"
 #include "internal/trap_dispatch.hpp"
+#include "internal/unwind_provider.hpp"
+#include "internal/x86_dispatch.hpp"
+#if defined(__x86_64__) || defined(__i386__)
+#include "internal/x64_call.hpp"
+#include "internal/x64_listener.hpp"
+#include "internal/x64_proxy.hpp"
+#endif
 
 #pragma GCC visibility push(hidden)
 
@@ -186,7 +193,6 @@ __attribute__((visibility("hidden"), used)) void yukiihook_proxy_exit_gcs(
 __attribute__((visibility("hidden"))) void yukiihook_proxy_dispatch_a64() noexcept;
 __attribute__((visibility("hidden"))) void yukiihook_proxy_dispatch_a64_end() noexcept;
 __attribute__((visibility("hidden"))) void yukiihook_proxy_dispatch_gcs_a64() noexcept;
-extern const char yukiihook_proxy_gcs_target_return_a64[] __attribute__((visibility("hidden")));
 __attribute__((visibility("hidden"))) void yukiihook_proxy_dispatch_gcs_a64_end() noexcept;
 __attribute__((visibility("hidden"))) void yukiihook_proxy_exit_a64() noexcept;
 #if YUKIIHOOK_ENABLE_INSTRUMENT
@@ -207,17 +213,11 @@ __attribute__((visibility("hidden"), used)) void yukiihook_listener_exit_gcs(
 __attribute__((visibility("hidden"))) void yukiihook_listener_dispatch_a64() noexcept;
 __attribute__((visibility("hidden"))) void yukiihook_listener_dispatch_a64_end() noexcept;
 __attribute__((visibility("hidden"))) void yukiihook_listener_dispatch_gcs_a64() noexcept;
-extern const char yukiihook_listener_gcs_target_return_a64[] __attribute__((visibility("hidden")));
 __attribute__((visibility("hidden"))) void yukiihook_listener_dispatch_gcs_a64_end() noexcept;
 __attribute__((visibility("hidden"))) void yukiihook_listener_exit_a64() noexcept;
 #endif
 __attribute__((visibility("hidden"))) void yukiihook_a64_unwind_slots_base() noexcept;
-__attribute__((
-    visibility("hidden"))) extern uintptr_t yukiihook_a64_unwind_lr[kA64TotalUnwindSlots];
-__attribute__((visibility("hidden"))) extern uint32_t yukiihook_a64_vec_caps;
-__attribute__((visibility("hidden"))) extern uint32_t yukiihook_a64_active_full_sve_exits;
 #elif defined(__arm__)
-__attribute__((visibility("hidden"))) extern uint32_t yukiihook_a32_vfp_mode;
 // Return uint64_t so AAPCS32 places target in r0 and override_lr in r1 without sret.
 __attribute__((visibility("hidden"), used)) uint64_t
 yukiihook_proxy_enter(void* raw_record, uintptr_t caller_lr, uintptr_t entry_sp,
@@ -272,17 +272,70 @@ __attribute__((visibility("hidden"), used)) uintptr_t yukiihook_resolve_thunk_ca
 
 namespace yukiihook::detail::engine_internal {
 
+[[nodiscard]] inline int32_t prepare_engine_dispatch() noexcept {
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+  if (!unwind_providers_ready() && symbol_monitor_active_on_current_thread() &&
+      !symbol_native_operation_allowed_on_current_thread()) {
+    return YUKIIHOOK_C_CONCURRENT_UNSAFE;
+  }
+  UnwindProviderError error{};
+  if (!prepare_unwind_providers_if_needed(&error)) return unwind_preflight_error(error);
+#endif
+  return YUKIIHOOK_C_SUCCESS;
+}
+
 struct CurrentHookContext {
   void* user_data = nullptr;
   void* original = nullptr;
   void* caller_address = nullptr;
 };
 
-[[maybe_unused]] [[nodiscard]] inline void* raw_stub_ptr(void* stub) noexcept {
-  return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(stub) & ~uintptr_t{1});
+[[nodiscard]] inline constexpr uintptr_t code_pointer_mask() noexcept {
+#if defined(__arm__)
+  return ~uintptr_t{1};
+#else
+  return UINTPTR_MAX;
+#endif
 }
 
-#if defined(__aarch64__) || defined(__arm__)
+[[maybe_unused]] [[nodiscard]] inline void* raw_stub_ptr(void* stub) noexcept {
+#if defined(__arm__)
+  return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(stub) & ~uintptr_t{1});
+#else
+  return stub;
+#endif
+}
+
+#if YUKIIHOOK_ARCH_SUPPORTED
+// The entire permanent text range is reserved, including interior addresses.
+// A malformed or stale static lease must never fall through to pool munmap.
+[[nodiscard]] inline bool is_static_dispatch_stub(const void* stub) noexcept {
+#if defined(__linux__) && defined(__x86_64__)
+  const uintptr_t address = reinterpret_cast<uintptr_t>(stub);
+  const uintptr_t begin = reinterpret_cast<uintptr_t>(&yukiihook_x64_entry_slots_base);
+  const uintptr_t end = reinterpret_cast<uintptr_t>(&yukiihook_x64_entry_slots_end);
+  return address >= begin && address < end;
+#else
+  (void)stub;
+  return false;
+#endif
+}
+
+// All entry users, metadata references and unwind readers must already be
+// retired. This helper routes ownership; it does not establish quiescence.
+inline void release_dispatch_stub_after_quiescence(void* stub, bool pooled,
+                                                   uint64_t generation) noexcept {
+  if (stub == nullptr) return;
+#if defined(__linux__) && defined(__x86_64__)
+  if (is_static_dispatch_stub(stub)) {
+    (void)arch::x64::release_entry_after_quiescence(
+        {reinterpret_cast<uintptr_t>(stub), generation});
+    return;
+  }
+#endif
+  island_pool().release_slot_expected(raw_stub_ptr(stub), pooled, generation);
+}
+
 [[maybe_unused]] [[nodiscard]] inline bool append_guard_range_checked(
     quiesce_detail::GuardRange* out, size_t* count_io, size_t cap, uintptr_t start, uintptr_t end,
     uintptr_t ret_start = 0U, uintptr_t ret_end = 0U) noexcept {
@@ -296,6 +349,9 @@ struct CurrentHookContext {
     void* stub, size_t span_bytes, quiesce_detail::GuardRange* out, size_t* count_io, size_t cap,
     uintptr_t ret_start = 0U, uintptr_t ret_end = 0U) noexcept {
   if (stub == nullptr) return true;
+#if defined(__linux__) && defined(__x86_64__)
+  if (is_static_dispatch_stub(stub)) span_bytes = arch::x64::kEntryStride;
+#endif
   const uintptr_t base = reinterpret_cast<uintptr_t>(raw_stub_ptr(stub));
   if (base == 0U || base > UINTPTR_MAX - span_bytes) return true;
   return append_guard_range_checked(out, count_io, cap, base, base + span_bytes, ret_start,
@@ -378,6 +434,79 @@ struct CurrentHookContext {
 #else
   (void)include_instrument;
 #endif
+#elif defined(__linux__) && defined(__x86_64__)
+
+#if YUKIIHOOK_ENABLE_LISTENER
+  if (include_listener) {
+    const uintptr_t l0 = reinterpret_cast<uintptr_t>(&yukiihook_listener_dispatch_x64);
+    const uintptr_t l1 = reinterpret_cast<uintptr_t>(&yukiihook_listener_dispatch_x64_end);
+    const uintptr_t e0 = reinterpret_cast<uintptr_t>(&yukiihook_listener_exit_x64);
+    const uintptr_t e1 = reinterpret_cast<uintptr_t>(&yukiihook_listener_exit_x64_end);
+    if (!append_guard_range_checked(out, count_io, cap, l0, l1, l0, l1) ||
+        !append_guard_range_checked(out, count_io, cap, e0, e1, e0, e1))
+      return false;
+  }
+#else
+  (void)include_listener;
+#endif
+#if YUKIIHOOK_ENABLE_INSTRUMENT
+  if (include_instrument) {
+    const uintptr_t i0 = reinterpret_cast<uintptr_t>(&yukiihook_instrument_dispatch_x64);
+    const uintptr_t i1 = reinterpret_cast<uintptr_t>(&yukiihook_instrument_dispatch_x64_end);
+    if (!append_guard_range_checked(out, count_io, cap, i0, i1, i0, i1)) return false;
+  }
+#else
+  (void)include_instrument;
+#endif
+  if (include_proxy || include_listener) {
+    const uintptr_t p0 = reinterpret_cast<uintptr_t>(&yukiihook_proxy_dispatch_x64);
+    const uintptr_t p1 = reinterpret_cast<uintptr_t>(&yukiihook_proxy_dispatch_x64_end);
+    const uintptr_t e0 = reinterpret_cast<uintptr_t>(&yukiihook_proxy_exit_x64);
+    const uintptr_t e1 = reinterpret_cast<uintptr_t>(&yukiihook_proxy_exit_x64_end);
+    const uintptr_t c0 = reinterpret_cast<uintptr_t>(&yukiihook_x64_call_slots_base);
+    const uintptr_t c1 = reinterpret_cast<uintptr_t>(&yukiihook_x64_call_slots_end);
+    if (!append_guard_range_checked(out, count_io, cap, p0, p1, p0, p1) ||
+        !append_guard_range_checked(out, count_io, cap, e0, e1, e0, e1) ||
+        !append_guard_range_checked(out, count_io, cap, c0, c1, c0, c1)) {
+      return false;
+    }
+  }
+#elif defined(__linux__) && defined(__i386__)
+
+#if YUKIIHOOK_ENABLE_LISTENER
+  if (include_listener) {
+    const uintptr_t l0 = reinterpret_cast<uintptr_t>(&yukiihook_listener_dispatch_x86);
+    const uintptr_t l1 = reinterpret_cast<uintptr_t>(&yukiihook_listener_dispatch_x86_end);
+    const uintptr_t e0 = reinterpret_cast<uintptr_t>(&yukiihook_listener_exit_x86);
+    const uintptr_t e1 = reinterpret_cast<uintptr_t>(&yukiihook_listener_exit_x86_end);
+    if (!append_guard_range_checked(out, count_io, cap, l0, l1, l0, l1) ||
+        !append_guard_range_checked(out, count_io, cap, e0, e1, e0, e1))
+      return false;
+  }
+#else
+  (void)include_listener;
+#endif
+#if YUKIIHOOK_ENABLE_INSTRUMENT
+  if (include_instrument) {
+    const uintptr_t i0 = reinterpret_cast<uintptr_t>(&yukiihook_instrument_dispatch_x86);
+    const uintptr_t i1 = reinterpret_cast<uintptr_t>(&yukiihook_instrument_dispatch_x86_end);
+    if (!append_guard_range_checked(out, count_io, cap, i0, i1, i0, i1)) return false;
+  }
+#else
+  (void)include_instrument;
+#endif
+  if (include_proxy || include_listener) {
+    const uintptr_t p0 = reinterpret_cast<uintptr_t>(&yukiihook_proxy_dispatch_x86);
+    const uintptr_t p1 = reinterpret_cast<uintptr_t>(&yukiihook_proxy_dispatch_x86_end);
+    const uintptr_t e0 = reinterpret_cast<uintptr_t>(&yukiihook_proxy_exit_x86);
+    const uintptr_t e1 = reinterpret_cast<uintptr_t>(&yukiihook_proxy_exit_x86_end);
+    const uintptr_t c0 = reinterpret_cast<uintptr_t>(&yukiihook_x86_unwind_slots_base);
+    const uintptr_t c1 = reinterpret_cast<uintptr_t>(&yukiihook_x86_unwind_slots_end);
+    if (!append_guard_range_checked(out, count_io, cap, p0, p1, p0, p1) ||
+        !append_guard_range_checked(out, count_io, cap, e0, e1, e0, e1) ||
+        !append_guard_range_checked(out, count_io, cap, c0, c1, c0, c1))
+      return false;
+  }
 #endif
   return true;
 }
@@ -385,6 +514,11 @@ struct CurrentHookContext {
 inline void scrub_guard_ranges(quiesce_detail::GuardRange* ranges, size_t cap) noexcept {
   volatile uint8_t* p = reinterpret_cast<volatile uint8_t*>(ranges);
   for (size_t i = 0U; i != cap * sizeof(quiesce_detail::GuardRange); ++i) p[i] = 0U;
+}
+
+inline void scrub_pc_relocs(quiesce_detail::PcRelocEntry* relocs, size_t cap) noexcept {
+  volatile uint8_t* p = reinterpret_cast<volatile uint8_t*>(relocs);
+  for (size_t i = 0U; i != cap * sizeof(quiesce_detail::PcRelocEntry); ++i) p[i] = 0U;
 }
 #endif
 
@@ -401,12 +535,13 @@ struct TxQueuedInstall {
   bool single_word_atomic = false;
   uint32_t selected_path = 0;
   uintptr_t caller_pc = 0;
-  void** pre_tramp_slot = nullptr;
-  void* prev_tramp_val = nullptr;
-  bool has_pre_tramp_slot = false;
-  void** pre_entry_slot = nullptr;
-  void* prev_entry_val = nullptr;
-  bool has_pre_entry_slot = false;
+  struct TxPreSlot {
+    void** slot = nullptr;
+    void* prev_val = nullptr;
+  };
+  static constexpr size_t kMaxPreSlots = 4U;
+  TxPreSlot pre_slots[kMaxPreSlots]{};
+  uint8_t pre_slot_count = 0U;
   void* rollback_chain_target = nullptr;
   void* rollback_chain_handler = nullptr;
   uint64_t rollback_chain_node_id = 0;
@@ -415,11 +550,26 @@ struct TxQueuedInstall {
   TxLifecycleCallbackFn lifecycle_cb = nullptr;
   void* lifecycle_ctx = nullptr;
   uint8_t patch_result = YUKIIHOOK_C_PATCH_RESULT_REJECTED;
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  uint8_t publish_result = YUKIIHOOK_C_PATCH_RESULT_REJECTED;
+  uint8_t restore_result = YUKIIHOOK_C_PATCH_RESULT_REJECTED;
+  PatchMigrationObservation migration{};
+#endif
   bool concurrent_rejected = false;
   bool sync_done = false;
   bool undo_sync_done = false;
   std::atomic<bool>* published_flag = nullptr;
 };
+
+inline void append_tx_pre_slot(TxQueuedInstall& it, void** slot, void* prev_val) noexcept {
+  if (slot == nullptr) return;
+  for (uint8_t k = 0U; k < it.pre_slot_count; ++k) {
+    if (it.pre_slots[k].slot == slot) return;
+  }
+  if (it.pre_slot_count < TxQueuedInstall::kMaxPreSlots) {
+    it.pre_slots[it.pre_slot_count++] = {slot, prev_val};
+  }
+}
 
 struct TxBatchList {
   static constexpr size_t kChunkCap = 32U;
@@ -438,13 +588,31 @@ struct TxBatchList {
 static_assert(std::is_trivially_destructible_v<TxBatchList>,
               "TxBatchList must remain trivially destructible");
 
-extern arena::InternalMutex g_tx_mutex;
+inline arena::InternalMutex g_tx_mutex{};
+inline std::atomic<pid_t> g_tx_mutex_owner_tid{0};
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
 struct ChainActivePin {
   std::atomic<uint32_t> active_calls{0U};
   std::atomic<uint32_t> refs{1U};
+  std::atomic<uint32_t> fork_uncertain_calls{0U};
 };
+
+inline void dec_atomic_saturated(std::atomic<uint32_t>& counter) noexcept {
+  uint32_t cur = counter.load(std::memory_order_acquire);
+  while (cur != 0U) {
+    if (counter.compare_exchange_weak(cur, cur - 1U, std::memory_order_acq_rel,
+                                      std::memory_order_acquire)) {
+      return;
+    }
+  }
+}
+
+inline void reset_chain_pin_fork_counts(ChainActivePin* pin) noexcept {
+  if (pin == nullptr) return;
+  pin->active_calls.store(0U, std::memory_order_relaxed);
+  pin->fork_uncertain_calls.store(0U, std::memory_order_relaxed);
+}
 
 inline void chain_pin_acquire(ChainActivePin* pin) noexcept {
   if (pin != nullptr) pin->refs.fetch_add(1U, std::memory_order_relaxed);
@@ -474,7 +642,21 @@ struct ProxyRecord {
   std::atomic<uint32_t> owners{1};
   ChainActivePin* chain_pin = nullptr;
   std::atomic<uint32_t> unignorable_downstream{0};
+#if defined(__x86_64__) || defined(__i386__)
+  // A hidden original call owns a real return frame without changing hook_ctx.
+  bool managed_original = false;
+  bool intel_caller_thunk_push = false;
+  uint8_t intel_caller_register = 0xffU;
+#endif
+  std::atomic<uint32_t> fork_uncertain_calls{0U};
+  ProxyRecord* fork_dead_next = nullptr;
 };
+
+inline void reset_proxy_fork_counts(ProxyRecord* rec) noexcept {
+  if (rec == nullptr) return;
+  rec->active_calls.store(0U, std::memory_order_relaxed);
+  rec->fork_uncertain_calls.store(0U, std::memory_order_relaxed);
+}
 
 static_assert(offsetof(ProxyRecord, full_pcs) == 0U,
               "ProxyRecord::full_pcs must stay at offset 0 for ARM64 asm");
@@ -489,7 +671,10 @@ inline void proxy_release(ProxyRecord* rec) noexcept {
     arena::free_obj(rec);
   }
 }
+#endif
 
+#if YUKIIHOOK_ARCH_SUPPORTED
+struct IntelInstrumentTransfer;
 struct InstrumentRecord {
   uint32_t has_vfpd32 = 0;  // Offset 0: read directly by yukiihook_instrument_dispatch_a32.
   uint32_t no_simd = 0;     // Offset 4: read directly by ARM64 & ARM32 instrument dispatchers.
@@ -498,10 +683,32 @@ struct InstrumentRecord {
   uintptr_t address = 0;
   uint64_t instance_token = 0;
   bool is_func_entry = true;
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  uintptr_t intel_continuation = 0U;
+#endif
+#if YUKIIHOOK_ARCH_SUPPORTED
+  std::atomic<uint32_t> owners{1U};
+#endif
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  // Published tails are immutable and remain owned until full dispatcher/PC quiescence.
+  std::atomic<IntelInstrumentTransfer*> intel_transfers{nullptr};
+  std::atomic<bool> intel_used_static_transfers{false};
+  bool intel_allow_mprotect_reuse = true;
+#endif
   std::atomic<bool> active{true};
   std::atomic<uint32_t> active_calls{0};
   bool no_reentrant = false;
 };
+
+#if YUKIIHOOK_ARCH_SUPPORTED
+inline void instrument_acquire(InstrumentRecord* record) noexcept {
+  if (record != nullptr) record->owners.fetch_add(1U, std::memory_order_relaxed);
+}
+inline void instrument_release(InstrumentRecord* record) noexcept {
+  if (record != nullptr && record->owners.fetch_sub(1U, std::memory_order_acq_rel) == 1U)
+    arena::free_obj(record);
+}
+#endif
 
 static_assert(offsetof(InstrumentRecord, has_vfpd32) == 0U,
               "has_vfpd32 must stay at offset 0 for ARM32 asm");
@@ -510,9 +717,9 @@ static_assert(offsetof(InstrumentRecord, no_simd) == 4U,
 #if defined(__aarch64__)
 static_assert(offsetof(InstrumentRecord, address) == 24U,
               "InstrumentRecord::address must stay at offset 24 for ARM64 asm");
-#elif defined(__arm__)
+#elif defined(__arm__) || defined(__i386__)
 static_assert(offsetof(InstrumentRecord, address) == 16U,
-              "InstrumentRecord::address must stay at offset 16 for ARM32 asm");
+              "InstrumentRecord::address must stay at offset 16 for ARM32 and i386 asm");
 #endif
 
 #if defined(__aarch64__)
@@ -525,7 +732,9 @@ struct GcsReturnFrame {
 static_assert(offsetof(GcsReturnFrame, header) == 0U);
 #endif
 inline constexpr uintptr_t kOverrideLrGcsPushmFlag = uintptr_t{1};
+#endif
 
+#if YUKIIHOOK_ARCH_SUPPORTED
 struct ProxyShadowFrame {
   ProxyRecord* record = nullptr;
   uintptr_t caller_lr = 0U;
@@ -537,14 +746,30 @@ struct ProxyShadowFrame {
   int32_t unwind_slot = 0;
   bool full_sve = false;
   CurrentHookContext prev_ctx{};
+#if defined(__x86_64__) || defined(__i386__)
+  // A thread can suspend several fibers; its most recently entered context is
+  // not necessarily the context of the fiber currently executing.
+  CurrentHookContext own_ctx{};
+  bool fork_uncertain = false;
+#endif
   uintptr_t gcs_header = 0U;
+#if defined(__x86_64__)
+  // Bound to this real frame before the CALL entry is published. owner is the
+  // stable EngineThreadSlot address, never the returning thread's current TLS.
+  arch::x64::CallIdentity call_identity{};
+  uint64_t owner_cookie = 0ULL;
+#endif
 };
 
 struct ProxyShadowExt {
-#if YUKIIHOOK_PROFILE_LITE
-  static constexpr uint32_t kExtCap = 60U;
+  static constexpr uint32_t kInlineCap = YUKIIHOOK_PROFILE_LITE ? 4U : 8U;
+  static constexpr uint32_t kRegularCap = 64U;
+#if defined(__x86_64__) || defined(__i386__)
+  // The dispatcher's own errno access can call a hooked accessor even when
+  // all regular frames are in use, including frames on suspended fibers.
+  static constexpr uint32_t kExtCap = kRegularCap - kInlineCap + 1U;
 #else
-  static constexpr uint32_t kExtCap = 56U;
+  static constexpr uint32_t kExtCap = kRegularCap - kInlineCap;
 #endif
   ProxyShadowFrame frames[kExtCap]{};
 #if defined(__aarch64__)
@@ -553,13 +778,9 @@ struct ProxyShadowExt {
 };
 
 struct ProxyShadowStack {
-#if YUKIIHOOK_PROFILE_LITE
-  static constexpr uint32_t kInlineCap = 4U;
-#else
-  static constexpr uint32_t kInlineCap = 8U;
-#endif
+  static constexpr uint32_t kInlineCap = ProxyShadowExt::kInlineCap;
+  static constexpr uint32_t kRegularCap = ProxyShadowExt::kRegularCap;
   static constexpr uint32_t kMaxCap = kInlineCap + ProxyShadowExt::kExtCap;
-  static_assert(kMaxCap == 64U, "ProxyShadowStack::kMaxCap must remain 64");
 
   struct FrameArray {
     ProxyShadowFrame inline_buf[kInlineCap]{};
@@ -612,7 +833,13 @@ struct ProxyShadowStack {
 
 static_assert(std::is_trivially_destructible_v<ProxyShadowStack>,
               "ProxyShadowStack must remain trivially destructible");
+#endif
 
+#if YUKIIHOOK_ARCH_X86
+enum class X86CalleePopState : uint8_t { kUnresolved = 0U, kUnknown = 1U, kKnown = 2U };
+#endif
+
+#if YUKIIHOOK_ARCH_SUPPORTED
 struct ListenerTargetHub {
   uint32_t has_vfpd32 = 0;  // Offset 0: read directly by yukiihook_listener_dispatch_a32.
   std::atomic<uint32_t> full_simd_count{0};  // Offset 4: read directly by A64 & A32 dispatchers.
@@ -636,7 +863,21 @@ struct ListenerTargetHub {
   yukiihook_c_listener* head = nullptr;
   ListenerTargetHub* next = nullptr;
   ChainActivePin* chain_pin = nullptr;
+#if YUKIIHOOK_ARCH_X86
+  std::atomic<void* const*> slot_original_cell{nullptr};
+  std::atomic<uint32_t> x86_callee_pop_seq{0U};
+  std::atomic<uintptr_t> x86_callee_pop_target{0U};
+  std::atomic<uint32_t> x86_callee_pop_meta{0U};
+#endif
+  std::atomic<uint32_t> fork_uncertain_calls{0U};
+  ListenerTargetHub* fork_dead_next = nullptr;
 };
+
+inline void reset_hub_fork_counts(ListenerTargetHub* hub) noexcept {
+  if (hub == nullptr) return;
+  hub->active_calls.store(0U, std::memory_order_relaxed);
+  hub->fork_uncertain_calls.store(0U, std::memory_order_relaxed);
+}
 
 static_assert(offsetof(ListenerTargetHub, has_vfpd32) == 0U,
               "ListenerTargetHub::has_vfpd32 must stay at offset 0 for ARM32 asm");
@@ -654,8 +895,8 @@ inline void hub_acquire(ListenerTargetHub* hub) noexcept {
 inline void hub_release(ListenerTargetHub* hub) noexcept {
   if (hub != nullptr && hub->hub_refs.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
     if (hub->entry_stub != nullptr) {
-      island_pool().release_slot_expected(raw_stub_ptr(hub->entry_stub), hub->entry_stub_pooled,
-                                          hub->entry_stub_gen);
+      release_dispatch_stub_after_quiescence(hub->entry_stub, hub->entry_stub_pooled,
+                                             hub->entry_stub_gen);
     }
     chain_pin_release(hub->chain_pin);
     arena::free_obj(hub);
@@ -696,6 +937,13 @@ struct ListenerShadowFrame {
   ListenerCallSlot* overflow_slots;
   ListenerCallSlot slots[kInlineListenerSlots];
   uintptr_t gcs_header;
+#if defined(__x86_64__)
+  arch::x64::CallIdentity call_identity{};
+#endif
+#if defined(__x86_64__) || defined(__i386__)
+  uint64_t owner_cookie = 0U;
+  bool fork_uncertain = false;
+#endif
 #if defined(__aarch64__)
   uintptr_t gcs_leave_x23;
 #endif
@@ -781,6 +1029,7 @@ struct ActiveDispatchFrame {
   ListenerCallSlot* leave_overflow_slots;
   void* enter_snap_heap;
   void* enter_leave_heap;
+  uint64_t token;
 };
 
 struct ActiveDispatchOverflowChunk {
@@ -809,15 +1058,10 @@ struct RetiredProxyItem {
   InstrumentRecord* instrument = nullptr;
   ChainActivePin* extra_pin = nullptr;
   void* proxy_stub = nullptr;
-  uint64_t proxy_stub_gen = 0U;
-  bool proxy_stub_pooled = false;
   void* trampoline = nullptr;
-  uint64_t trampoline_gen = 0U;
-  bool trampoline_pooled = false;
-  uint16_t tramp_ret_lo_off = 0U;
-  uint16_t tramp_ret_hi_off = 0U;
-  bool lease_only = false;
   uintptr_t target_address = 0U;
+  uint64_t proxy_stub_gen = 0U;
+  uint64_t trampoline_gen = 0U;
   uint64_t instance_token = 0U;
 #if defined(__aarch64__)
   void* islands[a64::kMaxStolen + 1U]{};
@@ -835,6 +1079,11 @@ struct RetiredProxyItem {
 #endif
   uint64_t provider_lease_token = 0;
   uint64_t ready_ns = 0;
+  uint16_t tramp_ret_lo_off = 0U;
+  uint16_t tramp_ret_hi_off = 0U;
+  bool proxy_stub_pooled = false;
+  bool trampoline_pooled = false;
+  bool lease_only = false;
 };
 #endif
 
@@ -844,6 +1093,13 @@ struct ActiveInvocationFrame {
   bool in_on_enter = false;
   uintptr_t frame_sp = 0U;
   yukiihook_c_listener* listener_node = nullptr;
+#if YUKIIHOOK_ARCH_X86
+  X86St0CarrierState* x86_st0_carrier = nullptr;
+  ListenerTargetHub* hub = nullptr;
+  uint16_t* callee_pop_bytes_out = nullptr;
+  uintptr_t entry_sp = 0U;
+#endif
+  uint64_t generation = 0ULL;
 };
 
 struct ActiveInvocationOverflowNode {
@@ -952,7 +1208,12 @@ struct EngineThreadSlot {
 #if YUKIIHOOK_ENABLE_LISTENER
   ActiveInvocationStack active_inv_stack{};
 #endif
+#if defined(__linux__) && defined(__x86_64__)
+  // Saturation is sticky until owner reset; no nested ignore can wrap to enabled.
+  std::atomic<uint32_t> ignore_depth{0U};
+#else
   uint32_t ignore_depth = 0U;
+#endif
   uint32_t active_dispatch_depth = 0U;
   uintptr_t stack_vma_lo = 0U;
   uintptr_t stack_vma_hi = 0U;
@@ -972,19 +1233,26 @@ struct EngineThreadSlot {
   uint32_t suspended_tx_count = 0U;
   SuspendedTxOverflowNode* suspended_tx_overflow = nullptr;
   CommittingTxNode* committing_tx_head = nullptr;
+#if defined(__aarch64__) || (defined(__linux__) && (defined(__x86_64__) || defined(__i386__)))
+  std::atomic<uintptr_t> pthread_stack_begin{0U};
+  std::atomic<uintptr_t> pthread_stack_end{0U};
+#endif
 #if defined(__aarch64__)
-  uintptr_t pthread_stack_begin = 0U;
-  uintptr_t pthread_stack_end = 0U;
   uint32_t deferred_a64_unwind_slot_plus1 = 0U;
 #endif
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   ProxyShadowStack proxy_stack{};
+#endif
+#if YUKIIHOOK_ARCH_SUPPORTED
 #if YUKIIHOOK_ENABLE_LISTENER
   ListenerShadowStack listener_stack{};
 #endif
 #if YUKIIHOOK_ENABLE_LISTENER || YUKIIHOOK_ENABLE_INSTRUMENT
   ActiveDispatchStack dispatch_stack{};
 #endif
+#endif
+#if YUKIIHOOK_ARCH_X86
+  uint32_t x86_callee_pop_resolving = 0U;
 #endif
 };
 
@@ -1066,7 +1334,7 @@ struct EngineThreadTable {
 static_assert(std::is_trivially_destructible_v<EngineThreadTable>,
               "EngineThreadTable must remain trivially destructible");
 
-extern EngineThreadTable g_thread_table;
+inline EngineThreadTable g_thread_table{};
 
 template <typename TryPop>
 [[nodiscard]] bool pop_from_shadow_owner(EngineThreadSlot* cur_slot, uintptr_t exit_sp,
@@ -1137,16 +1405,19 @@ void free_a64_unwind_slot(EngineThreadSlot* tslot, int32_t slot, bool defer_for_
 #elif defined(__arm__)
 void ensure_a32_vfp_mode_initialized() noexcept;
 #endif
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
 void dispatch_vec_and_unwind_sanitize_after_fork_child() noexcept;
+[[nodiscard]] bool query_rw_stack_vma(uintptr_t addr, bounds_detail::ParsedVma* out_vma) noexcept;
 [[nodiscard]] bool same_stack_region(EngineThreadSlot& tslot, uintptr_t sp_a,
                                      uintptr_t sp_b) noexcept;
 #endif
 
 void reclaim_dead_and_empty_thread_segments() noexcept;
 [[nodiscard]] int32_t trim_thread_table_if_idle(bool single_threaded) noexcept;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || (defined(__linux__) && (defined(__x86_64__) || defined(__i386__)))
 void remember_pthread_stack(EngineThreadSlot& slot) noexcept;
+#endif
+#if defined(__aarch64__)
 void prune_a64_frames_from_registers(EngineThreadSlot& slot, uintptr_t fp, uintptr_t sp,
                                      uintptr_t lr, uintptr_t pc, const uint64_t* saved_callee,
                                      bool exact_pc) noexcept;
@@ -1179,10 +1450,11 @@ template <typename Stack>
 }
 #endif
 [[nodiscard]] EngineThreadSlot* find_current_thread_slot(bool non_blocking = false) noexcept;
-[[nodiscard]] EngineThreadSlot* get_or_alloc_thread_slot() noexcept;
+// Dispatching pthread TLS hooks must not invoke their probes or binding callbacks.
+[[nodiscard]] EngineThreadSlot* get_or_alloc_thread_slot(bool avoid_pthread_tls = false) noexcept;
 [[nodiscard]] bool single_threaded_and_outside_dispatch() noexcept;
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
 [[nodiscard]] uintptr_t unwrap_genuine_caller_lr(const EngineThreadSlot& tslot, uintptr_t entry_sp,
                                                  uintptr_t lr,
                                                  uint64_t max_seq = UINT64_MAX) noexcept;
@@ -1201,15 +1473,14 @@ inline void prune_unwound_listener_frames(EngineThreadSlot&, uintptr_t, uintptr_
                                           const yukiihook_c_register_context* = nullptr) noexcept {}
 #endif
 #if YUKIIHOOK_ENABLE_LISTENER || YUKIIHOOK_ENABLE_INSTRUMENT
-void push_active_dispatch(EngineThreadSlot* tslot, uintptr_t frame_sp, InstrumentRecord* inst_rec,
-                          ListenerTargetHub* enter_only_hub, uintptr_t leave_entry_sp = 0U,
-                          uintptr_t leave_caller_lr = 0U,
-                          ListenerCallSlot* leave_overflow_slots = nullptr,
-                          void* enter_snap_heap = nullptr,
-                          void* enter_leave_heap = nullptr) noexcept;
+[[nodiscard]] uint64_t push_active_dispatch(
+    EngineThreadSlot* tslot, uintptr_t frame_sp, InstrumentRecord* inst_rec,
+    ListenerTargetHub* enter_only_hub, uintptr_t leave_entry_sp = 0U,
+    uintptr_t leave_caller_lr = 0U, ListenerCallSlot* leave_overflow_slots = nullptr,
+    void* enter_snap_heap = nullptr, void* enter_leave_heap = nullptr) noexcept;
 void clear_active_dispatch_enter_heaps(EngineThreadSlot* tslot, void* snap_heap,
                                        void* leave_heap) noexcept;
-void pop_active_dispatch(EngineThreadSlot* tslot) noexcept;
+void pop_active_dispatch(EngineThreadSlot* tslot, uint64_t token = 0ULL) noexcept;
 #endif
 [[nodiscard]] bool is_frame_sp_unwound(EngineThreadSlot& tslot, uintptr_t frame_sp,
                                        uintptr_t current_sp) noexcept;
@@ -1220,6 +1491,8 @@ void prune_unwound_dispatch_frames(EngineThreadSlot& tslot, uintptr_t current_sp
                                    const yukiihook_c_register_context* opt_ctx = nullptr) noexcept;
 void prune_current_thread_unwound_frames() noexcept;
 void prune_peer_unwound_frames_via_quiesce() noexcept;
+#endif
+#if YUKIIHOOK_ARCH_SUPPORTED
 [[nodiscard]] bool in_internal_errno_access() noexcept;
 [[nodiscard]] int read_errno_no_recurse() noexcept;
 void write_errno_no_recurse(int err_val) noexcept;
@@ -1228,7 +1501,9 @@ struct ScopedErrno {
   int saved = read_errno_no_recurse();
   ~ScopedErrno() noexcept { write_errno_no_recurse(saved); }
 };
+#endif
 
+#if YUKIIHOOK_ARCH_SUPPORTED
 [[nodiscard]] bool pop_matching_listener_shadow_frame(EngineThreadSlot* cur_slot, uintptr_t exit_sp,
                                                       uintptr_t gcs_header,
                                                       ListenerShadowFrame* out_frame,
@@ -1238,20 +1513,43 @@ struct ScopedErrno {
     void* record_or_hub, void* dispatch_fn, void** stub_out, bool* pooled_out,
     bool allow_mprotect_reuse, bool* indeterminate_out = nullptr, bool thumb_callable = false,
     uint64_t* gen_out = nullptr, PoolCommitMode commit_mode = PoolCommitMode::kImmediate) noexcept;
+#endif
+#if YUKIIHOOK_ARCH_SUPPORTED
 [[nodiscard]] bool alloc_proxy_stub(
     ProxyRecord* record, void** stub_out, bool* pooled_out, bool allow_mprotect_reuse,
     bool* indeterminate_out = nullptr, bool thumb_callable = false, uint64_t* gen_out = nullptr,
     PoolCommitMode commit_mode = PoolCommitMode::kImmediate) noexcept;
+#endif
 
+#if YUKIIHOOK_ARCH_SUPPORTED
 void proxy_reclaim_retire(const RetiredProxyItem& item) noexcept;
 void proxy_reclaim_drain(bool force) noexcept;
 [[nodiscard]] bool proxy_reclaim_idle() noexcept;
 [[nodiscard]] bool proxy_reclaim_has_active_calls_in_range(uint64_t instance_token, uintptr_t start,
                                                            uintptr_t end) noexcept;
-void wait_for_proxy_callbacks(ProxyRecord* rec) noexcept;
-void wait_for_instrument_callbacks(InstrumentRecord* rec) noexcept;
-void wait_for_chain_pin_callbacks(ChainActivePin* pin) noexcept;
-void wait_for_listener_callbacks(yukiihook_c_listener* node) noexcept;
+[[nodiscard]] bool can_wait_for_callbacks_on_current_thread() noexcept;
+bool wait_for_proxy_callbacks(ProxyRecord* rec) noexcept;
+bool wait_for_instrument_callbacks(InstrumentRecord* rec) noexcept;
+bool wait_for_chain_pin_callbacks(ChainActivePin* pin) noexcept;
+bool wait_for_listener_callbacks(yukiihook_c_listener* node) noexcept;
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+// Seed is the caller's native DWARF integer register array (17 columns on x64,
+// nine on x86), including SP immediately after the original CALL return slot.
+// The caller holds locked_owner's shadow mutation lock. Zero means no proven
+// entry ancestor; suspended fibers and nonlocal exits are never guessed.
+[[nodiscard]] uintptr_t intel_proxy_ancestor_caller(EngineThreadSlot* locked_owner,
+                                                    uintptr_t entry_target, uintptr_t caller_pc,
+                                                    const uint64_t* dwarf_regs) noexcept;
+[[nodiscard]] bool intel_proxy_has_active_ancestor(EngineThreadSlot* locked_owner,
+                                                   const ProxyRecord* target_record,
+                                                   uintptr_t caller_pc, uintptr_t entry_sp,
+                                                   uintptr_t caller_fp,
+                                                   const void* saved_registers) noexcept;
+enum class IntelProxyBridgePresence : uint8_t { kUnknown, kInRange, kClear };
+// Clear requires a complete native CFI walk to a proven root. Unsupported or
+// interrupted walks never authorize retirement of an unpinned entry bridge.
+[[nodiscard]] IntelProxyBridgePresence intel_current_proxy_bridge_presence() noexcept;
+#endif
 #endif
 
 // Cross-TU functions provided by hook_install.cpp and hook_lifecycle.cpp
@@ -1274,8 +1572,8 @@ void record_early_diag(const yukiihook_c_install_options* options, int32_t error
                        uint32_t stage) noexcept;
 [[nodiscard]] int32_t parse_install_options(const yukiihook_c_install_options* options,
                                             ParsedOptions* parsed) noexcept;
-#if defined(__aarch64__) || defined(__arm__)
 void publish_pointer_slot(void** slot, uintptr_t value) noexcept;
+#if YUKIIHOOK_ARCH_SUPPORTED
 [[nodiscard]] size_t build_hook_pc_relocs(const yukiihook_c_hook& h, uintptr_t target_base,
                                           uintptr_t tramp_base,
                                           quiesce_detail::PcRelocEntry* out_relocs,
@@ -1283,16 +1581,34 @@ void publish_pointer_slot(void** slot, uintptr_t value) noexcept;
 #endif
 [[nodiscard]] int32_t target_registry_reserve(uintptr_t start, size_t size,
                                               const yukiihook_c_hook* owner) noexcept;
+struct TargetOwnerTransferIdentity {
+  const void* intel_state = nullptr;
+  const void* dispatch_entry = nullptr;
+  uint64_t dispatch_generation = 0U;
+  bool allow_current_transaction = false;
+};
+// Management-only ownership transfer. The destination must already contain the
+// same complete installation. No allocation, resource release or queue callback
+// occurs under the registry mutex. Failure leaves both registry owners intact.
+[[nodiscard]] bool target_registry_retarget_owner(
+    const yukiihook_c_hook* from, const yukiihook_c_hook* to,
+    const TargetOwnerTransferIdentity& identity) noexcept;
 void target_registry_release_owner(const yukiihook_c_hook* owner) noexcept;
+void target_registry_mark_unmapped_owner(const yukiihook_c_hook* owner) noexcept;
 [[nodiscard]] std::atomic<bool>* target_registry_prepare_publish_owner(
     const yukiihook_c_hook* owner) noexcept;
 void target_registry_publish_owner(const yukiihook_c_hook* owner) noexcept;
 [[nodiscard]] bool target_registry_contains_target(uintptr_t raw_addr) noexcept;
+[[nodiscard]] bool is_yukiihook_internal_code_range(uintptr_t addr, size_t len) noexcept;
+#if defined(__linux__) && defined(__i386__)
+void target_registry_apply_original_overlay(uintptr_t addr, uint8_t* buf, size_t len) noexcept;
+#endif
 [[nodiscard]] void* resolve_target_thunk(void* target,
                                          bool penetrate_foreign_stub = false) noexcept;
 [[nodiscard]] bool translate_trampoline_pc_for_unwind(uintptr_t pc, uintptr_t* out_orig_pc,
-                                                      bool* is_stub_header_out = nullptr) noexcept;
-#if defined(__aarch64__) || defined(__arm__)
+                                                      bool* is_stub_header_out = nullptr,
+                                                      bool is_return_address = true) noexcept;
+#if YUKIIHOOK_ARCH_SUPPORTED
 [[nodiscard]] bool current_thread_in_transaction() noexcept;
 [[nodiscard]] bool hook_queued_in_active_current_tx(const yukiihook_c_hook* hook) noexcept;
 [[nodiscard]] bool chain_node_queued_in_active_current_tx(uint64_t node_id) noexcept;
@@ -1326,12 +1642,11 @@ void drain_abandoned_tx_rollbacks() noexcept;
 void core_hook_sanitize_after_fork_child() noexcept;
 [[nodiscard]] bool engine_try_lock_for_fork_prepare_until(uint64_t deadline_ns) noexcept;
 void engine_unlock_after_fork_parent() noexcept;
-extern std::atomic<pid_t> g_tx_mutex_owner_tid;
 [[nodiscard]] bool current_stack_references_range(uintptr_t start, uintptr_t end) noexcept;
 
 [[nodiscard]] int32_t install_direct_impl(void* target, void* replacement, bool has_closure,
                                           void* closure_user_data,
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
                                           InstrumentRecord* inst_rec,
 #else
                                           void* inst_rec,
@@ -1349,7 +1664,7 @@ struct HookNode {
   void* next_stub = nullptr;
   uint64_t next_stub_gen = 0U;
   bool next_stub_pooled = false;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
   ProxyRecord* node_proxy = nullptr;
   void* node_proxy_stub = nullptr;
   uint64_t node_proxy_stub_gen = 0U;
@@ -1363,7 +1678,7 @@ struct HookNode {
   bool is_listener_hub_node = false;
 };
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
 inline void recompute_chain_subsequent(HookNode* head, bool has_entry_proxy) noexcept {
   bool seen_proxy = has_entry_proxy;
   for (HookNode* n = head; n != nullptr; n = n->next) {
@@ -1377,7 +1692,7 @@ inline void recompute_chain_subsequent(HookNode* head, bool has_entry_proxy) noe
 
 // Cross-TU functions provided by chain_hook.cpp and listener.cpp
 namespace chain_detail {
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
 [[nodiscard]] bool alloc_relay_stub(
     uintptr_t slot_target_addr, bool thumb_callable, void** stub_out, bool* pooled_out,
     bool allow_mprotect_reuse, bool* indeterminate_out = nullptr, uint64_t* gen_out = nullptr,
@@ -1388,7 +1703,7 @@ void retire_relay_stub(void* stub, bool pooled, bool defer, uint64_t expected_ge
 
 [[nodiscard]] bool validate_listener_spec(const yukiihook_c_invocation_listener* spec,
                                           uint32_t* flags_out, int32_t* tid_out) noexcept;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
 [[nodiscard]] bool listener_needs_full_simd(const ListenerTargetHub* hub,
                                             uint32_t listener_flags) noexcept;
 #endif
@@ -1409,11 +1724,13 @@ void retire_relay_stub(void* stub, bool pooled, bool defer, uint64_t expected_ge
 [[nodiscard]] bool chain_manager_is_target_staged_in_current_tx(
     const void* target, const void* hub_entry_stub = nullptr) noexcept;
 [[nodiscard]] bool chain_manager_detach_if_staged_in_tx(void* target, void* handler) noexcept;
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
 void chain_manager_set_unignorable_listeners(void* target, uint32_t count) noexcept;
 #endif
 void chain_manager_detach_unmapped(void* target, void* handler, uint64_t node_id,
                                    bool restore_if_installed = false) noexcept;
+void chain_node_acquire_active_refs(const yukiihook_c_chain_node* node, ProxyRecord** proxy_out,
+                                    ChainActivePin** pin_out) noexcept;
 void chain_manager_commit_tx_node(void* target, uint64_t node_id) noexcept;
 void chain_manager_complete_abandoned_tx_chain(yukiihook_c_hook* embedded_hook) noexcept;
 void chain_manager_purge_unmapped_orphans_in_range(uint64_t instance_token, uintptr_t start,
@@ -1428,7 +1745,7 @@ void chain_manager_drain_retired(bool force) noexcept;
 [[nodiscard]] bool chain_manager_strictly_empty() noexcept;
 void chain_manager_sanitize_after_fork_child() noexcept;
 
-#if defined(__aarch64__) || defined(__arm__)
+#if YUKIIHOOK_ARCH_SUPPORTED
 void listener_manager_detach_unmapped(yukiihook_c_listener* handle,
                                       bool restore_if_installed = false,
                                       void* target_hint = nullptr) noexcept;
@@ -1460,6 +1777,14 @@ void listener_reclaim_dead_tls_fallback_entries() noexcept;
 void listener_sanitize_tls_fallback_after_fork_child(pid_t parent_tid) noexcept;
 [[nodiscard]] bool listener_current_thread_in_node_on_enter(
     const yukiihook_c_listener* node) noexcept;
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+[[nodiscard]] uint32_t listener_count_intel_fallback_callbacks(
+    const yukiihook_c_listener* node,
+    bool (*keep_frame_sp)(uintptr_t frame_sp, bool same_tid, void* ctx) noexcept,
+    void* ctx) noexcept;
+[[nodiscard]] bool listener_find_live_invocation(const yukiihook_c_register_context* context,
+                                                 ActiveInvocationFrame* out_frame) noexcept;
+#endif
 #endif
 
 // Cross-TU functions provided by slot_interceptor.cpp

@@ -18,7 +18,7 @@
 #define YUKIIHOOK_SCAN_HAS_NEON 0
 #endif
 
-#if defined(__x86_64__) && defined(__SSE2__)
+#if defined(__SSE2__)
 #include <emmintrin.h>
 #define YUKIIHOOK_SCAN_HAS_SSE2 1
 #else
@@ -29,11 +29,13 @@
 
 #include "internal/arena.hpp"
 #include "internal/bounds.hpp"
+#include "internal/elf_header.hpp"
 #include "internal/elf_sym.hpp"
 #include "internal/patch_backend.hpp"
 #include "internal/raw_sys.hpp"
 #include "internal/sig_guard.hpp"
 #include "internal/system_phdr.hpp"
+#include "internal/x64_carrier.hpp"
 #include "yukiihook.h"
 
 #pragma GCC visibility push(hidden)
@@ -134,7 +136,7 @@ YUKIIHOOK_NO_SANITIZE_UNTAGGED_MEM void scan_contiguous_buffer(const uint8_t* bu
                                                                void** out_matches, size_t capacity,
                                                                size_t* io_total) noexcept {
   if (buf == nullptr || buf_len < pat.length) return;
-  const size_t last_pos = buf_len - pat.length;
+  const size_t candidates = buf_len - pat.length + 1U;
   const uintptr_t low_bit = thumb_bit ? uintptr_t{1} : uintptr_t{0};
 
   auto record_hit = [&](size_t pos) noexcept {
@@ -147,7 +149,7 @@ YUKIIHOOK_NO_SANITIZE_UNTAGGED_MEM void scan_contiguous_buffer(const uint8_t* bu
   };
 
   if (pat.anchor_index == SIZE_MAX) {
-    for (size_t pos = 0U; pos <= last_pos; ++pos) {
+    for (size_t pos = 0U; pos < candidates; ++pos) {
       if (((report_base + pos) & align_mask) != 0U) continue;
       if (match_at(buf + pos, pat)) record_hit(pos);
     }
@@ -160,7 +162,7 @@ YUKIIHOOK_NO_SANITIZE_UNTAGGED_MEM void scan_contiguous_buffer(const uint8_t* bu
 
 #if YUKIIHOOK_SCAN_HAS_NEON
   const uint8x16_t needle = vdupq_n_u8(anchor_byte);
-  while (pos + 16U <= last_pos + 1U) {
+  while (candidates - pos >= 16U) {
     const uint8x16_t chunk = vld1q_u8(buf + pos + anchor);
     const uint8x16_t cmp = vceqq_u8(chunk, needle);
     uint64_t lo = vgetq_lane_u64(vreinterpretq_u64_u8(cmp), 0);
@@ -185,7 +187,7 @@ YUKIIHOOK_NO_SANITIZE_UNTAGGED_MEM void scan_contiguous_buffer(const uint8_t* bu
   }
 #elif YUKIIHOOK_SCAN_HAS_SSE2
   const __m128i needle = _mm_set1_epi8(static_cast<char>(anchor_byte));
-  while (pos + 16U <= last_pos + 1U) {
+  while (candidates - pos >= 16U) {
     const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + pos + anchor));
     unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, needle)));
     while (mask != 0U) {
@@ -200,7 +202,7 @@ YUKIIHOOK_NO_SANITIZE_UNTAGGED_MEM void scan_contiguous_buffer(const uint8_t* bu
   }
 #endif
 
-  for (; pos <= last_pos; ++pos) {
+  for (; pos < candidates; ++pos) {
     if (buf[pos + anchor] == anchor_byte && ((report_base + pos) & align_mask) == 0U &&
         match_at(buf + pos, pat)) {
       record_hit(pos);
@@ -469,6 +471,17 @@ int32_t scan_image(const char* lib_name, const char* pattern, uint32_t flags, vo
                 (view->flags & YUKIIHOOK_C_IMAGE_FLAG_CLOSING) != 0U) {
               return 0;
             }
+#if defined(__x86_64__) || defined(__i386__)
+            if ((view->program_headers != nullptr && view->program_header_count != 0U &&
+                 view->program_header_count <= UINT16_MAX &&
+                 x64_carrier::is_carrier_phdr_image(
+                     view->load_bias, static_cast<const ElfW(Phdr)*>(view->program_headers),
+                     static_cast<uint16_t>(view->program_header_count))) ||
+                (view->mapping_start != 0U && view->mapping_size != 0U &&
+                 x64_carrier::contains_address_range(view->mapping_start, view->mapping_size))) {
+              return 0;
+            }
+#endif
             if (c->lib_name != nullptr && c->lib_name[0] != '\0' &&
                 !elf_sym::match_dso_name(view->name, c->lib_name)) {
               return 0;
@@ -530,6 +543,11 @@ int32_t scan_image(const char* lib_name, const char* pattern, uint32_t flags, vo
               return 0;
             }
             const uintptr_t bias = static_cast<uintptr_t>(info->dlpi_addr);
+#if defined(__x86_64__) || defined(__i386__)
+            if (x64_carrier::is_carrier_phdr_image(bias, info->dlpi_phdr, info->dlpi_phnum)) {
+              return 0;
+            }
+#endif
             const void* raw_phdr = info->dlpi_phdr;
             for (size_t k = 0U; k != c->seen_count; ++k) {
               if (c->seen_keys[k].load_bias == bias && c->seen_keys[k].raw_phdr == raw_phdr) {
@@ -616,9 +634,8 @@ int32_t scan_image(const char* lib_name, const char* pattern, uint32_t flags, vo
         (void)sig_guard::guarded_run([&]() noexcept {
           if (cur.end - cur.begin < sizeof(ElfW(Ehdr))) return;
           const auto* eh = reinterpret_cast<const ElfW(Ehdr)*>(cur.begin);
-          constexpr uint8_t kWantClass = sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32;
-          if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != kWantClass ||
-              eh->e_phentsize != sizeof(ElfW(Phdr)) || eh->e_phnum == 0 || eh->e_phnum > 64U) {
+          if (!elf_detail::is_native_header(*eh) || eh->e_phentsize != sizeof(ElfW(Phdr)) ||
+              eh->e_phnum == 0 || eh->e_phnum > 64U) {
             return;
           }
           const uint64_t avail = static_cast<uint64_t>(cur.end - cur.begin);

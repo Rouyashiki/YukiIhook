@@ -16,104 +16,19 @@
 #include <dirent.h>
 #include <link.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
 #endif
+
+#include "test_sanitizers.h"
 
 // Include twice to verify standalone C11 idempotence.
 #include "yukiihook.h"
 // Second include for header guard verification.
 #include "yukiihook.h"
-
-#if defined(__SANITIZE_THREAD__)
-#define YUKIIHOOK_TEST_TSAN 1
-#elif defined(__has_feature)
-#if __has_feature(thread_sanitizer)
-#define YUKIIHOOK_TEST_TSAN 1
-#else
-#define YUKIIHOOK_TEST_TSAN 0
-#endif
-#else
-#define YUKIIHOOK_TEST_TSAN 0
-#endif
-
-// C11 ABI v1 enum and struct layout contracts.
-_Static_assert(YUKIIHOOK_C_ABI_VERSION == 1U, "ABI version mismatch");
-_Static_assert(YUKIIHOOK_C_IMAGE_PROVIDER_VERSION == 1U, "Image provider version mismatch");
-_Static_assert(YUKIIHOOK_ANDROID_NATIVE_LINKER_MIN_API == 31U, "Linker baseline mismatch");
-_Static_assert(YUKIIHOOK_C_SUCCESS == 0, "Error enum mismatch");
-_Static_assert(YUKIIHOOK_C_UNSUPPORTED_PLATFORM == 24, "Error enum tail mismatch");
-_Static_assert(YUKIIHOOK_C_UNHOOK_WAIT_CALLBACKS == (1U << 8), "Unhook flag mismatch");
-_Static_assert(YUKIIHOOK_C_FEATURE_LINKER_API_BASELINE == 54, "Feature baseline enum mismatch");
-_Static_assert(YUKIIHOOK_C_FEATURE_IDLE_STORAGE == 55, "Feature enum tail mismatch");
-
-_Static_assert(sizeof(yukiihook_c_reclaim_policy) == 16U, "reclaim_policy size");
-_Static_assert(offsetof(yukiihook_c_reclaim_policy, grace_period_ns) == 8U, "reclaim_policy off");
-_Static_assert(sizeof(yukiihook_c_arm64_context) == 784U, "arm64_context size");
-_Static_assert(offsetof(yukiihook_c_arm64_context, q) == 272U, "arm64_context q off");
-_Static_assert(sizeof(yukiihook_c_arm32_context) == 328U, "arm32_context size");
-_Static_assert(offsetof(yukiihook_c_arm32_context, d) == 72U, "arm32_context d off");
-_Static_assert(sizeof(yukiihook_c_register_context) == 800U, "register_context size");
-_Static_assert(offsetof(yukiihook_c_register_context, regs) == 16U, "register_context regs off");
-_Static_assert(sizeof(yukiihook_c_pool_policy) == 48U, "pool_policy size");
-_Static_assert(sizeof(yukiihook_c_fork_status) == 24U, "fork_status size");
-_Static_assert(sizeof(yukiihook_c_linker_monitor_info) == 24U, "linker_monitor_info size");
-
-#if UINTPTR_MAX == UINT64_MAX
-_Static_assert(sizeof(yukiihook_c_patch_backend) == 56U, "patch_backend 64b size");
-_Static_assert(offsetof(yukiihook_c_patch_backend, capabilities) == 32U, "patch_backend caps off");
-_Static_assert(offsetof(yukiihook_c_patch_backend, pause_blocked_peers) == 40U,
-               "patch_backend pause off");
-_Static_assert(offsetof(yukiihook_c_patch_backend, resume_blocked_peers) == 48U,
-               "patch_backend resume off");
-_Static_assert(sizeof(yukiihook_c_paused_peer_frame) == 40U, "paused_peer_frame 64b size");
-_Static_assert(sizeof(yukiihook_c_install_diagnostics) == 56U, "install_diagnostics 64b size");
-_Static_assert(sizeof(yukiihook_c_install_options) == 48U, "install_options 64b size");
-_Static_assert(offsetof(yukiihook_c_install_options, diagnostics) == 40U, "install_options diag");
-_Static_assert(sizeof(yukiihook_c_hook_status) == 32U, "hook_status 64b size");
-_Static_assert(sizeof(yukiihook_c_symbol_hook_options) == 48U, "symbol_hook_options 64b size");
-_Static_assert(sizeof(yukiihook_c_symbol_hook_status) == 32U, "symbol_hook_status 64b size");
-_Static_assert(sizeof(yukiihook_c_owned_mapping) == 40U, "owned_mapping 64b size");
-_Static_assert(sizeof(yukiihook_c_image_view) == 72U, "image_view 64b size");
-_Static_assert(sizeof(yukiihook_c_image_provider) == 56U, "image_provider 64b size");
-_Static_assert(sizeof(yukiihook_c_symbol_info) == 304U, "symbol_info 64b size");
-_Static_assert(sizeof(yukiihook_c_invocation_context) == 112U, "invocation_context 64b size");
-_Static_assert(sizeof(yukiihook_c_invocation_listener) == 40U, "invocation_listener 64b size");
-_Static_assert(sizeof(yukiihook_c_flight_record) == 200U, "flight_record 64b size");
-_Static_assert(sizeof(yukiihook_c_address_info) == 584U, "address_info 64b size");
-_Static_assert(sizeof(yukiihook_c_insn_target_info) == 24U, "insn_target_info 64b size");
-_Static_assert(sizeof(yukiihook_c_backtrace_frame) == 24U, "backtrace_frame 64b size");
-_Static_assert(sizeof(yukiihook_c_fork_callbacks) == 32U, "fork_callbacks 64b size");
-_Static_assert(sizeof(yukiihook_c_fork_config) == 40U, "fork_config 64b size");
-_Static_assert(sizeof(yukiihook_c_stub_info) == 32U, "stub_info 64b size");
-#elif UINTPTR_MAX == UINT32_MAX && defined(__ARM_EABI__)
-_Static_assert(sizeof(yukiihook_c_patch_backend) == 36U, "patch_backend 32b size");
-_Static_assert(offsetof(yukiihook_c_patch_backend, capabilities) == 20U, "patch_backend caps off");
-_Static_assert(offsetof(yukiihook_c_patch_backend, pause_blocked_peers) == 28U,
-               "patch_backend pause off");
-_Static_assert(offsetof(yukiihook_c_patch_backend, resume_blocked_peers) == 32U,
-               "patch_backend resume off");
-_Static_assert(sizeof(yukiihook_c_paused_peer_frame) == 32U, "paused_peer_frame 32b size");
-_Static_assert(sizeof(yukiihook_c_install_diagnostics) == 40U, "install_diagnostics 32b size");
-_Static_assert(sizeof(yukiihook_c_install_options) == 28U, "install_options 32b size");
-_Static_assert(offsetof(yukiihook_c_install_options, diagnostics) == 24U, "install_options diag");
-_Static_assert(sizeof(yukiihook_c_hook_status) == 24U, "hook_status 32b size");
-_Static_assert(sizeof(yukiihook_c_symbol_hook_options) == 32U, "symbol_hook_options 32b size");
-_Static_assert(sizeof(yukiihook_c_symbol_hook_status) == 24U, "symbol_hook_status 32b size");
-_Static_assert(sizeof(yukiihook_c_owned_mapping) == 32U, "owned_mapping 32b size");
-_Static_assert(sizeof(yukiihook_c_image_view) == 48U, "image_view 32b size");
-_Static_assert(sizeof(yukiihook_c_image_provider) == 32U, "image_provider 32b size");
-_Static_assert(sizeof(yukiihook_c_symbol_info) == 296U, "symbol_info 32b size");
-_Static_assert(sizeof(yukiihook_c_invocation_context) == 96U, "invocation_context 32b size");
-_Static_assert(sizeof(yukiihook_c_invocation_listener) == 28U, "invocation_listener 32b size");
-_Static_assert(sizeof(yukiihook_c_flight_record) == 192U, "flight_record 32b size");
-_Static_assert(sizeof(yukiihook_c_address_info) == 568U, "address_info 32b size");
-_Static_assert(sizeof(yukiihook_c_insn_target_info) == 20U, "insn_target_info 32b size");
-_Static_assert(sizeof(yukiihook_c_backtrace_frame) == 16U, "backtrace_frame 32b size");
-_Static_assert(sizeof(yukiihook_c_fork_callbacks) == 16U, "fork_callbacks 32b size");
-_Static_assert(sizeof(yukiihook_c_fork_config) == 28U, "fork_config 32b size");
-_Static_assert(sizeof(yukiihook_c_stub_info) == 28U, "stub_info 32b size");
-#endif
 
 #define TEST_CHECK(cond)                                                         \
   do {                                                                           \
@@ -124,6 +39,165 @@ _Static_assert(sizeof(yukiihook_c_stub_info) == 28U, "stub_info 32b size");
   } while (0)
 
 static uint32_t g_mock_calls = 0;
+
+#if defined(__linux__) && (YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86)
+static _Atomic(uintptr_t) signal_return_pc, signal_return_sp, interrupted_pc, interrupted_sp;
+
+static void test_x86_scan_boundary(uint8_t* end) {
+  const size_t counts[] = {1, 15, 16, 17, 31, 32, 33, 47, 48, 49};
+  const uint8_t bytes[] = {0xa0, 0xa5}, masks[] = {0xf0, 0xff};
+  const uint32_t flags[] = {0, YUKIIHOOK_C_SCAN_ALIGN_2, YUKIIHOOK_C_SCAN_ALIGN_4};
+  for (size_t n = 0; n < sizeof(counts) / sizeof(counts[0]); ++n) {
+    const size_t count = counts[n];
+    uint8_t* start = end - count - 1U;
+    for (size_t i = 0; i < count; ++i) start[i] = i % 5U == 0U ? 0x35 : 0xa5;
+    start[count - 1U] = 0xa1;
+    start[count] = 0xa5;
+    for (size_t a = 0; a < sizeof(flags) / sizeof(flags[0]); ++a) {
+      void* expected[4] = {0};
+      void* hits[4] = {0};
+      size_t wanted = 0, total = 0;
+      for (size_t i = 0; i < count; ++i) {
+        if (((uintptr_t)(start + i) % (1U << a)) != 0U || (start[i] & 0xf0U) != 0xa0U ||
+            start[i + 1U] != 0xa5U)
+          continue;
+        if (wanted < 4U) expected[wanted] = start + i;
+        ++wanted;
+      }
+      int32_t rc = yukiihook_c_scan_masked(start, count + 1U, bytes, masks, sizeof(bytes), flags[a],
+                                           hits, 4U, &total);
+      TEST_CHECK(total == wanted);
+      for (size_t i = 0; i < sizeof(hits) / sizeof(hits[0]); ++i) {
+        TEST_CHECK(hits[i] == expected[i]);
+      }
+      TEST_CHECK(rc == (wanted == 0U  ? YUKIIHOOK_C_NOT_FOUND
+                        : wanted > 4U ? YUKIIHOOK_C_INSUFFICIENT_CAPACITY
+                                      : YUKIIHOOK_C_SUCCESS));
+    }
+  }
+}
+
+static void check_x86_data_operand(uint8_t* page_end, const uint8_t* opcode, size_t opcode_size) {
+  const uint32_t disp = YUKIIHOOK_ARCH_X64 ? 0U : (uint32_t)(uintptr_t)page_end;
+  const size_t size = opcode_size + sizeof(disp);
+  uint8_t* insn = page_end - size;
+  memcpy(insn, opcode, opcode_size);
+  memcpy(insn + opcode_size, &disp, sizeof(disp));
+  yukiihook_c_insn_target_info info = {0};
+  info.struct_size = sizeof(info);
+  TEST_CHECK(yukiihook_c_decode_insn_target(insn, YUKIIHOOK_C_DECODE_DEREF_GOT, &info) ==
+                 YUKIIHOOK_C_SUCCESS &&
+             info.insn_size == size && info.ref_kind == YUKIIHOOK_C_INSN_REF_MEM_LOAD_STORE &&
+             info.target_address == page_end);
+}
+
+static void test_x86_memory_diagnostics(void) {
+  const long page_size = sysconf(_SC_PAGESIZE);
+  TEST_CHECK(page_size > 0);
+  const size_t ps = (size_t)page_size;
+  uint8_t* data = mmap(NULL, 2U * ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  TEST_CHECK(data != MAP_FAILED && mprotect(data + ps, ps, PROT_NONE) == 0);
+  test_x86_scan_boundary(data + ps);
+
+  // A masked VMOVDQU8 ending at the page boundary. Its memory operand is byte data.
+  const uint8_t move[] = {0x62, 0xf1, 0x7f, 0xcb, 0x6f, 0x05, 0, 0, 0, 0};
+  uint8_t* insn = data + ps - sizeof(move);
+  uint8_t* slot = data + 32;
+  const uint32_t address =
+      YUKIIHOOK_ARCH_X64 ? (uint32_t)(slot - (insn + sizeof(move))) : (uint32_t)(uintptr_t)slot;
+  memcpy(insn, move, sizeof(move));
+  memcpy(insn + 6, &address, sizeof(address));
+  yukiihook_c_insn_target_info info = {0};
+  info.struct_size = sizeof(info);
+  TEST_CHECK(yukiihook_c_decode_insn_target(insn, YUKIIHOOK_C_DECODE_DEREF_GOT, &info) ==
+                 YUKIIHOOK_C_SUCCESS &&
+             info.arch == (YUKIIHOOK_ARCH_X64 ? YUKIIHOOK_C_ARCH_X64 : YUKIIHOOK_C_ARCH_X86) &&
+             info.insn_size == sizeof(move) &&
+             info.ref_kind == YUKIIHOOK_C_INSN_REF_MEM_LOAD_STORE && info.target_address == slot);
+  insn[2] = 0x77;  // Reserved vvvv field.
+  TEST_CHECK(yukiihook_c_decode_insn_target(insn, 0, &info) ==
+                 YUKIIHOOK_C_UNSUPPORTED_INSTRUCTION &&
+             info.insn_size == sizeof(move) && info.target_address == slot);
+  insn[2] = 0x7c;
+  insn[4] = 0x10;  // VMOVUPS load with a zeroing mask.
+  TEST_CHECK(yukiihook_c_decode_insn_target(insn, YUKIIHOOK_C_DECODE_DEREF_GOT, &info) ==
+                 YUKIIHOOK_C_SUCCESS &&
+             info.ref_kind == YUKIIHOOK_C_INSN_REF_MEM_LOAD_STORE && info.target_address == slot);
+  insn[4] = 0x11;  // A memory destination only allows merging.
+  TEST_CHECK(yukiihook_c_decode_insn_target(insn, 0, &info) ==
+                 YUKIIHOOK_C_UNSUPPORTED_INSTRUCTION &&
+             info.insn_size == sizeof(move) && info.target_address == slot);
+  insn[3] &= 0x7f;
+  TEST_CHECK(yukiihook_c_decode_insn_target(insn, 0, &info) == YUKIIHOOK_C_SUCCESS &&
+             info.target_address == slot);
+
+  // Both instructions end at and reference the first byte of the inaccessible page.
+#if YUKIIHOOK_ARCH_X64
+  const uint8_t movbe[] = {0x48, 0x0f, 0x38, 0xf0, 0x05};
+#else
+  const uint8_t movbe[] = {0x0f, 0x38, 0xf0, 0x05};
+#endif
+  const uint8_t crc32w[] = {0x66, 0xf2, 0x0f, 0x38, 0xf1, 0x0d};
+  check_x86_data_operand(data + ps, movbe, sizeof(movbe));
+  check_x86_data_operand(data + ps, crc32w, sizeof(crc32w));
+  TEST_CHECK(munmap(data, 2U * ps) == 0);
+}
+
+static void sample_signal_return(int sig, siginfo_t* info, void* raw) {
+  (void)sig;
+  (void)info;
+  const ucontext_t* uc = (const ucontext_t*)raw;
+  atomic_store(&signal_return_pc, (uintptr_t)__builtin_return_address(0));
+  atomic_store(&signal_return_sp, (uintptr_t)__builtin_dwarf_cfa());
+#if YUKIIHOOK_ARCH_X64
+  atomic_store(&interrupted_pc, (uintptr_t)uc->uc_mcontext.gregs[REG_RIP]);
+  atomic_store(&interrupted_sp, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP]);
+#else
+  atomic_store(&interrupted_pc, (uintptr_t)uc->uc_mcontext.gregs[REG_EIP]);
+  atomic_store(&interrupted_sp, (uintptr_t)uc->uc_mcontext.gregs[REG_ESP]);
+#endif
+}
+
+static void test_x86_signal_backtrace(void) {
+  stack_t alt = {0}, saved_alt = {0};
+  alt.ss_size = (size_t)128 * 1024U;
+  alt.ss_sp = mmap(NULL, alt.ss_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  TEST_CHECK(alt.ss_sp != MAP_FAILED && sigaltstack(&alt, &saved_alt) == 0);
+  struct sigaction action = {0}, saved_action = {0};
+  action.sa_sigaction = sample_signal_return, action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  sigemptyset(&action.sa_mask);
+  sigset_t one, saved_mask;
+  sigemptyset(&one);
+  sigaddset(&one, SIGUSR1);
+  TEST_CHECK(sigaction(SIGUSR1, &action, &saved_action) == 0 &&
+             pthread_sigmask(SIG_UNBLOCK, &one, &saved_mask) == 0 && raise(SIGUSR1) == 0 &&
+             pthread_sigmask(SIG_SETMASK, &saved_mask, NULL) == 0 &&
+             sigaction(SIGUSR1, &saved_action, NULL) == 0 && sigaltstack(&saved_alt, NULL) == 0);
+
+  yukiihook_c_register_context ctx = {0};
+  ctx.struct_size = sizeof(ctx);
+  const uintptr_t sp = atomic_load(&signal_return_sp);
+  TEST_CHECK(sp - (uintptr_t)alt.ss_sp < alt.ss_size);
+#if YUKIIHOOK_ARCH_X64
+  ctx.arch = YUKIIHOOK_C_ARCH_X64, ctx.regs.x64.rip = atomic_load(&signal_return_pc),
+  ctx.regs.x64.rsp = sp;
+#else
+  ctx.arch = YUKIIHOOK_C_ARCH_X86, ctx.regs.x86.eip = atomic_load(&signal_return_pc),
+  ctx.regs.x86.esp = sp;
+#endif
+  yukiihook_c_backtrace_frame frames[16] = {0};
+  size_t n = 0U;
+  TEST_CHECK(yukiihook_c_backtrace(&ctx, YUKIIHOOK_C_BACKTRACE_ACCURATE, frames, 16U, &n) ==
+             YUKIIHOOK_C_SUCCESS);
+  size_t i = 1U;
+  for (; i < n && i < 16U; ++i) {
+    if ((uintptr_t)frames[i].pc == atomic_load(&interrupted_pc) &&
+        frames[i].sp == atomic_load(&interrupted_sp))
+      break;
+  }
+  TEST_CHECK(i < n && i < 16U && munmap(alt.ss_sp, alt.ss_size) == 0);
+}
+#endif
 
 static uint8_t mock_kernel_patch(uintptr_t addr, const void* expected, const void* replacement,
                                  size_t len, uint32_t flags, void* user_data) {
@@ -139,6 +213,7 @@ static void* patch_fn_to_void_ptr(yukiihook_c_patch_checked_fn fn) {
 }
 
 #if defined(__linux__)
+#if YUKIIHOOK_ARCH_SUPPORTED || !YUKIIHOOK_TEST_TSAN
 static int running_under_qemu_linux_user(void) {
   if (getenv("YUKIIHOOK_UNDER_QEMU") != NULL) return 1;
   DIR* dir = opendir("/proc/self/task");
@@ -164,7 +239,9 @@ static int running_under_qemu_linux_user(void) {
   closedir(dir);
   return total > 1U && saw_qemu_comm != 0;
 }
+#endif
 
+#if !YUKIIHOOK_TEST_TSAN
 static atomic_int g_alloc_stop = 0;
 
 static void* allocator_worker(void* arg) {
@@ -177,6 +254,7 @@ static void* allocator_worker(void* arg) {
   }
   return NULL;
 }
+#endif
 
 static void test_patch_and_quiesce(void) {
   const size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
@@ -196,11 +274,11 @@ static void test_patch_and_quiesce(void) {
   const uint32_t atomic_fl =
       YUKIIHOOK_C_PATCH_FLAG_SINGLE_WORD_ATOMIC | YUKIIHOOK_C_PATCH_FLAG_QUIESCED;
   TEST_CHECK(yukiihook_c_userspace_patch_checked(addr, &wrong_exp, &rep32, 4U, atomic_fl, NULL) ==
-             YUKIIHOOK_C_PATCH_RESULT_REJECTED);
-  TEST_CHECK(yukiihook_c_userspace_patch_checked(addr, &exp32, &rep32, 4U, atomic_fl, NULL) ==
-             YUKIIHOOK_C_PATCH_RESULT_APPLIED);
-  TEST_CHECK(yukiihook_c_userspace_patch_checked(addr, &rep32, &exp32, 4U, atomic_fl, NULL) ==
-             YUKIIHOOK_C_PATCH_RESULT_APPLIED);
+                 YUKIIHOOK_C_PATCH_RESULT_REJECTED &&
+             yukiihook_c_userspace_patch_checked(addr, &exp32, &rep32, 4U, atomic_fl, NULL) ==
+                 YUKIIHOOK_C_PATCH_RESULT_APPLIED &&
+             yukiihook_c_userspace_patch_checked(addr, &rep32, &exp32, 4U, atomic_fl, NULL) ==
+                 YUKIIHOOK_C_PATCH_RESULT_APPLIED);
 
 #if !YUKIIHOOK_TEST_TSAN
   const int under_qemu = running_under_qemu_linux_user();
@@ -213,8 +291,8 @@ static void test_patch_and_quiesce(void) {
   for (unsigned iter = 0; iter != 4U; ++iter) {
     TEST_CHECK(yukiihook_c_userspace_patch_checked(addr, initial, rep12, sizeof(rep12),
                                                    YUKIIHOOK_C_PATCH_FLAG_QUIESCED,
-                                                   NULL) == YUKIIHOOK_C_PATCH_RESULT_APPLIED);
-    TEST_CHECK(yukiihook_c_userspace_patch_checked(addr, rep12, initial, sizeof(rep12),
+                                                   NULL) == YUKIIHOOK_C_PATCH_RESULT_APPLIED &&
+               yukiihook_c_userspace_patch_checked(addr, rep12, initial, sizeof(rep12),
                                                    YUKIIHOOK_C_PATCH_FLAG_QUIESCED,
                                                    NULL) == YUKIIHOOK_C_PATCH_RESULT_APPLIED);
   }
@@ -224,17 +302,16 @@ static void test_patch_and_quiesce(void) {
     TEST_CHECK(pthread_join(worker, NULL) == 0);
   }
 #endif
-  TEST_CHECK(memcmp(page, initial, sizeof(initial)) == 0 && munmap(page, page_size) == 0);
-
   void* shared_page =
       mmap(NULL, page_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-  TEST_CHECK(shared_page != MAP_FAILED);
+  TEST_CHECK(memcmp(page, initial, sizeof(initial)) == 0 && munmap(page, page_size) == 0 &&
+             shared_page != MAP_FAILED);
   memcpy(shared_page, &exp32, sizeof(exp32));
-  TEST_CHECK(mprotect(shared_page, page_size, PROT_READ | PROT_EXEC) == 0);
-  TEST_CHECK(yukiihook_c_userspace_patch_checked((uintptr_t)shared_page, &exp32, &rep32, 4U,
+  TEST_CHECK(mprotect(shared_page, page_size, PROT_READ | PROT_EXEC) == 0 &&
+             yukiihook_c_userspace_patch_checked((uintptr_t)shared_page, &exp32, &rep32, 4U,
                                                  atomic_fl,
-                                                 NULL) == YUKIIHOOK_C_PATCH_RESULT_REJECTED);
-  TEST_CHECK(munmap(shared_page, page_size) == 0);
+                                                 NULL) == YUKIIHOOK_C_PATCH_RESULT_REJECTED &&
+             munmap(shared_page, page_size) == 0);
 }
 #endif
 
@@ -384,8 +461,8 @@ static void test_abi_and_policies(void) {
   memset(&symbol_init, 0xa5, sizeof(symbol_init));
   legacy_install_init(&install_init);
   legacy_symbol_init(&symbol_init);
-  TEST_CHECK(install_init.struct_size == sizeof(install_init) && install_init.diagnostics == NULL);
-  TEST_CHECK(symbol_init.struct_size == sizeof(symbol_init) && symbol_init.sym_version == NULL &&
+  TEST_CHECK(install_init.struct_size == sizeof(install_init) && install_init.diagnostics == NULL &&
+             symbol_init.struct_size == sizeof(symbol_init) && symbol_init.sym_version == NULL &&
              symbol_init.resolve_flags == 0U && symbol_init.reserved == 0U);
   memset(&install_init, 0xa5, sizeof(install_init));
   memset(&symbol_init, 0xa5, sizeof(symbol_init));
@@ -393,34 +470,46 @@ static void test_abi_and_policies(void) {
                                          offsetof(yukiihook_c_install_options, diagnostics));
   yukiihook_c_symbol_hook_options_init_sized(
       &symbol_init, offsetof(yukiihook_c_symbol_hook_options, sym_version));
-  TEST_CHECK(install_init.struct_size == offsetof(yukiihook_c_install_options, diagnostics));
-  TEST_CHECK(symbol_init.struct_size == offsetof(yukiihook_c_symbol_hook_options, sym_version));
+  TEST_CHECK(install_init.struct_size == offsetof(yukiihook_c_install_options, diagnostics) &&
+             symbol_init.struct_size == offsetof(yukiihook_c_symbol_hook_options, sym_version));
   for (size_t i = install_init.struct_size; i < sizeof(install_init); ++i)
     TEST_CHECK(((unsigned char*)&install_init)[i] == 0xa5);
   for (size_t i = symbol_init.struct_size; i < sizeof(symbol_init); ++i)
     TEST_CHECK(((unsigned char*)&symbol_init)[i] == 0xa5);
   yukiihook_c_install_options_init(&install_init);
   yukiihook_c_symbol_hook_options_init(&symbol_init);
-  TEST_CHECK(install_init.struct_size == sizeof(install_init) && install_init.diagnostics == NULL);
-  TEST_CHECK(symbol_init.struct_size == sizeof(symbol_init) && symbol_init.sym_version == NULL &&
+  TEST_CHECK(install_init.struct_size == sizeof(install_init) && install_init.diagnostics == NULL &&
+             symbol_init.struct_size == sizeof(symbol_init) && symbol_init.sym_version == NULL &&
              symbol_init.resolve_flags == 0U && symbol_init.reserved == 0U);
 
   TEST_CHECK(yukiihook_c_get_abi_version() == YUKIIHOOK_C_ABI_VERSION &&
              yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_USERSPACE_BACKEND) == 1 &&
              yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_ARM64_ENGINE) == YUKIIHOOK_ARCH_ARM64 &&
              yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_ARM32_ENGINE) == YUKIIHOOK_ARCH_ARM32 &&
+             yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_X64_ENGINE) == YUKIIHOOK_ARCH_X64 &&
+             yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_X86_ENGINE) == YUKIIHOOK_ARCH_X86 &&
+             yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_CET_IBT_SUPPORT) ==
+                 (YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86) &&
+             yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_CET_SHSTK_SUPPORT) == YUKIIHOOK_ARCH_X64 &&
+             yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_AVX_PRESERVATION) == YUKIIHOOK_ARCH_X64 &&
              yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_HOOK_CHAIN) == YUKIIHOOK_ARCH_SUPPORTED &&
+             yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_FOREIGN_STUB_COEXIST) ==
+                 YUKIIHOOK_ARCH_SUPPORTED &&
+             yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_GCS_DETECTION) ==
+                 (YUKIIHOOK_ARCH_ARM64 || YUKIIHOOK_ARCH_ARM32) &&
+             yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_PAC_CANONICALIZE) ==
+                 (YUKIIHOOK_ARCH_ARM64 || YUKIIHOOK_ARCH_ARM32) &&
              yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_FORK_SAFETY) == 1 &&
              yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_LINKER_API_BASELINE) ==
                  yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_SYMBOL_HOOK) &&
              yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_IDLE_STORAGE) == 1 &&
              yukiihook_c_has_feature(9999U) == 0);
 
-  TEST_CHECK(yukiihook_c_begin_transaction() == YUKIIHOOK_C_SUCCESS);
-  TEST_CHECK(yukiihook_c_trim_idle_storage() == YUKIIHOOK_C_INVALID_ARGUMENT);
-  TEST_CHECK(yukiihook_c_abort_transaction() == YUKIIHOOK_C_SUCCESS);
-
-  TEST_CHECK(strcmp(yukiihook_c_error_name(YUKIIHOOK_C_SUCCESS), "success") == 0 &&
+  TEST_CHECK(yukiihook_c_begin_transaction() == YUKIIHOOK_C_SUCCESS &&
+             yukiihook_c_trim_idle_storage() == YUKIIHOOK_C_INVALID_ARGUMENT &&
+             yukiihook_c_abort_transaction() == YUKIIHOOK_C_SUCCESS &&
+             yukiihook_c_abort_transaction() == YUKIIHOOK_C_INVALID_ARGUMENT &&
+             strcmp(yukiihook_c_error_name(YUKIIHOOK_C_SUCCESS), "success") == 0 &&
              strcmp(yukiihook_c_error_name(YUKIIHOOK_C_INDETERMINATE), "indeterminate") == 0 &&
              strcmp(yukiihook_c_error_name(YUKIIHOOK_C_FORK_IN_PROGRESS), "fork_in_progress") == 0);
 
@@ -429,8 +518,7 @@ static void test_abi_and_policies(void) {
   yukiihook_c_listener_abandon(NULL);
   yukiihook_c_symbol_hook_abandon(NULL);
 
-  yukiihook_c_invocation_context forged_ctx;
-  memset(&forged_ctx, 0, sizeof(forged_ctx));
+  yukiihook_c_invocation_context forged_ctx = {0};
   forged_ctx.struct_size = sizeof(forged_ctx);
   if (yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_LISTENER_SHORT_CIRCUIT)) {
     TEST_CHECK(
@@ -485,16 +573,14 @@ static void test_abi_and_policies(void) {
   test_resolve_image_symbol_c();
 #endif
 
-  yukiihook_c_pool_policy pool_pol;
-  memset(&pool_pol, 0, sizeof(pool_pol));
+  yukiihook_c_pool_policy pool_pol = {0};
   pool_pol.struct_size = sizeof(pool_pol);
   TEST_CHECK(yukiihook_c_get_pool_policy(&pool_pol) == YUKIIHOOK_C_SUCCESS);
   pool_pol.mapping_mode = 99U;
   TEST_CHECK(yukiihook_c_set_pool_policy(&pool_pol) == YUKIIHOOK_C_INVALID_ARGUMENT &&
              yukiihook_c_set_pool_policy(NULL) == YUKIIHOOK_C_SUCCESS);
 
-  yukiihook_c_reclaim_policy rpol;
-  memset(&rpol, 0, sizeof(rpol));
+  yukiihook_c_reclaim_policy rpol = {0};
   rpol.struct_size = sizeof(rpol);
   TEST_CHECK(yukiihook_c_get_reclaim_policy(&rpol) == YUKIIHOOK_C_SUCCESS);
   rpol.mode = YUKIIHOOK_C_RECLAIM_MANUAL_ONLY;
@@ -502,25 +588,18 @@ static void test_abi_and_policies(void) {
   TEST_CHECK(yukiihook_c_set_reclaim_policy(&rpol) == YUKIIHOOK_C_SUCCESS &&
              yukiihook_c_set_reclaim_policy(NULL) == YUKIIHOOK_C_SUCCESS);
 
-  yukiihook_c_ignore_current_thread();
-  yukiihook_c_ignore_current_thread();
+  yukiihook_c_ignore_current_thread(), yukiihook_c_ignore_current_thread();
   TEST_CHECK(yukiihook_c_is_current_thread_ignored() == 1);
-  yukiihook_c_unignore_current_thread();
-  yukiihook_c_unignore_current_thread();
+  yukiihook_c_unignore_current_thread(), yukiihook_c_unignore_current_thread();
   TEST_CHECK(yukiihook_c_is_current_thread_ignored() == 0);
 
-  TEST_CHECK(yukiihook_c_abort_transaction() == YUKIIHOOK_C_INVALID_ARGUMENT &&
-             yukiihook_c_begin_transaction() == YUKIIHOOK_C_SUCCESS &&
-             yukiihook_c_abort_transaction() == YUKIIHOOK_C_SUCCESS);
-
-  yukiihook_c_patch_backend v1_backend;
-  memset(&v1_backend, 0, sizeof(v1_backend));
+  yukiihook_c_patch_backend v1_backend = {0};
   v1_backend.struct_size = (uint32_t)offsetof(yukiihook_c_patch_backend, capabilities);
   v1_backend.kind = YUKIIHOOK_C_BACKEND_KERNEL;
   v1_backend.patch_checked = mock_kernel_patch;
   v1_backend.user_data = &g_mock_calls;
-  TEST_CHECK(yukiihook_c_set_backend(&v1_backend) == YUKIIHOOK_C_SUCCESS);
-  TEST_CHECK(yukiihook_c_set_backend(NULL) == YUKIIHOOK_C_SUCCESS);
+  TEST_CHECK(yukiihook_c_set_backend(&v1_backend) == YUKIIHOOK_C_SUCCESS &&
+             yukiihook_c_set_backend(NULL) == YUKIIHOOK_C_SUCCESS);
 
   // Truncated v1-sized install_options must not read past struct_size.
   const size_t v1_opts_sz = offsetof(yukiihook_c_install_options, diagnostics);
@@ -531,8 +610,8 @@ static void test_abi_and_policies(void) {
   void* orig_dummy = (void*)(uintptr_t)0x1234U;
   yukiihook_c_hook* hook_dummy = NULL;
   TEST_CHECK(yukiihook_c_hook_install(NULL, NULL, (const yukiihook_c_install_options*)raw_v1,
-                                      &orig_dummy, &hook_dummy) == YUKIIHOOK_C_NULL_POINTER);
-  TEST_CHECK(orig_dummy == NULL && hook_dummy == NULL);
+                                      &orig_dummy, &hook_dummy) == YUKIIHOOK_C_NULL_POINTER &&
+             orig_dummy == NULL && hook_dummy == NULL);
   free(raw_v1);
 
   void* mock_raw = patch_fn_to_void_ptr(mock_kernel_patch);
@@ -547,15 +626,23 @@ static void test_abi_and_policies(void) {
     TEST_CHECK(yukiihook_c_symbol_hook_install("libmissing_c_test.so", "sym", mock_raw, &sym_opts,
                                                NULL, &sym_h) == YUKIIHOOK_C_INVALID_ARGUMENT);
     sym_opts.install_options = NULL;
-    TEST_CHECK(yukiihook_c_symbol_hook_install("libmissing_c_test.so", "sym", mock_raw, &sym_opts,
-                                               NULL, &sym_h) == YUKIIHOOK_C_SUCCESS);
-    yukiihook_c_symbol_hook_status sym_st;
-    memset(&sym_st, 0, sizeof(sym_st));
-    sym_st.struct_size = sizeof(sym_st);
-    TEST_CHECK(yukiihook_c_symbol_hook_status_query(sym_h, &sym_st) == YUKIIHOOK_C_SUCCESS);
-    TEST_CHECK(sym_st.state == YUKIIHOOK_C_SYM_STATE_PENDING);
-    TEST_CHECK(yukiihook_c_symbol_hook_uninstall(sym_h, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES) ==
-               YUKIIHOOK_C_SUCCESS);
+    yukiihook_c_linker_monitor_info monitor = {0};
+    monitor.struct_size = sizeof(monitor);
+    TEST_CHECK(yukiihook_c_get_linker_monitor_info(&monitor) == YUKIIHOOK_C_SUCCESS);
+    const int32_t rc = yukiihook_c_symbol_hook_install("libmissing_c_test.so", "sym", mock_raw,
+                                                       &sym_opts, NULL, &sym_h);
+    if (monitor.mode == YUKIIHOOK_C_LINKER_MONITOR_UNSUPPORTED_API) {
+      TEST_CHECK(monitor.detected_api < monitor.min_native_api && !monitor.has_image_provider &&
+                 rc == YUKIIHOOK_C_UNSUPPORTED_PLATFORM && sym_h == NULL);
+    } else {
+      yukiihook_c_symbol_hook_status sym_st = {0};
+      sym_st.struct_size = sizeof(sym_st);
+      TEST_CHECK(rc == YUKIIHOOK_C_SUCCESS &&
+                 yukiihook_c_symbol_hook_status_query(sym_h, &sym_st) == YUKIIHOOK_C_SUCCESS &&
+                 sym_st.state == YUKIIHOOK_C_SYM_STATE_PENDING &&
+                 yukiihook_c_symbol_hook_uninstall(sym_h, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES) ==
+                     YUKIIHOOK_C_SUCCESS);
+    }
     yukiihook_c_linker_monitor_shutdown();
   } else {
     sym_opts.install_options = NULL;
@@ -614,6 +701,54 @@ __attribute__((noinline)) static int closure_replacement_c(int x) {
   return orig(x) + *delta;
 }
 
+// Keep raw target pointers in returned staging frames. The transaction's
+// conservative caller-stack scan must not confuse test bookkeeping with a
+// suspended return address into the bytes about to be published.
+__attribute__((noinline)) static void stage_c_chain_transaction(void) {
+  yukiihook_c_install_options options;
+  yukiihook_c_install_options_init(&options);
+  options.pre_publish_trampoline_slot = &g_chain_orig_1_slot;
+  TEST_CHECK(yukiihook_c_chain_hook(sample_fn_to_void_ptr(chain_target),
+                                    sample_fn_to_void_ptr(chain_hook_1), &options,
+                                    NULL) == YUKIIHOOK_C_SUCCESS);
+  options.pre_publish_trampoline_slot = &g_chain_orig_2_slot;
+  TEST_CHECK(yukiihook_c_chain_hook(sample_fn_to_void_ptr(chain_target),
+                                    sample_fn_to_void_ptr(chain_hook_2), &options,
+                                    NULL) == YUKIIHOOK_C_SUCCESS);
+  __asm__ volatile("" ::: "memory");
+}
+
+__attribute__((noinline)) static void commit_c_chain_transaction(int use_mock_backend) {
+  g_chain_orig_1_slot = NULL;
+  g_chain_orig_2_slot = NULL;
+  TEST_CHECK(yukiihook_c_begin_transaction() == YUKIIHOOK_C_SUCCESS);
+  stage_c_chain_transaction();
+  TEST_CHECK(chain_target(4) == 10);
+  const int32_t result = yukiihook_c_end_transaction();
+  if (result != YUKIIHOOK_C_SUCCESS)
+    fprintf(stderr, "chain transaction commit failed: result=%d mock=%d\n", result,
+            use_mock_backend);
+  TEST_CHECK(result == YUKIIHOOK_C_SUCCESS);
+}
+
+__attribute__((noinline)) static int32_t unhook_c_chain(unsigned index) {
+  const int32_t result =
+      yukiihook_c_chain_unhook(sample_fn_to_void_ptr(chain_target),
+                               sample_fn_to_void_ptr(index == 1U ? chain_hook_1 : chain_hook_2),
+                               YUKIIHOOK_C_UNHOOK_RESTORE_BYTES);
+  __asm__ volatile("" ::: "memory");
+  return result;
+}
+
+__attribute__((noinline)) static int32_t install_c_chain_closure(int* delta,
+                                                                 yukiihook_c_chain_node** node) {
+  const int32_t result = yukiihook_c_chain_hook_closure(
+      sample_fn_to_void_ptr(chain_target), sample_fn_to_void_ptr(closure_replacement_c), delta,
+      NULL, NULL, node);
+  __asm__ volatile("" ::: "memory");
+  return result;
+}
+
 __attribute__((noinline)) static int sc_c_target(int x) {
   ++g_sc_orig_runs;
   volatile int acc = x * 3 + 1;
@@ -648,10 +783,9 @@ static void c_sc_enter(yukiihook_c_invocation_context* ctx) {
   }
 }
 
-static void test_live_c_lifecycle(void) {
+static void test_live_c_lifecycle(int use_mock_backend) {
   int qemu_bypass = 0;
-  yukiihook_c_patch_backend kernel_backend;
-  memset(&kernel_backend, 0, sizeof(kernel_backend));
+  yukiihook_c_patch_backend kernel_backend = {0};
   kernel_backend.struct_size = sizeof(kernel_backend);
   kernel_backend.kind = YUKIIHOOK_C_BACKEND_KERNEL;
   kernel_backend.patch_checked = mock_kernel_patch;
@@ -671,9 +805,6 @@ static void test_live_c_lifecycle(void) {
 
   void* sample_raw = sample_fn_to_void_ptr(sample_target);
   void* hook_raw = sample_fn_to_void_ptr(sample_hook);
-  void* chain_raw = sample_fn_to_void_ptr(chain_target);
-  void* ch1_raw = sample_fn_to_void_ptr(chain_hook_1);
-  void* ch2_raw = sample_fn_to_void_ptr(chain_hook_2);
   void* closure_raw = sample_fn_to_void_ptr(closure_replacement_c);
 
   // Transaction abort rolls back staged install and pre_publish_trampoline_slot.
@@ -681,93 +812,75 @@ static void test_live_c_lifecycle(void) {
   yukiihook_c_install_options tx_opts;
   yukiihook_c_install_options_init(&tx_opts);
   tx_opts.pre_publish_trampoline_slot = &g_orig_sample_slot;
-  TEST_CHECK(yukiihook_c_begin_transaction() == YUKIIHOOK_C_SUCCESS);
   yukiihook_c_hook* aborted_hook = NULL;
-  TEST_CHECK(yukiihook_c_hook_install(sample_raw, hook_raw, &tx_opts, NULL, &aborted_hook) ==
-             YUKIIHOOK_C_SUCCESS);
-  TEST_CHECK(g_orig_sample_slot != NULL && sample_target(7) == 20);
-  TEST_CHECK(yukiihook_c_abort_transaction() == YUKIIHOOK_C_SUCCESS);
-  TEST_CHECK(g_orig_sample_slot == NULL && sample_target(7) == 20);
+  TEST_CHECK(yukiihook_c_begin_transaction() == YUKIIHOOK_C_SUCCESS &&
+             yukiihook_c_hook_install(sample_raw, hook_raw, &tx_opts, NULL, &aborted_hook) ==
+                 YUKIIHOOK_C_SUCCESS &&
+             g_orig_sample_slot != NULL && sample_target(7) == 20 &&
+             yukiihook_c_abort_transaction() == YUKIIHOOK_C_SUCCESS && g_orig_sample_slot == NULL &&
+             sample_target(7) == 20);
   yukiihook_c_hook_abandon(aborted_hook);
 
   // Direct install, diagnostics, status query, flight recorder, and uninstall.
   yukiihook_c_clear_records();
   g_mock_calls = 0U;
-  yukiihook_c_install_diagnostics diag;
-  memset(&diag, 0, sizeof(diag));
+  yukiihook_c_install_diagnostics diag = {0};
   diag.struct_size = sizeof(diag);
   yukiihook_c_install_options opts;
   yukiihook_c_install_options_init(&opts);
-  opts.backend_override = &kernel_backend;
+  opts.backend_override = use_mock_backend ? &kernel_backend : NULL;
   opts.pre_publish_trampoline_slot = &g_orig_sample_slot;
   opts.diagnostics = &diag;
   void* orig = NULL;
   yukiihook_c_hook* hook = NULL;
-  TEST_CHECK(yukiihook_c_hook_install(sample_raw, hook_raw, &opts, &orig, &hook) ==
-             YUKIIHOOK_C_SUCCESS);
-  TEST_CHECK(orig != NULL && hook != NULL && diag.selected_path != YUKIIHOOK_C_PATH_NONE);
-  TEST_CHECK(g_mock_calls == 1U && sample_target(7) == 40);
-
-  yukiihook_c_hook_status st;
-  memset(&st, 0, sizeof(st));
+  yukiihook_c_hook_status st = {0};
   st.struct_size = sizeof(st);
-  TEST_CHECK(yukiihook_c_hook_status_query(hook, &st) == YUKIIHOOK_C_SUCCESS);
-  TEST_CHECK(st.phase == YUKIIHOOK_C_PHASE_INSTALLED && st.active == 1U);
+  TEST_CHECK(yukiihook_c_hook_install(sample_raw, hook_raw, &opts, &orig, &hook) ==
+                 YUKIIHOOK_C_SUCCESS &&
+             orig != NULL && hook != NULL && diag.selected_path != YUKIIHOOK_C_PATH_NONE &&
+             g_mock_calls == (use_mock_backend ? 1U : 0U) && sample_target(7) == 40 &&
+             yukiihook_c_hook_status_query(hook, &st) == YUKIIHOOK_C_SUCCESS &&
+             st.phase == YUKIIHOOK_C_PHASE_INSTALLED && st.active == 1U);
 
   yukiihook_c_flight_record recs[4];
   size_t rec_count = 99U;
   if (yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_FLIGHT_RECORDER)) {
-    TEST_CHECK(yukiihook_c_get_records(recs, 4U, &rec_count) == YUKIIHOOK_C_SUCCESS);
-    TEST_CHECK(rec_count >= 1U && recs[rec_count - 1U].caller_addr != 0U);
+    TEST_CHECK(yukiihook_c_get_records(recs, 4U, &rec_count) == YUKIIHOOK_C_SUCCESS &&
+               rec_count >= 1U && recs[rec_count - 1U].caller_addr != 0U);
   } else {
     TEST_CHECK(yukiihook_c_get_records(recs, 4U, &rec_count) == YUKIIHOOK_C_FEATURE_DISABLED &&
                rec_count == 0U);
   }
-  TEST_CHECK(yukiihook_c_trim_idle_storage() == YUKIIHOOK_C_INVALID_ARGUMENT);
-  TEST_CHECK(yukiihook_c_hook_uninstall(hook, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES) ==
-             YUKIIHOOK_C_SUCCESS);
-  TEST_CHECK(g_mock_calls == 2U && sample_target(7) == 20);
+  TEST_CHECK(yukiihook_c_trim_idle_storage() == YUKIIHOOK_C_INVALID_ARGUMENT &&
+             yukiihook_c_hook_uninstall(hook, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES) ==
+                 YUKIIHOOK_C_SUCCESS &&
+             g_mock_calls == (use_mock_backend ? 2U : 0U) && sample_target(7) == 20);
 
   // Chain hook + transaction commit.
-  g_chain_orig_1_slot = NULL;
-  g_chain_orig_2_slot = NULL;
-  TEST_CHECK(yukiihook_c_begin_transaction() == YUKIIHOOK_C_SUCCESS);
-  tx_opts.pre_publish_trampoline_slot = &g_chain_orig_1_slot;
-  TEST_CHECK(yukiihook_c_chain_hook(chain_raw, ch1_raw, &tx_opts, NULL) == YUKIIHOOK_C_SUCCESS);
-  tx_opts.pre_publish_trampoline_slot = &g_chain_orig_2_slot;
-  TEST_CHECK(yukiihook_c_chain_hook(chain_raw, ch2_raw, &tx_opts, NULL) == YUKIIHOOK_C_SUCCESS);
-  TEST_CHECK(chain_target(4) == 10);
-  TEST_CHECK(yukiihook_c_end_transaction() == YUKIIHOOK_C_SUCCESS);
-  TEST_CHECK(chain_target(4) == 1110);
-  TEST_CHECK(yukiihook_c_chain_unhook(chain_raw, ch1_raw, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES) ==
-             YUKIIHOOK_C_SUCCESS);
-  TEST_CHECK(chain_target(4) == 1010);
-  TEST_CHECK(yukiihook_c_chain_unhook(chain_raw, ch2_raw, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES) ==
-             YUKIIHOOK_C_SUCCESS);
-  TEST_CHECK(chain_target(4) == 10);
+  commit_c_chain_transaction(use_mock_backend);
+  TEST_CHECK(chain_target(4) == 1110 && unhook_c_chain(1U) == YUKIIHOOK_C_SUCCESS &&
+             chain_target(4) == 1010 && unhook_c_chain(2U) == YUKIIHOOK_C_SUCCESS &&
+             chain_target(4) == 10);
 
   // Closure direct + closure chain + UNIGNORABLE listener + short-circuit return.
   int delta_a = 300, delta_b = 700;
   yukiihook_c_hook* chook = NULL;
+  yukiihook_c_chain_node *node_a = NULL, *node_b = NULL;
   TEST_CHECK(
       yukiihook_c_hook_install_closure(sample_raw, closure_raw, &delta_a, NULL, NULL, &chook) ==
           YUKIIHOOK_C_SUCCESS &&
       sample_target(7) == 320 &&
-      yukiihook_c_hook_uninstall(chook, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES) == YUKIIHOOK_C_SUCCESS);
-  yukiihook_c_chain_node *node_a = NULL, *node_b = NULL;
-  TEST_CHECK(yukiihook_c_chain_hook_closure(chain_raw, closure_raw, &delta_a, NULL, NULL,
-                                            &node_a) == YUKIIHOOK_C_SUCCESS &&
-             yukiihook_c_chain_hook_closure(chain_raw, closure_raw, &delta_b, NULL, NULL,
-                                            &node_b) == YUKIIHOOK_C_SUCCESS &&
-             chain_target(4) == 1010);
-  TEST_CHECK(yukiihook_c_chain_unhook_node(node_a, YUKIIHOOK_C_UNHOOK_WAIT_CALLBACKS) ==
-                 YUKIIHOOK_C_SUCCESS &&
-             yukiihook_c_chain_unhook_node(node_b, YUKIIHOOK_C_UNHOOK_WAIT_CALLBACKS) ==
-                 YUKIIHOOK_C_SUCCESS);
+      yukiihook_c_hook_uninstall(chook, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES) == YUKIIHOOK_C_SUCCESS &&
+      install_c_chain_closure(&delta_a, &node_a) == YUKIIHOOK_C_SUCCESS &&
+      install_c_chain_closure(&delta_b, &node_b) == YUKIIHOOK_C_SUCCESS &&
+      chain_target(4) == 1010 &&
+      yukiihook_c_chain_unhook_node(node_a, YUKIIHOOK_C_UNHOOK_WAIT_CALLBACKS) ==
+          YUKIIHOOK_C_SUCCESS &&
+      yukiihook_c_chain_unhook_node(node_b, YUKIIHOOK_C_UNHOOK_WAIT_CALLBACKS) ==
+          YUKIIHOOK_C_SUCCESS);
 
   uint32_t reg_hits = 0U, unig_hits = 0U;
-  yukiihook_c_invocation_listener ldesc;
-  memset(&ldesc, 0, sizeof(ldesc));
+  yukiihook_c_invocation_listener ldesc = {0};
   ldesc.struct_size = sizeof(ldesc);
   ldesc.on_enter = c_listener_enter;
   ldesc.on_leave = c_listener_leave;
@@ -818,15 +931,67 @@ static void test_live_c_lifecycle(void) {
     TEST_CHECK(yukiihook_c_set_backend(NULL) == YUKIIHOOK_C_SUCCESS);
   }
 }
+
+#if defined(__linux__) && (YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86)
+static void test_custom_backend_body(void) {
+  test_live_c_lifecycle(1);
+  yukiihook_c_drain_retired(1);
+  TEST_CHECK(yukiihook_c_is_idle() == 0);
+  TEST_CHECK(yukiihook_c_trim_idle_storage() == YUKIIHOOK_C_INVALID_ARGUMENT);
+  size_t retained = 0U;
+  TEST_CHECK(yukiihook_c_enumerate_owned_mappings(NULL, 0U, &retained) ==
+                 YUKIIHOOK_C_INSUFFICIENT_CAPACITY &&
+             retained != 0U);
+}
+
+static void test_custom_backend_retention(void) {
+  // A custom backend cannot certify its private PC migrations. Preserve that
+  // owner's executable resources without contaminating the builtin trim test.
+  TEST_CHECK(yukiihook_c_prepare_fork() == YUKIIHOOK_C_SUCCESS);
+  const pid_t child = fork();
+  if (child == 0) {
+    alarm(30);
+    TEST_CHECK(yukiihook_c_after_fork_child() == YUKIIHOOK_C_SUCCESS);
+#if YUKIIHOOK_TEST_TSAN
+    yukiihook_test_exec_isolated("custom-backend");
+#endif
+    test_custom_backend_body();
+    _exit(0);
+  }
+  TEST_CHECK(yukiihook_c_after_fork_parent() == YUKIIHOOK_C_SUCCESS);
+  TEST_CHECK(child > 0);
+  int status = 0;
+  TEST_CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  puts("PASS Intel custom backend retains unknown publication resources");
+}
+#endif
 #endif
 
-int main(void) {
+int main(int argc, char** argv) {
+#if defined(__linux__) && (YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86)
+  if (argc == 3 && strcmp(argv[1], "--tsan-case") == 0) {
+    TEST_CHECK(strcmp(argv[2], "custom-backend") == 0);
+    test_custom_backend_body();
+    return 0;
+  }
+#else
+  (void)argv;
+#endif
+  TEST_CHECK(argc == 1);
   test_abi_and_policies();
 #if defined(__linux__)
   test_patch_and_quiesce();
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  if (yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_PATTERN_SCAN)) test_x86_memory_diagnostics();
+#endif
 #endif
 #if YUKIIHOOK_ARCH_SUPPORTED
-  test_live_c_lifecycle();
+#if defined(__linux__) && (YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86)
+  test_custom_backend_retention();
+  test_live_c_lifecycle(0);
+#else
+  test_live_c_lifecycle(1);
+#endif
 #else
   int dummy_a = 0;
   int dummy_b = 0;
@@ -837,25 +1002,22 @@ int main(void) {
 #endif
 #if defined(__linux__)
   yukiihook_c_symbol_info sym_info;
-  memset(&sym_info, 0, sizeof(sym_info));
-  sym_info.struct_size = sizeof(sym_info);
+  memset(&sym_info, 0, sizeof(sym_info)), sym_info.struct_size = sizeof(sym_info);
   yukiihook_c_address_info addr_info;
-  memset(&addr_info, 0, sizeof(addr_info));
-  addr_info.struct_size = sizeof(addr_info);
-  if (yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_SYMBOL_RESOLVER)) {
-    TEST_CHECK(yukiihook_c_resolve_symbol(NULL, "strlen", NULL, YUKIIHOOK_C_RESOLVE_DEFAULT,
-                                          &sym_info) == YUKIIHOOK_C_SUCCESS);
-    TEST_CHECK(yukiihook_c_resolve_address(sym_info.address, YUKIIHOOK_C_RESOLVE_DEFAULT,
-                                           &addr_info) == YUKIIHOOK_C_SUCCESS);
-  } else {
-    TEST_CHECK(yukiihook_c_resolve_symbol(NULL, "strlen", NULL, YUKIIHOOK_C_RESOLVE_DEFAULT,
-                                          &sym_info) == YUKIIHOOK_C_FEATURE_DISABLED);
-    TEST_CHECK(yukiihook_c_resolve_address((const void*)&sym_info, YUKIIHOOK_C_RESOLVE_DEFAULT,
-                                           &addr_info) == YUKIIHOOK_C_FEATURE_DISABLED);
-  }
+  memset(&addr_info, 0, sizeof(addr_info)), addr_info.struct_size = sizeof(addr_info);
+  const int has_res = yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_SYMBOL_RESOLVER);
+  TEST_CHECK(
+      yukiihook_c_resolve_symbol(NULL, "strlen", NULL, YUKIIHOOK_C_RESOLVE_DEFAULT, &sym_info) ==
+      (has_res ? YUKIIHOOK_C_SUCCESS : YUKIIHOOK_C_FEATURE_DISABLED));
+  TEST_CHECK(yukiihook_c_resolve_address(has_res ? sym_info.address : (const void*)&sym_info,
+                                         YUKIIHOOK_C_RESOLVE_DEFAULT, &addr_info) ==
+             (has_res ? YUKIIHOOK_C_SUCCESS : YUKIIHOOK_C_FEATURE_DISABLED));
   yukiihook_c_backtrace_frame bt[8];
   size_t bt_total = 99U;
   if (yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_BACKTRACER)) {
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+    test_x86_signal_backtrace();
+#endif
     TEST_CHECK(yukiihook_c_backtrace(NULL, YUKIIHOOK_C_BACKTRACE_DEFAULT, bt, 8U, &bt_total) ==
                    YUKIIHOOK_C_SUCCESS &&
                bt_total >= 1U);
@@ -868,10 +1030,9 @@ int main(void) {
   yukiihook_c_linker_monitor_shutdown();
   yukiihook_c_clear_records();
   yukiihook_c_drain_retired(1);
-  TEST_CHECK(yukiihook_c_is_idle() == 1);
-  TEST_CHECK(yukiihook_c_trim_idle_storage() == YUKIIHOOK_C_SUCCESS);
   size_t owned_total = 99U;
-  TEST_CHECK(yukiihook_c_enumerate_owned_mappings(NULL, 0U, &owned_total) == YUKIIHOOK_C_SUCCESS &&
+  TEST_CHECK(yukiihook_c_is_idle() == 1 && yukiihook_c_trim_idle_storage() == YUKIIHOOK_C_SUCCESS &&
+             yukiihook_c_enumerate_owned_mappings(NULL, 0U, &owned_total) == YUKIIHOOK_C_SUCCESS &&
              owned_total == 0U && yukiihook_c_is_idle() == 1);
   puts("PASS c_host");
   return 0;

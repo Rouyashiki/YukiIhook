@@ -9,10 +9,12 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 
+#include "internal/proc_maps.hpp"
 #include "internal/zero_tls.hpp"
 #include "yukiihook.h"
 
@@ -100,6 +102,12 @@ void release_lease(uint64_t lease_token) noexcept;
 
 struct TargetBounds {
   size_t vma_remaining = 0;
+  // Intel instruction windows may cross a boundary between adjacent RX VMAs.
+  // This separately verified prefix is bounded to 64 bytes; vma_remaining still
+  // describes only the mapping that contains the target.
+  size_t executable_window_size = 0;
+  // On Intel this is the metadata extent, which may cross VMAs. It does not
+  // authorize reading beyond executable_window_size without another check.
   size_t symbol_size = 0;
   uintptr_t symbol_start = 0;
   uint64_t provider_instance_token = 0;
@@ -138,7 +146,7 @@ class RawProcReader {
 
  private:
   int fd_ = -1;
-  char buf_[2048];
+  std::array<char, 2048> buf_;
   size_t pos_ = 0;
   size_t len_ = 0;
 };
@@ -164,14 +172,7 @@ struct VmaRange {
   uintptr_t end = 0;
 };
 
-[[nodiscard]] bool parse_hex_u64(const char* p, uint64_t* val_out, const char** next_out) noexcept;
 [[nodiscard]] bool parse_dec_u64(const char* p, uint64_t* val_out, const char** next_out) noexcept;
-[[nodiscard]] bool parse_hex_uintptr(const char* p, uintptr_t* val_out,
-                                     const char** next_out) noexcept;
-[[nodiscard]] bool parse_hex_range(const char* line, uintptr_t* start_out, uintptr_t* end_out,
-                                   const char** rest_out) noexcept;
-[[nodiscard]] bool parse_maps_range_perms(const char* line, uintptr_t* start_out,
-                                          uintptr_t* end_out, char perms_out[5]) noexcept;
 [[nodiscard]] bool verify_fd_matches_vma(int fd, const ParsedVma& vma) noexcept;
 [[nodiscard]] bool parse_maps_full_line(const char* line, ParsedVma* out) noexcept;
 [[nodiscard]] bool procmap_query_vma(int maps_fd, uintptr_t query_addr, uint64_t query_flags,
@@ -197,9 +198,10 @@ void sanitize_after_fork_child() noexcept;
                                 uint64_t* value_out) noexcept;
 [[nodiscard]] bool read_sleb128(const VmaRange* vmas, size_t vma_count, uintptr_t* cursor,
                                 int64_t* value_out) noexcept;
+enum class EhField { kAddress, kNullableAddress, kCountOrSize, kSkip };
 [[nodiscard]] bool read_eh_encoded(const VmaRange* vmas, size_t vma_count, uintptr_t* cursor,
                                    uint8_t enc, uintptr_t datarel_base, uintptr_t* value_out,
-                                   bool apply_base = true, bool zero_is_null = false) noexcept;
+                                   EhField field = EhField::kAddress) noexcept;
 void parse_fde_bounds(const VmaRange* vmas, size_t vma_count, uintptr_t fde_addr,
                       uintptr_t hdr_addr, uintptr_t target_addr, size_t* exact_size,
                       size_t* next_gap, bool* has_lsda_out = nullptr,

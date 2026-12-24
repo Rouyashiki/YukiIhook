@@ -5,7 +5,8 @@
 
 #include "internal/config.hpp"
 
-#if YUKIIHOOK_ENABLE_BACKTRACER || YUKIIHOOK_ENABLE_DWARF_SHADOW_UNWIND
+#if YUKIIHOOK_ENABLE_BACKTRACER || YUKIIHOOK_ENABLE_DWARF_SHADOW_UNWIND || defined(__x86_64__) || \
+    defined(__i386__)
 
 #if defined(__linux__)
 #include <elf.h>
@@ -18,6 +19,7 @@
 #if defined(__aarch64__)
 #include "arch/arm64.hpp"
 #endif
+#include "internal/elf_header.hpp"
 #include "internal/raw_sys.hpp"
 #include "internal/sig_guard.hpp"
 #include "internal/system_phdr.hpp"
@@ -30,7 +32,31 @@ namespace detail {
 
 namespace {
 
-#if defined(__aarch64__) || defined(__arm__) || defined(__x86_64__)
+#if defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__)
+#if defined(__aarch64__)
+constexpr size_t kDwarfSp = 31;
+#elif defined(__arm__)
+constexpr size_t kDwarfSp = 13;
+#elif defined(__x86_64__)
+constexpr size_t kDwarfSp = 7;
+#else
+constexpr size_t kDwarfSp = 4;
+#endif
+
+constexpr uint64_t reg_bit(size_t index) noexcept { return uint64_t{1} << index; }
+static_assert(DwarfState::kMaxRegs < 64U);
+constexpr uint64_t kAllDwarfRegs = reg_bit(DwarfState::kMaxRegs) - 1U;
+#if defined(__x86_64__)
+constexpr size_t kDwarfXmm0 = 17U;
+constexpr size_t kDwarfXmmCount = 16U;
+constexpr uint64_t kX86CalleeSaved =
+    reg_bit(3) | reg_bit(6) | reg_bit(7) | reg_bit(12) | reg_bit(13) | reg_bit(14) | reg_bit(15);
+#elif defined(__i386__)
+constexpr size_t kDwarfXmm0 = 21U;
+constexpr size_t kDwarfXmmCount = 8U;
+constexpr uint64_t kX86CalleeSaved = reg_bit(3) | reg_bit(4) | reg_bit(5) | reg_bit(6) | reg_bit(7);
+#endif
+
 [[nodiscard]] int64_t scale_uoff(uint64_t off, int64_t data_align) noexcept {
   return static_cast<int64_t>(off * static_cast<uint64_t>(data_align));
 }
@@ -39,35 +65,300 @@ namespace {
   return static_cast<int64_t>(static_cast<uint64_t>(off) * static_cast<uint64_t>(data_align));
 }
 
+[[nodiscard]] bool native_encoding(uint8_t enc, bool allow_omit = false) noexcept {
+  if (enc == 0xffU) return allow_omit;
+  const uint8_t application = enc & 0x70U;
+  if (application != 0U && application != 0x10U && application != 0x30U) return false;
+  switch (enc & 0x0fU) {
+    case 0x00U:
+    case 0x01U:
+    case 0x02U:
+    case 0x03U:
+    case 0x04U:
+    case 0x09U:
+    case 0x0aU:
+    case 0x0bU:
+    case 0x0cU:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Encoded bytes belong to this record; an indirect pointer's storage belongs to
+// the caller's leased readable ranges, which may include a separate GOT mapping.
+[[nodiscard]] bool read_native_pointer(
+    const bounds_detail::VmaRange* vmas, size_t count, const bounds_detail::VmaRange& record,
+    uintptr_t* cur, uint8_t enc, uintptr_t base, uintptr_t* out,
+    bounds_detail::EhField field = bounds_detail::EhField::kAddress) noexcept {
+  if (!native_encoding(enc)) return false;
+  uintptr_t value = 0U;
+  if (!bounds_detail::read_eh_encoded(&record, 1U, cur, enc & 0x7fU, base, &value, field))
+    return false;
+  if ((enc & 0x80U) != 0U && !(field == bounds_detail::EhField::kNullableAddress && value == 0U)) {
+    if (!bounds_detail::ptr_in_vmas(vmas, count, value, sizeof(uintptr_t))) return false;
+    memcpy(&value, reinterpret_cast<const void*>(value), sizeof(value));
+  }
+  *out = value;
+  return true;
+}
+
+[[nodiscard]] bool native_scaled_offset(uint64_t magnitude, bool negative, int64_t alignment,
+                                        int64_t* out) noexcept {
+  const bool result_negative = negative != (alignment < 0);
+  const uint64_t align_magnitude =
+      alignment < 0 ? uint64_t{0} - uint64_t(alignment) : uint64_t(alignment);
+  const uint64_t limit = uint64_t{INT64_MAX} + (result_negative ? 1U : 0U);
+  if (align_magnitude != 0U && magnitude > limit / align_magnitude) return false;
+  const uint64_t scaled = magnitude * align_magnitude;
+  *out = result_negative
+             ? (scaled == uint64_t{INT64_MAX} + 1U ? INT64_MIN : -static_cast<int64_t>(scaled))
+             : static_cast<int64_t>(scaled);
+  return true;
+}
+
+#if defined(__x86_64__) || defined(__i386__)
+// Signal restorers and stack realignment describe saved words with short, straight-line
+// expressions.
+constexpr uint16_t kMaxCfiExpressionBytes = 256U;
+enum class CfiResult { kValue, kUnknownRegister, kUnsupported, kInvalid };
+
+[[nodiscard]] CfiResult evaluate_cfi_expression(uintptr_t begin, uint16_t size,
+                                                const uint64_t* regs, uint64_t known_regs,
+                                                const uintptr_t* initial_cfa, uintptr_t* out,
+                                                bool validate_only = false) noexcept {
+  if (size == 0U || size > kMaxCfiExpressionBytes || begin > UINTPTR_MAX - size)
+    return CfiResult::kInvalid;
+  const bounds_detail::VmaRange block{begin, begin + size};
+  // A register expression starts with the CFA on the stack but may discard
+  // or ignore it. Keep an unavailable CFA distinct from a literal zero.
+  struct Operand {
+    uintptr_t value;
+    bool available;
+    bool constant;
+  };
+  Operand stack[16];
+  size_t depth = 0U;
+  if (initial_cfa != nullptr)
+    stack[depth++] = {*initial_cfa, validate_only || *initial_cfa != 0U, false};
+  auto push = [&](uintptr_t v, bool available = true, bool constant = true) noexcept {
+    if (depth == sizeof(stack) / sizeof(stack[0])) return false;
+    stack[depth++] = {v, available, constant};
+    return true;
+  };
+  uintptr_t cur = begin;
+  while (cur < block.end) {
+    const uint8_t op = *reinterpret_cast<const uint8_t*>(cur++);
+    if (op >= 0x30U && op <= 0x4fU) {  // DW_OP_lit0..31
+      if (!push(op - 0x30U)) return CfiResult::kInvalid;
+    } else if ((op >= 0x70U && op <= 0x8fU) || op == 0x92U) {  // DW_OP_breg0..31, bregx
+      uint64_t reg = op - 0x70U;
+      int64_t off = 0;
+      if (op == 0x92U && !bounds_detail::read_uleb128(&block, 1U, &cur, &reg))
+        return CfiResult::kInvalid;
+#if defined(__ANDROID__) && defined(__i386__)
+      // NDK libunwind exposes EIP as UNW_REG_IP (-1), rather than DWARF column 8.
+      // The native x86 return-slot CFI uses this provider-compatible bregx alias.
+      if (op == 0x92U && reg == UINT32_MAX) reg = 8U;
+#endif
+      if (!bounds_detail::read_sleb128(&block, 1U, &cur, &off)) return CfiResult::kInvalid;
+      if (reg >= DwarfState::kMaxRegs) return CfiResult::kUnsupported;
+#if UINTPTR_MAX < UINT64_MAX
+      if (validate_only && (off < INTPTR_MIN || off > INTPTR_MAX)) return CfiResult::kInvalid;
+#endif
+      // Like the initial CFA, an unavailable operand may be discarded later.
+      const bool available = (known_regs & reg_bit(static_cast<size_t>(reg))) != 0U;
+      const uintptr_t value = available ? static_cast<uintptr_t>(regs[reg]) : 0U;
+      if (!push(value + static_cast<uintptr_t>(off), available, false)) return CfiResult::kInvalid;
+    } else if (op == 0x12U || op == 0x14U || op == 0x15U) {  // DW_OP_dup, over, pick
+      size_t index = op == 0x14U ? 1U : 0U;
+      if (op == 0x15U) {
+        if (cur == block.end) return CfiResult::kInvalid;
+        index = *reinterpret_cast<const uint8_t*>(cur++);
+      }
+      if (index >= depth) return CfiResult::kInvalid;
+      const auto operand = stack[depth - 1U - index];
+      if (!push(operand.value, operand.available, operand.constant)) return CfiResult::kInvalid;
+    } else if (op == 0x13U) {  // DW_OP_drop
+      if (depth == 0U) return CfiResult::kInvalid;
+      --depth;
+    } else if (op == 0x16U || op == 0x17U) {  // DW_OP_swap, rot
+      const size_t count = op == 0x16U ? 2U : 3U;
+      if (depth < count) return CfiResult::kInvalid;
+      const auto top = stack[depth - 1U];
+      stack[depth - 1U] = stack[depth - 2U];
+      if (count == 3U) stack[depth - 2U] = stack[depth - 3U];
+      stack[depth - count] = top;
+    } else if (op == 0x96U) {  // DW_OP_nop
+      continue;
+    } else if (op == 0x06U) {  // DW_OP_deref
+      if (depth == 0U) return CfiResult::kInvalid;
+      stack[depth - 1U].constant = false;
+      if (!stack[depth - 1U].available) continue;
+      auto& address = stack[depth - 1U].value;
+      if (!validate_only && !sig_guard::safe_read_bytes(address, &address, sizeof(address))) {
+        return CfiResult::kInvalid;
+      }
+    } else if (op >= 0x08U && op <= 0x0fU) {  // DW_OP_const1u..const8s
+      const size_t width = size_t{1} << ((op - 0x08U) / 2U);
+      if (width > block.end - cur) return CfiResult::kInvalid;
+      const auto* bytes = reinterpret_cast<const uint8_t*>(cur);
+      cur += width;
+      // Intel operands are little-endian and may be unaligned.
+      const bool is_signed = (op & 1U) != 0U;
+      uint64_t value = is_signed && (bytes[width - 1U] & 0x80U) != 0U ? UINT64_MAX : 0U;
+      for (size_t i = width; i != 0U; --i) value = (value << 8U) | bytes[i - 1U];
+#if UINTPTR_MAX < UINT64_MAX
+      if (validate_only) {
+        const auto signed_value = static_cast<int64_t>(value);
+        if (is_signed ? (signed_value < INTPTR_MIN || signed_value > INTPTR_MAX)
+                      : value > UINTPTR_MAX)
+          return CfiResult::kInvalid;
+      }
+#endif
+      if (!push(static_cast<uintptr_t>(value))) return CfiResult::kInvalid;
+    } else if (op == 0x10U || op == 0x23U) {  // DW_OP_constu, plus_uconst
+      uint64_t v = 0U;
+      if (!bounds_detail::read_uleb128(&block, 1U, &cur, &v)) return CfiResult::kInvalid;
+      if (validate_only && v > UINTPTR_MAX) return CfiResult::kInvalid;
+      if (op == 0x23U) {
+        if (depth == 0U) return CfiResult::kInvalid;
+        stack[depth - 1U].value += static_cast<uintptr_t>(v);
+      } else if (!push(static_cast<uintptr_t>(v))) {
+        return CfiResult::kInvalid;
+      }
+    } else if (op == 0x11U) {  // DW_OP_consts
+      int64_t v = 0;
+#if UINTPTR_MAX < UINT64_MAX
+      if (!bounds_detail::read_sleb128(&block, 1U, &cur, &v) ||
+          (validate_only && (v < INTPTR_MIN || v > INTPTR_MAX)) || !push(static_cast<uintptr_t>(v)))
+        return CfiResult::kInvalid;
+#else
+      if (!bounds_detail::read_sleb128(&block, 1U, &cur, &v) || !push(static_cast<uintptr_t>(v)))
+        return CfiResult::kInvalid;
+#endif
+    } else if (op == 0x1aU || op == 0x1cU || op == 0x1eU || op == 0x22U || op == 0x24U ||
+               op == 0x2aU) {
+      if (depth < 2U) return CfiResult::kInvalid;
+      const auto rhs_operand = stack[--depth];
+      if (!rhs_operand.available || !stack[depth - 1U].available) {
+        stack[depth - 1U].available = false;
+        stack[depth - 1U].constant = false;
+        continue;
+      }
+      const bool both_constant = stack[depth - 1U].constant && rhs_operand.constant;
+      const uintptr_t rhs = rhs_operand.value;
+      uintptr_t& lhs = stack[depth - 1U].value;
+      switch (op) {
+        case 0x1aU:  // DW_OP_and
+          lhs &= rhs;
+          break;
+        case 0x1cU:  // DW_OP_minus
+          lhs -= rhs;
+          break;
+        case 0x1eU:  // DW_OP_mul
+          lhs *= rhs;
+          break;
+        case 0x22U:  // DW_OP_plus
+          lhs += rhs;
+          break;
+        case 0x24U:  // DW_OP_shl
+          if ((!validate_only || rhs_operand.constant) && rhs >= sizeof(uintptr_t) * 8U)
+            return CfiResult::kInvalid;
+          lhs = (!validate_only || both_constant) ? (lhs << rhs) : 0U;
+          break;
+        case 0x2aU:  // DW_OP_ge (signed)
+          lhs = static_cast<intptr_t>(lhs) >= static_cast<intptr_t>(rhs);
+          break;
+        default:
+          break;
+      }
+      stack[depth - 1U].constant = both_constant;
+    } else if (op < 0x03U) {
+      return CfiResult::kInvalid;
+    } else {
+      return CfiResult::kUnsupported;
+    }
+  }
+  if (depth == 0U) return CfiResult::kInvalid;
+  if (!stack[depth - 1U].available) return CfiResult::kUnknownRegister;
+  *out = stack[depth - 1U].value;
+  return CfiResult::kValue;
+}
+#endif
+
 [[nodiscard]] bool execute_dwarf_cfa(const bounds_detail::VmaRange* vmas, size_t vma_count,
                                      uintptr_t start, uintptr_t end, uintptr_t loc_init,
                                      uintptr_t target_pc, uint64_t code_align, int64_t data_align,
-                                     uint8_t fde_enc, uintptr_t hdr_addr, uint64_t ret_reg,
-                                     const DwarfState& init_state, DwarfState* state) noexcept {
+                                     uint8_t fde_enc, uintptr_t hdr_addr,
+                                     [[maybe_unused]] uint64_t ret_reg,
+                                     const DwarfState& init_state, DwarfState* state,
+                                     bool strict = false, uintptr_t region_end = UINTPTR_MAX,
+                                     uintptr_t* row_begin = nullptr, uintptr_t* row_end = nullptr,
+                                     bool cie_program = false) noexcept {
   uintptr_t cur = start;
   uintptr_t loc = loc_init;
+  if (start > end) return false;
+  const bounds_detail::VmaRange instructions{start, end};
+  auto read_unsigned = [&](uint64_t* value) noexcept {
+    return bounds_detail::read_uleb128(&instructions, 1U, &cur, value);
+  };
+  auto read_signed = [&](int64_t* value) noexcept {
+    return bounds_detail::read_sleb128(&instructions, 1U, &cur, value);
+  };
+  uintptr_t current_row = loc_init;
+  uintptr_t next_row = region_end;
+  auto set_location = [&](uintptr_t value) noexcept {
+    if (strict && (cie_program || value < loc || value > region_end)) return false;
+    loc = value;
+    if (loc <= target_pc)
+      current_row = loc;
+    else
+      next_row = loc;
+    return true;
+  };
+  auto advance_location = [&](uint64_t delta) noexcept {
+    if (strict && (delta > UINTPTR_MAX / code_align || delta * code_align > UINTPTR_MAX - loc))
+      return false;
+    return set_location(loc + static_cast<uintptr_t>(delta * code_align));
+  };
+  auto unsigned_offset = [&](uint64_t off, int64_t* value) noexcept {
+    if (strict) return native_scaled_offset(off, false, data_align, value);
+    *value = scale_uoff(off, data_align);
+    return true;
+  };
+  auto signed_offset = [&](int64_t off, int64_t* value) noexcept {
+    if (strict)
+      return native_scaled_offset(off < 0 ? uint64_t{0} - uint64_t(off) : uint64_t(off), off < 0,
+                                  data_align, value);
+    *value = scale_soff(off, data_align);
+    return true;
+  };
   DwarfState stack[4]{};
   size_t stack_depth = 0U;
 
   while (cur < end && loc <= target_pc) {
-    if (!bounds_detail::ptr_in_vmas(vmas, vma_count, cur, 1U)) return false;
     const uint8_t op = *reinterpret_cast<const uint8_t*>(cur++);
     const uint8_t hi = op & 0xc0U;
     if (hi == 0x40U) {
-      loc += static_cast<uintptr_t>((op & 0x3fU) * code_align);
+      if (!advance_location(op & 0x3fU)) return false;
       continue;
     }
     if (hi == 0x80U) {
       const uint8_t reg = op & 0x3fU;
       uint64_t off = 0U;
-      if (!bounds_detail::read_uleb128(vmas, vma_count, &cur, &off)) return false;
+      if (!read_unsigned(&off)) return false;
+      if (strict && reg >= DwarfState::kMaxRegs) return false;
       if (reg < DwarfState::kMaxRegs) {
-        state->rules[reg] = {DwarfState::RuleKind::kOffset, scale_uoff(off, data_align)};
+        int64_t scaled = 0;
+        if (!unsigned_offset(off, &scaled)) return false;
+        state->rules[reg] = {DwarfState::RuleKind::kOffset, scaled};
       }
       continue;
     }
     if (hi == 0xc0U) {
       const uint8_t reg = op & 0x3fU;
+      if (strict && reg >= DwarfState::kMaxRegs) return false;
       if (reg < DwarfState::kMaxRegs) state->rules[reg] = init_state.rules[reg];
       continue;
     }
@@ -77,75 +368,94 @@ namespace {
         break;
       case 0x01U: {  // DW_CFA_set_loc
         uintptr_t new_loc = 0U;
-        if (!bounds_detail::read_eh_encoded(vmas, vma_count, &cur, fde_enc, hdr_addr, &new_loc)) {
+        const bool decoded = strict ? read_native_pointer(vmas, vma_count, instructions, &cur,
+                                                          fde_enc, hdr_addr, &new_loc)
+                                    : bounds_detail::read_eh_encoded(vmas, vma_count, &cur, fde_enc,
+                                                                     hdr_addr, &new_loc);
+        if (!decoded || cur > end) {
           return false;
         }
 #if defined(__arm__)
         new_loc &= ~uintptr_t{1};
 #endif
-        loc = new_loc;
+        if (!set_location(new_loc)) return false;
         break;
       }
       case 0x02U: {  // DW_CFA_advance_loc1
-        if (!bounds_detail::ptr_in_vmas(vmas, vma_count, cur, 1U)) return false;
+        if (end - cur < 1U) return false;
         const uint8_t d = *reinterpret_cast<const uint8_t*>(cur++);
-        loc += static_cast<uintptr_t>(d * code_align);
+        if (!advance_location(d)) return false;
         break;
       }
       case 0x03U: {  // DW_CFA_advance_loc2
-        if (!bounds_detail::ptr_in_vmas(vmas, vma_count, cur, 2U)) return false;
+        if (end - cur < 2U) return false;
         uint16_t d = 0U;
         memcpy(&d, reinterpret_cast<const void*>(cur), sizeof(d));
         cur += 2U;
-        loc += static_cast<uintptr_t>(d * code_align);
+        if (!advance_location(d)) return false;
         break;
       }
       case 0x04U: {  // DW_CFA_advance_loc4
-        if (!bounds_detail::ptr_in_vmas(vmas, vma_count, cur, 4U)) return false;
+        if (end - cur < 4U) return false;
         uint32_t d = 0U;
         memcpy(&d, reinterpret_cast<const void*>(cur), sizeof(d));
         cur += 4U;
-        loc += static_cast<uintptr_t>(d * code_align);
+        if (!advance_location(d)) return false;
         break;
       }
       case 0x05U: {  // DW_CFA_offset_extended
         uint64_t reg = 0U, off = 0U;
-        if (!bounds_detail::read_uleb128(vmas, vma_count, &cur, &reg) ||
-            !bounds_detail::read_uleb128(vmas, vma_count, &cur, &off)) {
+        if (!read_unsigned(&reg) || !read_unsigned(&off)) {
           return false;
         }
+        if (strict && reg >= DwarfState::kMaxRegs) return false;
         if (reg < DwarfState::kMaxRegs) {
-          state->rules[reg] = {DwarfState::RuleKind::kOffset, scale_uoff(off, data_align)};
+          int64_t scaled = 0;
+          if (!unsigned_offset(off, &scaled)) return false;
+          state->rules[reg] = {DwarfState::RuleKind::kOffset, scaled};
         }
         break;
       }
       case 0x06U: {  // DW_CFA_restore_extended
         uint64_t reg = 0U;
-        if (!bounds_detail::read_uleb128(vmas, vma_count, &cur, &reg)) return false;
+        if (!read_unsigned(&reg)) return false;
+        if (strict && reg >= DwarfState::kMaxRegs) return false;
         if (reg < DwarfState::kMaxRegs) state->rules[reg] = init_state.rules[reg];
         break;
       }
       case 0x07U: {  // DW_CFA_undefined
         uint64_t reg = 0U;
-        if (!bounds_detail::read_uleb128(vmas, vma_count, &cur, &reg)) return false;
+        if (!read_unsigned(&reg)) return false;
+        if (strict && reg >= DwarfState::kMaxRegs) return false;
         if (reg < DwarfState::kMaxRegs) state->rules[reg] = {DwarfState::RuleKind::kUndefined, 0};
         break;
       }
       case 0x08U: {  // DW_CFA_same_value
         uint64_t reg = 0U;
-        if (!bounds_detail::read_uleb128(vmas, vma_count, &cur, &reg)) return false;
+        if (!read_unsigned(&reg)) return false;
+        if (strict && reg >= DwarfState::kMaxRegs) return false;
         if (reg < DwarfState::kMaxRegs) state->rules[reg] = {DwarfState::RuleKind::kSameValue, 0};
         break;
       }
       case 0x09U: {  // DW_CFA_register
         uint64_t reg1 = 0U, reg2 = 0U;
-        if (!bounds_detail::read_uleb128(vmas, vma_count, &cur, &reg1) ||
-            !bounds_detail::read_uleb128(vmas, vma_count, &cur, &reg2)) {
+        if (!read_unsigned(&reg1) || !read_unsigned(&reg2)) {
           return false;
         }
-        if (reg1 < DwarfState::kMaxRegs && reg2 < DwarfState::kMaxRegs) {
+        if (strict && (reg1 >= DwarfState::kMaxRegs || reg2 >= DwarfState::kMaxRegs)) return false;
+#if defined(__x86_64__) || defined(__i386__)
+        if (reg1 >= DwarfState::kMaxRegs) break;
+        // Keep XMM saves until the active row is selected. The integer walker marks
+        // their destinations unavailable only if the rule is still in effect.
+        if (reg2 >= DwarfState::kMaxRegs &&
+            (reg2 < kDwarfXmm0 || reg2 >= kDwarfXmm0 + kDwarfXmmCount))
+          return false;
+        state->rules[reg1] = {DwarfState::RuleKind::kRegister, static_cast<int64_t>(reg2)};
+#else
+        if (reg1 < DwarfState::kMaxRegs) {
           state->rules[reg1] = {DwarfState::RuleKind::kRegister, static_cast<int64_t>(reg2)};
         }
+#endif
         break;
       }
       case 0x0aU:  // DW_CFA_remember_state
@@ -158,116 +468,157 @@ namespace {
         break;
       case 0x0cU: {  // DW_CFA_def_cfa
         uint64_t reg = 0U, off = 0U;
-        if (!bounds_detail::read_uleb128(vmas, vma_count, &cur, &reg) ||
-            !bounds_detail::read_uleb128(vmas, vma_count, &cur, &off) ||
-            reg >= DwarfState::kMaxRegs) {
+        if (!read_unsigned(&reg) || !read_unsigned(&off) || reg >= DwarfState::kMaxRegs ||
+            (strict && off > INT64_MAX)) {
           return false;
         }
+        state->cfa_expression_size = 0U;
+        state->cfa_defined = true;
         state->cfa_reg = static_cast<uint8_t>(reg);
         state->cfa_offset = static_cast<int64_t>(off);
         break;
       }
       case 0x0dU: {  // DW_CFA_def_cfa_register
+        if (state->cfa_expression_size != 0U || (strict && !state->cfa_defined)) return false;
         uint64_t reg = 0U;
-        if (!bounds_detail::read_uleb128(vmas, vma_count, &cur, &reg) ||
-            reg >= DwarfState::kMaxRegs) {
+        if (!read_unsigned(&reg) || reg >= DwarfState::kMaxRegs) {
           return false;
         }
         state->cfa_reg = static_cast<uint8_t>(reg);
         break;
       }
       case 0x0eU: {  // DW_CFA_def_cfa_offset
+        if (state->cfa_expression_size != 0U || (strict && !state->cfa_defined)) return false;
         uint64_t off = 0U;
-        if (!bounds_detail::read_uleb128(vmas, vma_count, &cur, &off)) return false;
+        if (!read_unsigned(&off) || (strict && off > INT64_MAX)) return false;
         state->cfa_offset = static_cast<int64_t>(off);
         break;
       }
-      case 0x0fU:  // DW_CFA_def_cfa_expression
-        return false;
+      case 0x0fU:    // DW_CFA_def_cfa_expression
       case 0x10U:    // DW_CFA_expression
       case 0x16U: {  // DW_CFA_val_expression
         uint64_t reg = 0U, len = 0U;
-        if (!bounds_detail::read_uleb128(vmas, vma_count, &cur, &reg) ||
-            !bounds_detail::read_uleb128(vmas, vma_count, &cur, &len) || cur > end ||
-            len > end - cur) {
+        if ((op != 0x0fU && !read_unsigned(&reg)) || !read_unsigned(&len) || len > end - cur) {
           return false;
         }
-        cur += static_cast<uintptr_t>(len);
+        if (strict && op != 0x0fU && reg >= DwarfState::kMaxRegs) return false;
+#if defined(__x86_64__) || defined(__i386__)
+        if (op == 0x0fU || reg < DwarfState::kMaxRegs) {
+          if (len == 0U || len > kMaxCfiExpressionBytes) return false;
+          const auto size = static_cast<uint16_t>(len);
+          if (strict) {
+            const uint64_t validation_regs[DwarfState::kMaxRegs]{};
+            uintptr_t dummy = 0U;
+            if (evaluate_cfi_expression(cur, size, validation_regs, kAllDwarfRegs,
+                                        op == 0x0fU ? nullptr : &dummy, &dummy,
+                                        true) != CfiResult::kValue)
+              return false;
+          }
+          if (op == 0x0fU) {
+            state->cfa_defined = true;
+            state->cfa_expression_size = size;
+            state->cfa_expression = cur;
+          } else {
+            const auto kind = op == 0x10U ? DwarfState::RuleKind::kExpression
+                                          : DwarfState::RuleKind::kValExpression;
+            state->rules[reg] = {kind, cur, size};
+          }
+        }
+#else
+        if (strict) return false;
+        if (op == 0x0fU) return false;
         if (reg == ret_reg || reg == state->cfa_reg) return false;
         if (reg < DwarfState::kMaxRegs) state->rules[reg] = {DwarfState::RuleKind::kUndefined, 0};
+#endif
+        cur += static_cast<uintptr_t>(len);
         break;
       }
       case 0x11U: {  // DW_CFA_offset_extended_sf
         uint64_t reg = 0U;
         int64_t off = 0;
-        if (!bounds_detail::read_uleb128(vmas, vma_count, &cur, &reg) ||
-            !bounds_detail::read_sleb128(vmas, vma_count, &cur, &off)) {
+        if (!read_unsigned(&reg) || !read_signed(&off)) {
           return false;
         }
+        if (strict && reg >= DwarfState::kMaxRegs) return false;
         if (reg < DwarfState::kMaxRegs) {
-          state->rules[reg] = {DwarfState::RuleKind::kOffset, scale_soff(off, data_align)};
+          int64_t scaled = 0;
+          if (!signed_offset(off, &scaled)) return false;
+          state->rules[reg] = {DwarfState::RuleKind::kOffset, scaled};
         }
         break;
       }
       case 0x12U: {  // DW_CFA_def_cfa_sf
         uint64_t reg = 0U;
         int64_t off = 0;
-        if (!bounds_detail::read_uleb128(vmas, vma_count, &cur, &reg) ||
-            !bounds_detail::read_sleb128(vmas, vma_count, &cur, &off) ||
-            reg >= DwarfState::kMaxRegs) {
+        if (!read_unsigned(&reg) || !read_signed(&off) || reg >= DwarfState::kMaxRegs) {
           return false;
         }
+        state->cfa_expression_size = 0U;
+        state->cfa_defined = true;
         state->cfa_reg = static_cast<uint8_t>(reg);
-        state->cfa_offset = scale_soff(off, data_align);
+        if (!signed_offset(off, &state->cfa_offset)) return false;
         break;
       }
       case 0x13U: {  // DW_CFA_def_cfa_offset_sf
+        if (state->cfa_expression_size != 0U || (strict && !state->cfa_defined)) return false;
         int64_t off = 0;
-        if (!bounds_detail::read_sleb128(vmas, vma_count, &cur, &off)) return false;
-        state->cfa_offset = scale_soff(off, data_align);
+        if (!read_signed(&off)) return false;
+        if (!signed_offset(off, &state->cfa_offset)) return false;
         break;
       }
       case 0x14U: {  // DW_CFA_val_offset
         uint64_t reg = 0U, off = 0U;
-        if (!bounds_detail::read_uleb128(vmas, vma_count, &cur, &reg) ||
-            !bounds_detail::read_uleb128(vmas, vma_count, &cur, &off)) {
+        if (!read_unsigned(&reg) || !read_unsigned(&off)) {
           return false;
         }
+        if (strict && reg >= DwarfState::kMaxRegs) return false;
         if (reg < DwarfState::kMaxRegs) {
-          state->rules[reg] = {DwarfState::RuleKind::kValOffset, scale_uoff(off, data_align)};
+          int64_t scaled = 0;
+          if (!unsigned_offset(off, &scaled)) return false;
+          state->rules[reg] = {DwarfState::RuleKind::kValOffset, scaled};
         }
         break;
       }
       case 0x15U: {  // DW_CFA_val_offset_sf
         uint64_t reg = 0U;
         int64_t off = 0;
-        if (!bounds_detail::read_uleb128(vmas, vma_count, &cur, &reg) ||
-            !bounds_detail::read_sleb128(vmas, vma_count, &cur, &off)) {
+        if (!read_unsigned(&reg) || !read_signed(&off)) {
           return false;
         }
+        if (strict && reg >= DwarfState::kMaxRegs) return false;
         if (reg < DwarfState::kMaxRegs) {
-          state->rules[reg] = {DwarfState::RuleKind::kValOffset, scale_soff(off, data_align)};
+          int64_t scaled = 0;
+          if (!signed_offset(off, &scaled)) return false;
+          state->rules[reg] = {DwarfState::RuleKind::kValOffset, scaled};
         }
         break;
       }
+#if defined(__aarch64__) || defined(__arm__)
       case 0x2cU:  // DW_CFA_AARCH64_negate_ra_state_with_pc
       case 0x2dU:  // DW_CFA_AARCH64_negate_ra_state
+        if (strict) return false;
         break;
+#endif
       case 0x2eU: {  // DW_CFA_GNU_args_size
         uint64_t dummy = 0U;
-        if (!bounds_detail::read_uleb128(vmas, vma_count, &cur, &dummy)) return false;
+        if (!read_unsigned(&dummy)) return false;
+        state->gnu_args_size = dummy;
         break;
       }
       case 0x2fU: {  // DW_CFA_GNU_negative_offset_extended
         uint64_t reg = 0U, off = 0U;
-        if (!bounds_detail::read_uleb128(vmas, vma_count, &cur, &reg) ||
-            !bounds_detail::read_uleb128(vmas, vma_count, &cur, &off)) {
+        if (!read_unsigned(&reg) || !read_unsigned(&off)) {
           return false;
         }
+        if (strict && reg >= DwarfState::kMaxRegs) return false;
         if (reg < DwarfState::kMaxRegs) {
+          int64_t scaled = 0;
+          if (strict && (!native_scaled_offset(off, true, data_align, &scaled))) return false;
           state->rules[reg] = {
               DwarfState::RuleKind::kOffset,
-              static_cast<int64_t>(uint64_t{0U} - (off * static_cast<uint64_t>(data_align)))};
+              strict
+                  ? scaled
+                  : static_cast<int64_t>(uint64_t{0U} - (off * static_cast<uint64_t>(data_align)))};
         }
         break;
       }
@@ -275,6 +626,8 @@ namespace {
         return false;
     }
   }
+  if (row_begin != nullptr) *row_begin = current_row;
+  if (row_end != nullptr) *row_end = next_row;
   return true;
 }
 #endif
@@ -299,6 +652,25 @@ namespace {
 #endif
 
 #if YUKIIHOOK_ENABLE_BACKTRACER
+#if defined(__x86_64__) || defined(__i386__)
+// Short steps only need the guarded frame-record read. For a large step, confirm
+// that the entire frame and its saved PC fit in the same readable stack mapping.
+[[nodiscard]] bool plausible_fp_span(uintptr_t sp, uintptr_t fp) noexcept {
+  if (fp < sp || fp > UINTPTR_MAX - 2U * sizeof(uintptr_t)) return false;
+  if (fp - sp <= (1U << 20U)) return true;
+  bounds_detail::ParsedVma mapping;
+  return bounds_detail::query_covering_vma(sp, &mapping) && (mapping.prot & PROT_READ) != 0 &&
+         fp + 2U * sizeof(uintptr_t) <= mapping.end;
+}
+#endif
+
+#if defined(__i386__)
+// The call provides a PIC program counter and returns through the normal ABI.
+__attribute__((noinline)) uintptr_t caller_pc() noexcept {
+  return reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+}
+#endif
+
 #if defined(__aarch64__)
 void restore_gcs_registers(uint64_t* regs, const a64::GcsFrameHeader& header,
                            bool listener) noexcept {
@@ -311,14 +683,41 @@ void restore_gcs_registers(uint64_t* regs, const a64::GcsFrameHeader& header,
 #endif
 
 uintptr_t normalize_and_restore_pc(uintptr_t raw_pc, uintptr_t approx_sp, const UnwindHooks& hooks,
-                                   uint32_t* frame_flags_out,
-                                   uint64_t* a64_regs = nullptr) noexcept {
+                                   uint32_t* frame_flags_out, uint64_t* a64_regs = nullptr,
+                                   bool is_return_address = true,
+                                   uintptr_t* pre_map_pc_out = nullptr,
+                                   uintptr_t* sp_in_out = nullptr,
+                                   bool* exact_pc_in_out = nullptr) noexcept {
   uint32_t fflags = 0U;
   uintptr_t pc = strip_pac_insn_ptr(raw_pc);
 
+  if (hooks.restore_shadow_return != nullptr) {
+    uintptr_t restored = 0U;
+    uintptr_t adjusted_sp = approx_sp;
+    const ShadowReturnResult result = hooks.restore_shadow_return(
+        pc, approx_sp, &restored, is_return_address, &adjusted_sp, hooks.ctx);
+    const bool after_cleanup = result == ShadowReturnResult::kRestoredAfterCalleeCleanup;
+    const bool is_restored = after_cleanup || result == ShadowReturnResult::kRestored;
+    if (result == ShadowReturnResult::kUnavailable || (is_restored && restored == 0U)) {
+      if (pre_map_pc_out != nullptr) *pre_map_pc_out = 0U;
+      return 0U;
+    }
+    if (is_restored) {
+      if (exact_pc_in_out != nullptr) *exact_pc_in_out = after_cleanup;
+      pc = strip_pac_insn_ptr(restored);
+      approx_sp = adjusted_sp;
+      if (sp_in_out != nullptr) *sp_in_out = adjusted_sp;
+      fflags |= YUKIIHOOK_C_BT_FRAME_SHADOW_RESTORED;
+    }
+  }
+
   // Restore hijacked proxy/listener return address chain from thread shadow stack.
   for (unsigned hop = 0U; hop < 16U && hooks.shadow_frames != nullptr; ++hop) {
+#if defined(__arm__)
     const uintptr_t pc_untagged = pc & ~uintptr_t{1};
+#else
+    const uintptr_t pc_untagged = pc;
+#endif
     const bool pc_is_internal =
         hooks.is_internal_pc != nullptr && hooks.is_internal_pc(pc_untagged, hooks.ctx);
 #if defined(__aarch64__)
@@ -358,7 +757,13 @@ uintptr_t normalize_and_restore_pc(uintptr_t raw_pc, uintptr_t approx_sp, const 
 #endif
         const bool gcs_sp_match = approx_sp <= sf.entry_sp && sf.entry_sp - approx_sp <= 4096U;
         if (!gcs_sp_match) continue;
-      } else if ((sf.override_lr & ~uintptr_t{1}) != pc_untagged) {
+      } else if (
+#if defined(__arm__)
+          (sf.override_lr & ~uintptr_t{1}) != pc_untagged
+#else
+          sf.override_lr != pc_untagged
+#endif
+      ) {
         continue;
       }
       uintptr_t dist = 0U;
@@ -398,10 +803,12 @@ uintptr_t normalize_and_restore_pc(uintptr_t raw_pc, uintptr_t approx_sp, const 
     fflags |= YUKIIHOOK_C_BT_FRAME_SHADOW_RESTORED;
   }
 
+  if (pre_map_pc_out != nullptr) *pre_map_pc_out = pc;
+
   // Map trampoline PC back to original target function PC.
   if (hooks.translate_trampoline != nullptr) {
     uintptr_t orig_pc = 0U;
-    if (hooks.translate_trampoline(pc, &orig_pc, hooks.ctx) && orig_pc != 0U) {
+    if (hooks.translate_trampoline(pc, &orig_pc, is_return_address, hooks.ctx) && orig_pc != 0U) {
       pc = orig_pc;
       fflags |= YUKIIHOOK_C_BT_FRAME_TRAMPOLINE_MAPPED;
     }
@@ -414,41 +821,278 @@ uintptr_t normalize_and_restore_pc(uintptr_t raw_pc, uintptr_t approx_sp, const 
 
 }  // namespace
 
-#if defined(__aarch64__) || defined(__arm__) || defined(__x86_64__)
-bool step_dwarf_eh_frame(const bounds_detail::VmaRange* vmas, size_t vma_count, uintptr_t hdr_addr,
-                         uintptr_t lookup_pc, bool is_leaf_frame,
-                         uint64_t regs[DwarfState::kMaxRegs], uintptr_t* next_pc_out,
-                         bool* reached_end_out, bool* signal_frame_out) noexcept {
-  if (reached_end_out != nullptr) *reached_end_out = false;
-  if (signal_frame_out != nullptr) *signal_frame_out = false;
+#if defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__)
+namespace {
+
+struct DwarfFde {
+  uintptr_t cie_instructions, cie_end;
+  uintptr_t fde_instructions, fde_end;
+  uintptr_t pc_begin;
+  uint64_t code_align;
+  int64_t data_align;
+  uint64_t ret_reg;
+  uint8_t fde_enc;
+  bool signal_frame;
+};
+
+[[nodiscard]] bool read_dwarf_fde(const bounds_detail::VmaRange* vmas, size_t vma_count,
+                                  uintptr_t hdr_addr, uintptr_t fde_addr, uintptr_t lookup_pc,
+                                  DwarfFde* out,
+                                  NativeUnwindDescriptor* descriptor = nullptr) noexcept {
+  const bool strict = descriptor != nullptr;
+  NativeUnwindDescriptor metadata{};
+  if (!bounds_detail::ptr_in_vmas(vmas, vma_count, fde_addr, 8U)) return false;
+  uint32_t fde_len = 0U;
+  int32_t cie_rel = 0;
+  memcpy(&fde_len, reinterpret_cast<const void*>(fde_addr), sizeof(fde_len));
+  memcpy(&cie_rel, reinterpret_cast<const void*>(fde_addr + 4U), sizeof(cie_rel));
+  if (fde_len < 8U || fde_len == 0xffffffffU || fde_len > UINTPTR_MAX - fde_addr - 4U ||
+      cie_rel == 0 || (strict && fde_len > 65532U)) {
+    return false;
+  }
+  uintptr_t cie_addr = 0U;
+  if (cie_rel > 0) {
+    const uintptr_t mag = static_cast<uintptr_t>(cie_rel);
+    if (mag > fde_addr + 4U) return false;
+    cie_addr = (fde_addr + 4U) - mag;
+  } else {
+    const uintptr_t mag = static_cast<uintptr_t>(-static_cast<int64_t>(cie_rel));
+    if (mag > UINTPTR_MAX - (fde_addr + 4U)) return false;
+    cie_addr = (fde_addr + 4U) + mag;
+  }
+  const uintptr_t fde_end = fde_addr + 4U + fde_len;
+  if (!bounds_detail::ptr_in_vmas(vmas, vma_count, cie_addr, 9U)) return false;
+  uint32_t cie_len = 0U, cie_id = 0U;
+  memcpy(&cie_len, reinterpret_cast<const void*>(cie_addr), sizeof(cie_len));
+  memcpy(&cie_id, reinterpret_cast<const void*>(cie_addr + 4U), sizeof(cie_id));
+  if (cie_len < 5U || cie_len == 0xffffffffU || cie_len > UINTPTR_MAX - cie_addr - 4U ||
+      cie_id != 0U || (strict && cie_len > 65532U)) {
+    return false;
+  }
+  const uintptr_t cie_end = cie_addr + 4U + cie_len;
+  if (strict && cie_addr < fde_end && fde_addr < cie_end) return false;
+  if (!bounds_detail::ptr_in_vmas(vmas, vma_count, cie_addr,
+                                  static_cast<size_t>(cie_end - cie_addr)) ||
+      !bounds_detail::ptr_in_vmas(vmas, vma_count, fde_addr,
+                                  static_cast<size_t>(fde_end - fde_addr))) {
+    return false;
+  }
+
+  const uint8_t version = *reinterpret_cast<const uint8_t*>(cie_addr + 8U);
+  if (version != 1U && version != 3U && version != 4U) return false;
+  uintptr_t cie_cur = cie_addr + 9U;
+  const uintptr_t augmentation_begin = cie_cur;
+  char aug[16]{};
+  size_t aug_len = 0U;
+  for (;;) {
+    if (cie_cur >= cie_end) return false;
+    const char ch = *reinterpret_cast<const char*>(cie_cur++);
+    if (ch == '\0') break;
+    if (aug_len + 1U < sizeof(aug))
+      aug[aug_len++] = ch;
+    else if (strict)
+      return false;
+  }
+  metadata.augmentation_string = {augmentation_begin, cie_cur - 1U};
+  if (strict && aug[0] != '\0' && aug[0] != 'z') return false;
+  if (version == 4U) {
+    if (cie_end - cie_cur < 2U || *reinterpret_cast<const uint8_t*>(cie_cur) != sizeof(uintptr_t) ||
+        *reinterpret_cast<const uint8_t*>(cie_cur + 1U) != 0U) {
+      return false;
+    }
+    cie_cur += 2U;
+  }
+  uint64_t code_align = 0U;
+  int64_t data_align = 0;
+  uint64_t ret_reg = 0U;
+  const bounds_detail::VmaRange cie{cie_addr, cie_end};
+  if (!bounds_detail::read_uleb128(&cie, 1U, &cie_cur, &code_align) ||
+      !bounds_detail::read_sleb128(&cie, 1U, &cie_cur, &data_align) || code_align == 0U) {
+    return false;
+  }
+  if (version == 1U) {
+    if (cie_cur >= cie_end) return false;
+    ret_reg = *reinterpret_cast<const uint8_t*>(cie_cur++);
+  } else if (!bounds_detail::read_uleb128(&cie, 1U, &cie_cur, &ret_reg)) {
+    return false;
+  }
+  if (ret_reg >= DwarfState::kMaxRegs) return false;
+
+  uint8_t fde_enc = 0x00U;
+  uint8_t lsda_enc = 0xffU;
+  bool signal_frame = false;
+  if (aug[0] == 'z') {
+    uint64_t aug_data_len = 0U;
+    if (!bounds_detail::read_uleb128(&cie, 1U, &cie_cur, &aug_data_len) ||
+        aug_data_len > cie_end - cie_cur) {
+      return false;
+    }
+    const uintptr_t aug_end = cie_cur + static_cast<uintptr_t>(aug_data_len);
+    const bounds_detail::VmaRange augmentation{cie_cur, aug_end};
+    metadata.cie_augmentation = augmentation;
+    uintptr_t a_cur = cie_cur;
+    uint8_t seen = 0U;
+    for (size_t i = 1U; i < aug_len; ++i) {
+      uint8_t bit = 0U;
+      if (aug[i] == 'R') bit = 1U;
+      if (aug[i] == 'L') bit = 2U;
+      if (aug[i] == 'P') bit = 4U;
+      if (aug[i] == 'S') bit = 8U;
+      if (strict && (bit == 0U || (seen & bit) != 0U)) return false;
+      seen |= bit;
+      if (aug[i] == 'R') {
+        if (a_cur >= aug_end) return false;
+        metadata.fde_encoding_address = a_cur;
+        fde_enc = *reinterpret_cast<const uint8_t*>(a_cur++);
+        if (strict && !native_encoding(fde_enc)) return false;
+      } else if (aug[i] == 'L') {
+        if (a_cur >= aug_end) return false;
+        metadata.lsda.encoding_address = a_cur;
+        lsda_enc = *reinterpret_cast<const uint8_t*>(a_cur++);
+        metadata.lsda.encoding = lsda_enc;
+        if (strict && !native_encoding(lsda_enc, true)) return false;
+      } else if (aug[i] == 'P') {
+        if (a_cur >= aug_end) return false;
+        metadata.personality.encoding_address = a_cur;
+        const uint8_t penc = *reinterpret_cast<const uint8_t*>(a_cur++);
+        metadata.personality.encoding = penc;
+        metadata.personality.field_address = a_cur;
+        if (strict) {
+          if (!read_native_pointer(vmas, vma_count, augmentation, &a_cur, penc, hdr_addr,
+                                   &metadata.personality.value) ||
+              metadata.personality.value == 0U)
+            return false;
+        } else {
+          if (!bounds_detail::read_eh_encoded(&augmentation, 1U, &a_cur, penc, hdr_addr, nullptr,
+                                              bounds_detail::EhField::kSkip))
+            return false;
+        }
+      } else if (aug[i] == 'S') {
+        signal_frame = true;
+      } else if (aug[i] == 'B' || aug[i] == 'G') {
+      } else {
+        break;
+      }
+    }
+    if (strict && a_cur != aug_end) return false;
+    cie_cur = aug_end;
+  }
+
+  uintptr_t fde_cur = fde_addr + 8U;
+  uintptr_t pc_begin = 0U, pc_range = 0U;
+  const bounds_detail::VmaRange fde{fde_addr, fde_end};
+  const bool have_begin =
+      strict
+          ? read_native_pointer(vmas, vma_count, fde, &fde_cur, fde_enc, hdr_addr, &pc_begin)
+          : bounds_detail::read_eh_encoded(vmas, vma_count, &fde_cur, fde_enc, hdr_addr, &pc_begin);
+  if (!have_begin ||
+      !bounds_detail::read_eh_encoded(&fde, 1U, &fde_cur, static_cast<uint8_t>(fde_enc & 0x0fU),
+                                      hdr_addr, &pc_range, bounds_detail::EhField::kCountOrSize)) {
+    return false;
+  }
+#if defined(__arm__)
+  if (!strict) pc_begin &= ~uintptr_t{1};
+#endif
+  if (pc_range == 0U || pc_begin > UINTPTR_MAX - pc_range || lookup_pc < pc_begin ||
+      lookup_pc >= pc_begin + pc_range) {
+    return false;
+  }
+
+  if (aug[0] == 'z') {
+    uint64_t fde_aug_len = 0U;
+    if (!bounds_detail::read_uleb128(&fde, 1U, &fde_cur, &fde_aug_len) ||
+        fde_aug_len > fde_end - fde_cur) {
+      return false;
+    }
+    const uintptr_t aug_end = fde_cur + static_cast<uintptr_t>(fde_aug_len);
+    metadata.fde_augmentation = {fde_cur, aug_end};
+    if (strict && lsda_enc != 0xffU) {
+      metadata.lsda.field_address = fde_cur;
+      if (!read_native_pointer(vmas, vma_count, metadata.fde_augmentation, &fde_cur, lsda_enc,
+                               hdr_addr, &metadata.lsda.value,
+                               bounds_detail::EhField::kNullableAddress))
+        return false;
+    }
+    if (strict && fde_cur != aug_end) return false;
+    fde_cur = aug_end;
+  }
+
+  *out = {cie_cur,    cie_end,    fde_cur, fde_end, pc_begin,
+          code_align, data_align, ret_reg, fde_enc, signal_frame};
+  if (strict) {
+    metadata.region_begin = pc_begin;
+    metadata.region_end = pc_begin + pc_range;
+    metadata.cie_record = {cie_addr, cie_end};
+    metadata.fde_record = {fde_addr, fde_end};
+    metadata.cie_instructions = {cie_cur, cie_end};
+    metadata.fde_instructions = {fde_cur, fde_end};
+    metadata.code_alignment = code_align;
+    metadata.data_alignment = data_align;
+    metadata.return_column = ret_reg;
+    metadata.fde_encoding = fde_enc;
+    metadata.cie_version = version;
+    metadata.signal_frame = signal_frame;
+    *descriptor = metadata;
+  }
+  return true;
+}
+
+[[nodiscard]] bool find_dwarf_fde(const bounds_detail::VmaRange* vmas, size_t vma_count,
+                                  uintptr_t hdr_addr, uintptr_t lookup_pc, DwarfFde* out,
+                                  NativeUnwindDescriptor* descriptor = nullptr) noexcept {
+  const bool strict = descriptor != nullptr;
   if (!bounds_detail::ptr_in_vmas(vmas, vma_count, hdr_addr, 4U)) return false;
   const auto* hdr = reinterpret_cast<const uint8_t*>(hdr_addr);
   if (hdr[0] != 1U) return false;
   const uint8_t eh_ptr_enc = hdr[1];
   const uint8_t fde_cnt_enc = hdr[2];
   const uint8_t tbl_enc = hdr[3];
+  if (strict && (!native_encoding(eh_ptr_enc) || !native_encoding(fde_cnt_enc) ||
+                 (fde_cnt_enc & 0xf0U) != 0U || !native_encoding(tbl_enc)))
+    return false;
   uintptr_t cur = hdr_addr + 4U;
   uintptr_t eh_frame_ptr = 0U;
   uintptr_t fde_count = 0U;
   if (!bounds_detail::read_eh_encoded(vmas, vma_count, &cur, eh_ptr_enc, hdr_addr, &eh_frame_ptr) ||
       !bounds_detail::read_eh_encoded(vmas, vma_count, &cur, fde_cnt_enc, hdr_addr, &fde_count,
-                                      false)) {
+                                      bounds_detail::EhField::kCountOrSize)) {
     return false;
   }
   if (fde_count == 0U || fde_count > 2000000U) return false;
-  const uint8_t fmt = tbl_enc & 0x0fU;
-  if (fmt != 0x03U && fmt != 0x0bU) return false;
-  if (!bounds_detail::ptr_in_vmas(vmas, vma_count, cur, static_cast<size_t>(fde_count) * 8U)) {
+  if (strict && !bounds_detail::ptr_in_vmas(vmas, vma_count, eh_frame_ptr, 4U)) return false;
+  size_t entry_size;
+  switch (tbl_enc & 0x0fU) {
+    case 0x00U:
+      entry_size = 2U * sizeof(uintptr_t);
+      break;
+    case 0x02U:
+    case 0x0aU:
+      entry_size = 4U;
+      break;
+    case 0x03U:
+    case 0x0bU:
+      entry_size = 8U;
+      break;
+    case 0x04U:
+    case 0x0cU:
+      entry_size = 16U;
+      break;
+    default:
+      return false;
+  }
+  if (fde_count > SIZE_MAX / entry_size ||
+      !bounds_detail::ptr_in_vmas(vmas, vma_count, cur,
+                                  static_cast<size_t>(fde_count) * entry_size)) {
     return false;
   }
 
   auto entry_at = [&](size_t idx, uintptr_t* pc_out, uintptr_t* fde_out) noexcept -> bool {
-    uintptr_t e_cur = cur + (idx * 8U);
+    uintptr_t e_cur = cur + (idx * entry_size);
     if (!bounds_detail::read_eh_encoded(vmas, vma_count, &e_cur, tbl_enc, hdr_addr, pc_out)) {
       return false;
     }
 #if defined(__arm__)
-    *pc_out &= ~uintptr_t{1};
+    if (!strict) *pc_out &= ~uintptr_t{1};
 #endif
     if (fde_out != nullptr &&
         !bounds_detail::read_eh_encoded(vmas, vma_count, &e_cur, tbl_enc, hdr_addr, fde_out)) {
@@ -473,164 +1117,188 @@ bool step_dwarf_eh_frame(const bounds_detail::VmaRange* vmas, size_t vma_count, 
   uintptr_t fde_addr = 0U;
   if (!entry_at(lo - 1U, &tbl_pc, &fde_addr)) return false;
 
-  if (!bounds_detail::ptr_in_vmas(vmas, vma_count, fde_addr, 8U)) return false;
-  uint32_t fde_len = 0U;
-  int32_t cie_rel = 0;
-  memcpy(&fde_len, reinterpret_cast<const void*>(fde_addr), sizeof(fde_len));
-  memcpy(&cie_rel, reinterpret_cast<const void*>(fde_addr + 4U), sizeof(cie_rel));
-  if (fde_len < 8U || fde_len == 0xffffffffU || cie_rel == 0) return false;
-  uintptr_t cie_addr = 0U;
-  if (cie_rel > 0) {
-    const uintptr_t mag = static_cast<uintptr_t>(cie_rel);
-    if (mag > fde_addr + 4U) return false;
-    cie_addr = (fde_addr + 4U) - mag;
-  } else {
-    const uintptr_t mag = static_cast<uintptr_t>(-static_cast<int64_t>(cie_rel));
-    if (mag > UINTPTR_MAX - (fde_addr + 4U)) return false;
-    cie_addr = (fde_addr + 4U) + mag;
-  }
-  const uintptr_t fde_end = fde_addr + 4U + fde_len;
-  if (!bounds_detail::ptr_in_vmas(vmas, vma_count, cie_addr, 9U)) return false;
-  uint32_t cie_len = 0U, cie_id = 0U;
-  memcpy(&cie_len, reinterpret_cast<const void*>(cie_addr), sizeof(cie_len));
-  memcpy(&cie_id, reinterpret_cast<const void*>(cie_addr + 4U), sizeof(cie_id));
-  if (cie_len < 5U || cie_len == 0xffffffffU || cie_id != 0U) return false;
-  const uintptr_t cie_end = cie_addr + 4U + cie_len;
-  if (!bounds_detail::ptr_in_vmas(vmas, vma_count, cie_addr,
-                                  static_cast<size_t>(cie_end - cie_addr)) ||
-      !bounds_detail::ptr_in_vmas(vmas, vma_count, fde_addr,
-                                  static_cast<size_t>(fde_end - fde_addr))) {
-    return false;
-  }
-
-  const uint8_t version = *reinterpret_cast<const uint8_t*>(cie_addr + 8U);
-  if (version != 1U && version != 3U && version != 4U) return false;
-  uintptr_t cie_cur = cie_addr + 9U;
-  char aug[16]{};
-  size_t aug_len = 0U;
-  for (;;) {
-    if (cie_cur >= cie_end) return false;
-    const char ch = *reinterpret_cast<const char*>(cie_cur++);
-    if (ch == '\0') break;
-    if (aug_len + 1U < sizeof(aug)) aug[aug_len++] = ch;
-  }
-  if (version == 4U) {
-    if (cie_cur + 2U > cie_end) return false;
-    cie_cur += 2U;
-  }
-  uint64_t code_align = 0U;
-  int64_t data_align = 0;
-  uint64_t ret_reg = 0U;
-  if (!bounds_detail::read_uleb128(vmas, vma_count, &cie_cur, &code_align) ||
-      !bounds_detail::read_sleb128(vmas, vma_count, &cie_cur, &data_align) || code_align == 0U) {
-    return false;
-  }
-  if (version == 1U) {
-    if (cie_cur >= cie_end) return false;
-    ret_reg = *reinterpret_cast<const uint8_t*>(cie_cur++);
-  } else if (!bounds_detail::read_uleb128(vmas, vma_count, &cie_cur, &ret_reg)) {
-    return false;
-  }
-  if (ret_reg >= DwarfState::kMaxRegs) return false;
-
-  uint8_t fde_enc = 0x00U;
-  if (aug[0] == 'z') {
-    uint64_t aug_data_len = 0U;
-    if (!bounds_detail::read_uleb128(vmas, vma_count, &cie_cur, &aug_data_len) ||
-        cie_cur > cie_end || aug_data_len > cie_end - cie_cur) {
-      return false;
+  DwarfFde row{};
+  bool found = read_dwarf_fde(vmas, vma_count, hdr_addr, fde_addr, lookup_pc, &row, descriptor);
+  if (strict && found && tbl_pc != row.pc_begin) return false;
+#if defined(__x86_64__) || defined(__i386__)
+  // Bionic can emit an ordinary entry FDE over a signal FDE starting one byte earlier.
+  // Only select an alternate FDE if it covers this PC and explicitly describes a signal frame.
+  constexpr size_t kMaxEntryAliases = 4U;
+  for (size_t i = 1U; !row.signal_frame && i < lo && i <= kMaxEntryAliases; ++i) {
+    uintptr_t earlier_pc = 0U, earlier_fde = 0U;
+    if (!entry_at(lo - 1U - i, &earlier_pc, &earlier_fde) || earlier_pc > tbl_pc ||
+        tbl_pc - earlier_pc > 1U)
+      break;
+    DwarfFde alternate{};
+    NativeUnwindDescriptor alternate_descriptor{};
+    if (read_dwarf_fde(vmas, vma_count, hdr_addr, earlier_fde, lookup_pc, &alternate,
+                       strict ? &alternate_descriptor : nullptr) &&
+        alternate.signal_frame) {
+      row = alternate;
+      if (strict) *descriptor = alternate_descriptor;
+      found = true;
     }
-    const uintptr_t aug_end = cie_cur + static_cast<uintptr_t>(aug_data_len);
-    uintptr_t a_cur = cie_cur;
-    for (size_t i = 1U; i < aug_len; ++i) {
-      if (aug[i] == 'R') {
-        if (a_cur >= aug_end) return false;
-        fde_enc = *reinterpret_cast<const uint8_t*>(a_cur++);
-      } else if (aug[i] == 'L') {
-        if (a_cur >= aug_end) return false;
-        ++a_cur;
-      } else if (aug[i] == 'P') {
-        if (a_cur >= aug_end) return false;
-        const uint8_t penc = *reinterpret_cast<const uint8_t*>(a_cur++);
-        uintptr_t dummy = 0U;
-        if (!bounds_detail::read_eh_encoded(vmas, vma_count, &a_cur, penc, hdr_addr, &dummy, false,
-                                            true)) {
-          return false;
-        }
-      } else if (aug[i] == 'S') {
-        if (signal_frame_out != nullptr) *signal_frame_out = true;
-      } else if (aug[i] == 'B' || aug[i] == 'G') {
-      } else {
-        break;
-      }
-    }
-    cie_cur = aug_end;
   }
-
-  uintptr_t fde_cur = fde_addr + 8U;
-  uintptr_t pc_begin = 0U, pc_range = 0U;
-  if (!bounds_detail::read_eh_encoded(vmas, vma_count, &fde_cur, fde_enc, hdr_addr, &pc_begin,
-                                      true) ||
-      !bounds_detail::read_eh_encoded(vmas, vma_count, &fde_cur,
-                                      static_cast<uint8_t>(fde_enc & 0x0fU), hdr_addr, &pc_range,
-                                      false)) {
-    return false;
-  }
-#if defined(__arm__)
-  pc_begin &= ~uintptr_t{1};
 #endif
-  if (pc_range == 0U || pc_begin > UINTPTR_MAX - pc_range || lookup_pc < pc_begin ||
-      lookup_pc >= pc_begin + pc_range) {
-    return false;
-  }
+  if (!found) return false;
+  *out = row;
+  return true;
+}
 
-  if (aug[0] == 'z') {
-    uint64_t fde_aug_len = 0U;
-    if (!bounds_detail::read_uleb128(vmas, vma_count, &fde_cur, &fde_aug_len) ||
-        fde_cur > fde_end || fde_aug_len > fde_end - fde_cur) {
-      return false;
-    }
-    fde_cur += static_cast<uintptr_t>(fde_aug_len);
-  }
-
+[[nodiscard]] DwarfState dwarf_default_state(uint64_t ret_reg) noexcept {
   DwarfState init_state{};
-#if defined(__aarch64__)
-  init_state.cfa_reg = 31U;
-#elif defined(__arm__)
-  init_state.cfa_reg = 13U;
-#elif defined(__x86_64__)
-  init_state.cfa_reg = 7U;
+  init_state.cfa_reg = kDwarfSp;
+#if defined(__x86_64__) || defined(__i386__)
+  // A caller-saved GPR requires an explicit unwind rule to recover its previous value.
+  for (size_t r = 0U; r != DwarfState::kMaxRegs; ++r) {
+    if (r != ret_reg && (kX86CalleeSaved & reg_bit(r)) == 0U)
+      init_state.rules[r] = {DwarfState::RuleKind::kUndefined, 0};
+  }
+  // Both native rows and direct stepping start with caller SP = CFA. An
+  // explicit same_value instead preserves SP, and restore uses the CIE rule.
+  init_state.rules[kDwarfSp] = {DwarfState::RuleKind::kValOffset, 0};
 #endif
-  if (!execute_dwarf_cfa(vmas, vma_count, cie_cur, cie_end, 0U, 1U, code_align, data_align, fde_enc,
-                         hdr_addr, ret_reg, init_state, &init_state)) {
+  (void)ret_reg;
+  return init_state;
+}
+
+[[nodiscard]] bool native_row_from_descriptor(const NativeUnwindSource& source, const DwarfFde& fde,
+                                              NativeUnwindDescriptor descriptor, uintptr_t exact_pc,
+                                              NativeUnwindRow* out) noexcept {
+  NativeUnwindRow result{};
+  descriptor.lease_identity = source.lease_identity;
+  result.descriptor = descriptor;
+  result.initial_state = dwarf_default_state(fde.ret_reg);
+  const DwarfState before_cie = result.initial_state;
+  if (!execute_dwarf_cfa(source.ranges, source.range_count, fde.cie_instructions, fde.cie_end, 0U,
+                         UINTPTR_MAX, fde.code_align, fde.data_align, fde.fde_enc,
+                         source.eh_frame_hdr, fde.ret_reg, before_cie, &result.initial_state, true,
+                         UINTPTR_MAX, nullptr, nullptr, true))
+    return false;
+  // Validate all rows, including instructions after the requested PC. A strict
+  // success must not hide an unsupported rule in a later row of this fragment.
+  DwarfState validated = result.initial_state;
+  if (!execute_dwarf_cfa(source.ranges, source.range_count, fde.fde_instructions, fde.fde_end,
+                         fde.pc_begin, UINTPTR_MAX, fde.code_align, fde.data_align, fde.fde_enc,
+                         source.eh_frame_hdr, fde.ret_reg, result.initial_state, &validated, true,
+                         descriptor.region_end))
+    return false;
+  result.state = result.initial_state;
+  if (!execute_dwarf_cfa(source.ranges, source.range_count, fde.fde_instructions, fde.fde_end,
+                         fde.pc_begin, exact_pc, fde.code_align, fde.data_align, fde.fde_enc,
+                         source.eh_frame_hdr, fde.ret_reg, result.initial_state, &result.state,
+                         true, descriptor.region_end, &result.row_begin, &result.row_end) ||
+      !result.state.cfa_defined)
+    return false;
+  *out = result;
+  return true;
+}
+
+[[nodiscard]] bool native_source_valid(const NativeUnwindSource& source,
+                                       const NativeUnwindRow* out) noexcept {
+  if (out == nullptr || source.lease_identity == nullptr || source.ranges == nullptr ||
+      source.range_count == 0U || source.range_count > 256U)
+    return false;
+  for (size_t i = 0U; i < source.range_count; ++i) {
+    if (source.ranges[i].begin >= source.ranges[i].end) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+bool read_native_unwind_fde(const NativeUnwindSource& source, uintptr_t fde_address,
+                            uintptr_t exact_pc, NativeUnwindRow* out) noexcept {
+  if (!native_source_valid(source, out)) return false;
+  DwarfFde fde{};
+  NativeUnwindDescriptor descriptor{};
+  return read_dwarf_fde(source.ranges, source.range_count, source.eh_frame_hdr, fde_address,
+                        exact_pc, &fde, &descriptor) &&
+         native_row_from_descriptor(source, fde, descriptor, exact_pc, out);
+}
+
+bool find_native_unwind_row(const NativeUnwindSource& source, uintptr_t exact_pc,
+                            NativeUnwindRow* out) noexcept {
+  if (!native_source_valid(source, out)) return false;
+  DwarfFde fde{};
+  NativeUnwindDescriptor descriptor{};
+  return find_dwarf_fde(source.ranges, source.range_count, source.eh_frame_hdr, exact_pc, &fde,
+                        &descriptor) &&
+         native_row_from_descriptor(source, fde, descriptor, exact_pc, out);
+}
+
+bool step_dwarf_eh_frame(const bounds_detail::VmaRange* vmas, size_t vma_count, uintptr_t hdr_addr,
+                         uintptr_t lookup_pc, bool is_leaf_frame,
+                         uint64_t regs[DwarfState::kMaxRegs], uintptr_t* next_pc_out,
+                         bool* reached_end_out, bool* signal_frame_out,
+                         uint64_t* known_regs) noexcept {
+  if (reached_end_out != nullptr) *reached_end_out = false;
+  if (signal_frame_out != nullptr) *signal_frame_out = false;
+  DwarfFde row{};
+  if (!find_dwarf_fde(vmas, vma_count, hdr_addr, lookup_pc, &row)) return false;
+  DwarfState init_state = dwarf_default_state(row.ret_reg);
+  if (!execute_dwarf_cfa(vmas, vma_count, row.cie_instructions, row.cie_end, 0U, 1U, row.code_align,
+                         row.data_align, row.fde_enc, hdr_addr, row.ret_reg, init_state,
+                         &init_state)) {
     return false;
   }
   DwarfState state = init_state;
-  if (!execute_dwarf_cfa(vmas, vma_count, fde_cur, fde_end, pc_begin, lookup_pc, code_align,
-                         data_align, fde_enc, hdr_addr, ret_reg, init_state, &state)) {
+  if (!execute_dwarf_cfa(vmas, vma_count, row.fde_instructions, row.fde_end, row.pc_begin,
+                         lookup_pc, row.code_align, row.data_align, row.fde_enc, hdr_addr,
+                         row.ret_reg, init_state, &state)) {
     return false;
   }
 
-  if (state.cfa_reg >= DwarfState::kMaxRegs) return false;
-  const uintptr_t cfa = static_cast<uintptr_t>(static_cast<uint64_t>(regs[state.cfa_reg]) +
-                                               static_cast<uint64_t>(state.cfa_offset));
-  if (cfa == 0U) return false;
-
-  const auto& ret_rule = state.rules[ret_reg];
+  const auto& ret_rule = state.rules[row.ret_reg];
   if (ret_rule.kind == DwarfState::RuleKind::kUndefined) {
     if (reached_end_out != nullptr) *reached_end_out = true;
     return false;
   }
+  if (state.cfa_reg >= DwarfState::kMaxRegs) return false;
+  const uint64_t known = known_regs != nullptr ? *known_regs : kAllDwarfRegs;
+  uintptr_t cfa = 0U;
+#if defined(__x86_64__) || defined(__i386__)
+  if (state.cfa_expression_size != 0U) {
+    const auto status = evaluate_cfi_expression(state.cfa_expression, state.cfa_expression_size,
+                                                regs, known, nullptr, &cfa);
+    if (status != CfiResult::kValue && status != CfiResult::kUnknownRegister) return false;
+  } else
+#endif
+  {
+    if ((known & reg_bit(state.cfa_reg)) != 0U)
+      cfa = static_cast<uintptr_t>(regs[state.cfa_reg]) + static_cast<uintptr_t>(state.cfa_offset);
+  }
+
+#if defined(__x86_64__) || defined(__i386__)
+  if (ret_rule.kind == DwarfState::RuleKind::kSameValue) return false;
+#else
+  if (cfa == 0U) return false;
   if (ret_rule.kind == DwarfState::RuleKind::kSameValue && !is_leaf_frame) return false;
+#endif
 
   uint64_t next_regs[DwarfState::kMaxRegs]{};
   memcpy(next_regs, regs, sizeof(next_regs));
-  for (size_t r = 0U; r != DwarfState::kMaxRegs; ++r) {
+  uint64_t next_known = 0U;
+  const auto return_column = static_cast<size_t>(row.ret_reg);
+  for (size_t i = 0U; i != DwarfState::kMaxRegs; ++i) {
+#if defined(__x86_64__) || defined(__i386__)
+    // Recover the return column before an unreadable saved SP or GPR can trigger FP fallback.
+    const size_t r = i == 0U ? return_column : (i <= return_column ? i - 1U : i);
+    // Without a CFA only a separately recoverable null PC is conclusive.
+    // Never use the missing base for an offset or advance to another frame.
+    if (cfa == 0U && (i != 0U || ret_rule.kind == DwarfState::RuleKind::kOffset ||
+                      ret_rule.kind == DwarfState::RuleKind::kValOffset))
+      return false;
+#else
+    const size_t r = i;
+#endif
     const auto& rule = state.rules[r];
     switch (rule.kind) {
       case DwarfState::RuleKind::kSameValue:
-      case DwarfState::RuleKind::kUndefined:
+        if ((known & reg_bit(r)) == 0U) continue;
         break;
+      case DwarfState::RuleKind::kUndefined:
+        continue;
       case DwarfState::RuleKind::kOffset: {
         const uintptr_t addr =
             static_cast<uintptr_t>(static_cast<uint64_t>(cfa) + static_cast<uint64_t>(rule.value));
@@ -640,39 +1308,73 @@ bool step_dwarf_eh_frame(const bounds_detail::VmaRange* vmas, size_t vma_count, 
         break;
       }
       case DwarfState::RuleKind::kValOffset:
+#if defined(__i386__)
+        // i386 reuses the 64-bit slots across frames. Wrap the sum at 32 bits.
+        next_regs[r] = cfa + static_cast<uintptr_t>(rule.value);
+#else
         next_regs[r] = static_cast<uint64_t>(cfa) + static_cast<uint64_t>(rule.value);
+#endif
         break;
       case DwarfState::RuleKind::kRegister:
-        if (rule.value >= 0 && static_cast<size_t>(rule.value) < DwarfState::kMaxRegs) {
-          next_regs[r] = regs[rule.value];
-        }
+        if (rule.value < 0 || static_cast<uint64_t>(rule.value) >= DwarfState::kMaxRegs ||
+            (known & reg_bit(static_cast<size_t>(rule.value))) == 0U)
+          continue;
+        next_regs[r] = regs[rule.value];
         break;
+      case DwarfState::RuleKind::kExpression:
+      case DwarfState::RuleKind::kValExpression: {
+#if defined(__x86_64__) || defined(__i386__)
+        uintptr_t result = 0U;
+        const auto status = evaluate_cfi_expression(rule.expression, rule.expression_size, regs,
+                                                    known, &cfa, &result);
+        if (status == CfiResult::kUnknownRegister || status == CfiResult::kUnsupported) {
+          next_regs[r] = 0U;
+          continue;
+        }
+        if (status != CfiResult::kValue ||
+            (rule.kind == DwarfState::RuleKind::kExpression &&
+             !sig_guard::safe_read_bytes(result, &result, sizeof(result)))) {
+          return false;
+        }
+        next_regs[r] = result;
+        break;
+#else
+        return false;
+#endif
+      }
     }
+#if defined(__x86_64__) || defined(__i386__)
+    if (r == return_column && next_regs[r] == 0U) {
+      if (reached_end_out != nullptr) *reached_end_out = true;
+      return false;
+    }
+#endif
+    next_known |= reg_bit(r);
   }
-#if defined(__aarch64__)
-  if (state.rules[31].kind == DwarfState::RuleKind::kSameValue) {
-    next_regs[31] = static_cast<uint64_t>(cfa);
-  }
-#elif defined(__arm__)
-  if (state.rules[13].kind == DwarfState::RuleKind::kSameValue) {
-    next_regs[13] = static_cast<uint64_t>(cfa);
-  }
-#elif defined(__x86_64__)
-  if (state.rules[7].kind == DwarfState::RuleKind::kSameValue) {
-    next_regs[7] = static_cast<uint64_t>(cfa);
+#if !defined(__x86_64__) && !defined(__i386__)
+  if (state.rules[kDwarfSp].kind == DwarfState::RuleKind::kSameValue) {
+    next_regs[kDwarfSp] = cfa;
+    next_known |= reg_bit(kDwarfSp);
   }
 #endif
-  const uintptr_t ret_pc = static_cast<uintptr_t>(next_regs[ret_reg]);
+  const uint64_t ret_bit = reg_bit(return_column);
+  const uintptr_t ret_pc = static_cast<uintptr_t>(next_regs[row.ret_reg]);
   if (ret_pc == 0U) return false;
+  const uint64_t required = reg_bit(kDwarfSp) | ret_bit;
+  if ((next_known & required) != required) return false;
   if (is_leaf_frame && ret_rule.kind == DwarfState::RuleKind::kSameValue &&
-      cfa == static_cast<uintptr_t>(regs[state.cfa_reg]) && ret_pc == lookup_pc + 1U) {
+      state.cfa_expression_size == 0U && cfa == static_cast<uintptr_t>(regs[state.cfa_reg]) &&
+      ret_pc == lookup_pc + 1U) {
     return false;
   }
   if (ret_rule.kind == DwarfState::RuleKind::kSameValue) {
-    next_regs[ret_reg] = 0U;
+    next_regs[row.ret_reg] = 0U;
+    next_known &= ~ret_bit;
   }
   memcpy(regs, next_regs, sizeof(next_regs));
+  if (known_regs != nullptr) *known_regs = next_known;
   *next_pc_out = ret_pc;
+  if (signal_frame_out != nullptr) *signal_frame_out = row.signal_frame;
   return true;
 }
 #endif
@@ -997,7 +1699,6 @@ bool find_unwind_table_for_pc(uintptr_t addr_raw, bool avoid_dl_iterate, bool av
   const bool is_vdso_vma =
       have_target_vma && target_vma.inode == 0ULL && strcmp(target_vma.path, "[vdso]") == 0;
   if (have_target_vma && (target_vma.inode != 0ULL || is_vdso_vma)) {
-    constexpr uint8_t kWantClass = sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32;
     uintptr_t best_base = 0U;
     uintptr_t best_bias = 0U;
     const ElfW(Phdr)* best_phdrs = nullptr;
@@ -1007,8 +1708,8 @@ bool find_unwind_table_for_pc(uintptr_t addr_raw, bool avoid_dl_iterate, bool av
       if ((cur.prot & PROT_READ) == 0 || cur.end - cur.begin < sizeof(ElfW(Ehdr))) return;
       (void)sig_guard::guarded_run([&]() noexcept {
         const auto* eh = reinterpret_cast<const ElfW(Ehdr)*>(cur.begin);
-        if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != kWantClass ||
-            eh->e_phentsize != sizeof(ElfW(Phdr)) || eh->e_phnum == 0U || eh->e_phnum > 64U) {
+        if (!elf_detail::is_native_header(*eh) || eh->e_phentsize != sizeof(ElfW(Phdr)) ||
+            eh->e_phnum == 0U || eh->e_phnum > 64U) {
           return;
         }
         const uint64_t vma_bytes = static_cast<uint64_t>(cur.end - cur.begin);
@@ -1129,11 +1830,16 @@ __attribute__((noinline)) int32_t capture_backtrace(
 
   auto record_frame = [&](uintptr_t pc, uintptr_t sp, uint32_t fflags) noexcept {
     if (pc == 0U) return;
-    const uintptr_t clean_pc = strip_pac_insn_ptr(pc) & ~uintptr_t{1};
-    if (bridge_ret_pc != 0U && clean_pc == (bridge_ret_pc & ~uintptr_t{1})) {
+#if defined(__arm__)
+    constexpr uintptr_t pc_mask = ~uintptr_t{1};  // The Thumb state bit is outside the address.
+#else
+    constexpr uintptr_t pc_mask = UINTPTR_MAX;
+#endif
+    const uintptr_t clean_pc = strip_pac_insn_ptr(pc) & pc_mask;
+    if (bridge_ret_pc != 0U && clean_pc == (bridge_ret_pc & pc_mask)) {
       return;
     }
-    if (hooks.skip_exact_pc != 0U && clean_pc == (hooks.skip_exact_pc & ~uintptr_t{1})) {
+    if (hooks.skip_exact_pc != 0U && clean_pc == (hooks.skip_exact_pc & pc_mask)) {
       return;
     }
     if (skip_internal && hooks.is_internal_pc != nullptr && hooks.is_internal_pc(pc, hooks.ctx)) {
@@ -1265,7 +1971,7 @@ __attribute__((noinline)) int32_t capture_backtrace(
           if (prev_fp < prev_sp) break;
           if (stack_lo < stack_hi) {
             if (prev_fp + 16U > stack_hi) break;
-            if (prev_fp<stack_lo&&(prev_fp - prev_sp)>(1U << 20U)) break;
+            if ((prev_fp < stack_lo) && (prev_fp - prev_sp) > (1U << 20U)) break;
           }
         }
         uintptr_t pair[2]{};
@@ -1487,80 +2193,176 @@ __attribute__((noinline)) int32_t capture_backtrace(
     if (!just_crossed_alt && !sig_frame && regs[13] < prev_sp) break;
   }
 
-#elif defined(__x86_64__)
-  if (optional_context != nullptr) return YUKIIHOOK_C_INVALID_ARGUMENT;
+#elif defined(__x86_64__) || defined(__i386__)
+  constexpr size_t kDwarfFp = YUKIIHOOK_ARCH_X64 ? 6 : 5;
+  constexpr size_t kDwarfIp = YUKIIHOOK_ARCH_X64 ? 16 : 8;
   uint64_t regs[detail::DwarfState::kMaxRegs]{};
+  uint64_t known_regs = detail::kAllDwarfRegs;
   uintptr_t cur_pc = 0U;
-  uint64_t saved_callee[5]{};
-  uintptr_t rbp_val = 0U, rsp_val = 0U, rip_val = 0U;
-  __asm__ volatile(
-      "mov %%rbx, 0(%3)\n\t"
-      "mov %%r12, 8(%3)\n\t"
-      "mov %%r13, 16(%3)\n\t"
-      "mov %%r14, 24(%3)\n\t"
-      "mov %%r15, 32(%3)\n\t"
-      "mov %%rbp, %0\n\t"
-      "mov %%rsp, %1\n\t"
-      "lea (%%rip), %2\n\t"
-      : "=&r"(rbp_val), "=&r"(rsp_val), "=&r"(rip_val)
-      : "r"(saved_callee)
-      : "memory");
-  regs[3] = saved_callee[0];
-  regs[6] = rbp_val;
-  regs[7] = rsp_val;
-  regs[12] = saved_callee[1];
-  regs[13] = saved_callee[2];
-  regs[14] = saved_callee[3];
-  regs[15] = saved_callee[4];
-  regs[16] = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-  cur_pc = rip_val;
+  bool cur_is_exact_pc = hooks.context_post_callee_cleanup || !hooks.context_is_return_pc;
+  uintptr_t cur_exec_pc = cur_pc;
+  if (optional_context != nullptr) {
+#if defined(__x86_64__)
+    if (optional_context->arch != YUKIIHOOK_C_ARCH_X64) return YUKIIHOOK_C_INVALID_ARGUMENT;
+    const auto& r = optional_context->regs.x64;
+    const uint64_t gpr[] = {r.rax, r.rdx, r.rcx, r.rbx, r.rsi, r.rdi, r.rbp, r.rsp, r.r8,
+                            r.r9,  r.r10, r.r11, r.r12, r.r13, r.r14, r.r15, r.rip};
+    memcpy(regs, gpr, sizeof(gpr));
+    cur_pc = r.rip;
+#else
+    if (optional_context->arch != YUKIIHOOK_C_ARCH_X86) return YUKIIHOOK_C_INVALID_ARGUMENT;
+    const auto& r = optional_context->regs.x86;
+    const uint64_t gpr[] = {r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi, r.eip};
+    memcpy(regs, gpr, sizeof(gpr));
+    cur_pc = r.eip;
+#endif
+    cur_exec_pc = cur_pc;
+    uint32_t initial_flags = 0U;
+    if (hooks.restore_shadow_return != nullptr || hooks.translate_trampoline != nullptr) {
+      uintptr_t norm_sp = static_cast<uintptr_t>(regs[detail::kDwarfSp]);
+      cur_pc = detail::normalize_and_restore_pc(cur_pc, norm_sp, hooks, &initial_flags, nullptr,
+                                                hooks.context_is_return_pc, &cur_exec_pc, &norm_sp,
+                                                &cur_is_exact_pc);
+      regs[detail::kDwarfSp] = norm_sp;
+      if (hooks.context_post_callee_cleanup) cur_is_exact_pc = true;
+    }
+    record_frame(cur_pc, static_cast<uintptr_t>(regs[detail::kDwarfSp]), initial_flags);
+  } else {
+    known_regs = detail::kX86CalleeSaved;
+#if defined(__x86_64__)
+    uint64_t saved_callee[5]{};
+    uintptr_t rbp_val = 0U, rsp_val = 0U, rip_val = 0U;
+    __asm__ volatile(
+        "mov %%rbx, 0(%3)\n\t"
+        "mov %%r12, 8(%3)\n\t"
+        "mov %%r13, 16(%3)\n\t"
+        "mov %%r14, 24(%3)\n\t"
+        "mov %%r15, 32(%3)\n\t"
+        "mov %%rbp, %0\n\t"
+        "mov %%rsp, %1\n\t"
+        "lea (%%rip), %2\n\t"
+        : "=&r"(rbp_val), "=&r"(rsp_val), "=&r"(rip_val)
+        : "r"(saved_callee)
+        : "memory");
+    regs[3] = saved_callee[0];
+    regs[6] = rbp_val;
+    regs[7] = rsp_val;
+    regs[12] = saved_callee[1];
+    regs[13] = saved_callee[2];
+    regs[14] = saved_callee[3];
+    regs[15] = saved_callee[4];
+    cur_pc = rip_val;
+#else
+    uintptr_t ebx, ebp, esi, edi, esp;
+    cur_pc = detail::caller_pc();
+    asm volatile(
+        "movl %%ebx, %0\n\t"
+        "movl %%ebp, %1\n\t"
+        "movl %%esi, %2\n\t"
+        "movl %%edi, %3\n\t"
+        "movl %%esp, %4"
+        : "=m"(ebx), "=m"(ebp), "=m"(esi), "=m"(edi), "=m"(esp)
+        :
+        : "memory");
+    regs[3] = ebx;
+    regs[4] = esp;
+    regs[5] = ebp;
+    regs[6] = esi;
+    regs[7] = edi;
+#endif
+    cur_exec_pc = cur_pc;
+  }
 
-  bool cur_is_exact_pc = false;
+  bool can_follow_fp = true;
   for (size_t step = 0U; step < max_steps && cur_pc != 0U; ++step) {
-    const uintptr_t prev_sp = static_cast<uintptr_t>(regs[7]);
-    const uintptr_t prev_fp = static_cast<uintptr_t>(regs[6]);
-    const uintptr_t lookup_pc = cur_is_exact_pc ? cur_pc : (cur_pc - 1U);
+    regs[kDwarfIp] = cur_pc;
+    known_regs |= detail::reg_bit(kDwarfIp);
+    const uintptr_t prev_sp = static_cast<uintptr_t>(regs[detail::kDwarfSp]);
+    const uintptr_t prev_fp = (known_regs & detail::reg_bit(kDwarfFp)) != 0U
+                                  ? static_cast<uintptr_t>(regs[kDwarfFp])
+                                  : 0U;
     uintptr_t next_raw_pc = 0U;
     bool stepped = false;
     bool reached_end = false;
     bool sig_frame = false;
-    if (use_accurate) {
-      detail::UnwindModuleTable tbl{};
-      if (detail::find_unwind_table_for_pc(lookup_pc, hooks.avoid_dl_iterate_phdr,
-                                           hooks.avoid_blocking_locks, &tbl) &&
-          tbl.eh_frame_hdr != 0U) {
-        stepped = sig_guard::guarded_run([&]() noexcept {
-                    if (!detail::step_dwarf_eh_frame(tbl.vmas, tbl.vma_count, tbl.eh_frame_hdr,
-                                                     lookup_pc, cur_is_exact_pc, regs, &next_raw_pc,
-                                                     &reached_end, &sig_frame)) {
-                      next_raw_pc = 0U;
-                    }
-                  }) &&
-                  next_raw_pc != 0U;
+    if (step == 0U && hooks.initial_caller_pc != 0U &&
+        (cur_pc == hooks.initial_frame_pc || cur_exec_pc == hooks.initial_frame_pc) &&
+        prev_sp == hooks.initial_frame_sp && hooks.initial_caller_sp > prev_sp) {
+      next_raw_pc = hooks.initial_caller_pc;
+      regs[detail::kDwarfSp] = hooks.initial_caller_sp;
+      known_regs &= detail::kX86CalleeSaved;
+      known_regs |= detail::reg_bit(detail::kDwarfSp);
+      stepped = true;
+    }
+    if (!stepped && use_accurate) {
+      auto try_dwarf_step = [&](uintptr_t step_pc) noexcept -> bool {
+        if (step_pc == 0U) return false;
+        const uintptr_t lookup_pc = cur_is_exact_pc ? step_pc : (step_pc - 1U);
+        detail::UnwindModuleTable tbl{};
+        if (!detail::find_unwind_table_for_pc(lookup_pc, hooks.avoid_dl_iterate_phdr,
+                                              hooks.avoid_blocking_locks, &tbl) ||
+            tbl.eh_frame_hdr == 0U) {
+          return false;
+        }
+        uint64_t trial_regs[detail::DwarfState::kMaxRegs]{};
+        memcpy(trial_regs, regs, sizeof(trial_regs));
+        trial_regs[kDwarfIp] = step_pc;
+        uint64_t trial_known = known_regs | detail::reg_bit(kDwarfIp);
+        uintptr_t trial_next_pc = 0U;
+        bool trial_end = false;
+        bool trial_sig = false;
+        const bool ok = sig_guard::guarded_run([&]() noexcept {
+          if (!detail::step_dwarf_eh_frame(tbl.vmas, tbl.vma_count, tbl.eh_frame_hdr, lookup_pc,
+                                           cur_is_exact_pc, trial_regs, &trial_next_pc, &trial_end,
+                                           &trial_sig, &trial_known)) {
+            trial_next_pc = 0U;
+          }
+        });
+        if (!ok || (!trial_end && trial_next_pc == 0U)) return false;
+        memcpy(regs, trial_regs, sizeof(regs));
+        known_regs = trial_known;
+        next_raw_pc = trial_next_pc;
+        reached_end = trial_end;
+        sig_frame = trial_sig;
+        return true;
+      };
+      if (cur_exec_pc != 0U && cur_exec_pc != cur_pc) {
+        stepped = try_dwarf_step(cur_exec_pc);
+      }
+      if (!stepped && !reached_end) {
+        stepped = try_dwarf_step(cur_pc);
       }
     }
     if (reached_end) break;
-    if (!stepped) {
-      if (prev_fp == 0U || (prev_fp & 7U) != 0U || prev_fp < prev_sp ||
-          prev_fp - prev_sp > (1U << 20U)) {
+    if (stepped) {
+      can_follow_fp = true;
+    } else {
+      if (!can_follow_fp || prev_fp == 0U || prev_fp % sizeof(uintptr_t) != 0U ||
+          !detail::plausible_fp_span(prev_sp, prev_fp)) {
         break;
       }
       uintptr_t pair[2]{};
       if (!sig_guard::safe_read_bytes(prev_fp, pair, sizeof(pair)) || pair[1] == 0U) break;
       next_raw_pc = pair[1];
-      regs[6] = (pair[0] > prev_fp && pair[0] - prev_fp <= (1U << 20U)) ? pair[0] : 0U;
-      regs[7] = prev_fp + 16U;
-      stepped = true;
+      // A frameless caller can use BP as a general register in its DWARF rules.
+      can_follow_fp = pair[0] > prev_fp && detail::plausible_fp_span(prev_fp, pair[0]);
+      regs[kDwarfFp] = pair[0];
+      regs[detail::kDwarfSp] = prev_fp + sizeof(pair);
+      known_regs = detail::reg_bit(detail::kDwarfSp) | detail::reg_bit(kDwarfFp);
     }
-    if (!stepped || next_raw_pc == 0U) break;
     uint32_t fflags = 0U;
-    const uintptr_t next_pc = detail::normalize_and_restore_pc(
-        next_raw_pc, static_cast<uintptr_t>(regs[7]), hooks, &fflags);
-    if (!cur_is_exact_pc && next_pc == cur_pc && static_cast<uintptr_t>(regs[7]) == prev_sp) break;
-    cur_pc = next_pc;
+    uintptr_t sp = static_cast<uintptr_t>(regs[detail::kDwarfSp]);
+    // A signal return can switch stacks. Reject a backwards ordinary step before counting it.
+    if (!sig_frame && sp < prev_sp) break;
+    uintptr_t next_exec_pc = next_raw_pc;
     cur_is_exact_pc = sig_frame;
-    record_frame(cur_pc, static_cast<uintptr_t>(regs[7]), fflags);
-    if (!sig_frame && static_cast<uintptr_t>(regs[7]) < prev_sp) break;
+    const uintptr_t next_pc = detail::normalize_and_restore_pc(
+        next_raw_pc, sp, hooks, &fflags, nullptr, !sig_frame, &next_exec_pc, &sp, &cur_is_exact_pc);
+    regs[detail::kDwarfSp] = sp;
+    if (next_pc == cur_pc && next_exec_pc == cur_exec_pc && sp == prev_sp) break;
+    cur_pc = next_pc;
+    cur_exec_pc = next_exec_pc;
+    record_frame(cur_pc, sp, fflags);
   }
 #else
   (void)optional_context;

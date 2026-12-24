@@ -14,9 +14,19 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__linux__) && defined(__i386__)
+#include <sys/stat.h>
+#endif
+#if defined(__linux__)
+#include <sys/uio.h>
+#endif
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
+
+#include "internal/proc_maps.hpp"
 
 #if defined(__aarch64__) || defined(__arm__)
 #include <sys/auxv.h>
@@ -29,6 +39,8 @@
 #ifndef O_LARGEFILE
 #if defined(__arm__)
 #define O_LARGEFILE 0400000
+#elif defined(__i386__)
+#define O_LARGEFILE 0100000
 #else
 #define O_LARGEFILE 0
 #endif
@@ -56,7 +68,61 @@
 
 namespace yukiihook::raw_sys {
 
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && defined(__i386__)
+extern "C" __attribute__((cdecl, regparm(0), visibility("hidden"))) long yukiihook_raw_call6_i386(
+    long number, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5,
+    uintptr_t a6) noexcept;
+
+// A dedicated PIC entry keeps the sixth argument out of the compiler's frame
+// pointer and describes every saved register even if a signal interrupts int80.
+asm(".pushsection .text.yukiihook_raw_call6_i386,\"axG\",@progbits,"
+    "yukiihook_raw_call6_i386,comdat\n"
+    ".weak yukiihook_raw_call6_i386\n"
+    ".hidden yukiihook_raw_call6_i386\n"
+    ".type yukiihook_raw_call6_i386,@function\n"
+    "yukiihook_raw_call6_i386:\n"
+    ".cfi_startproc\n"
+    ".byte 0xf3,0x0f,0x1e,0xfb\n"  // ENDBR32 for CET-aware callers.
+    "pushl %ebp\n"
+    ".cfi_adjust_cfa_offset 4\n"
+    ".cfi_offset %ebp,-8\n"
+    "pushl %edi\n"
+    ".cfi_adjust_cfa_offset 4\n"
+    ".cfi_offset %edi,-12\n"
+    "pushl %esi\n"
+    ".cfi_adjust_cfa_offset 4\n"
+    ".cfi_offset %esi,-16\n"
+    "pushl %ebx\n"
+    ".cfi_adjust_cfa_offset 4\n"
+    ".cfi_offset %ebx,-20\n"
+    "movl 20(%esp),%eax\n"
+    "movl 24(%esp),%ebx\n"
+    "movl 28(%esp),%ecx\n"
+    "movl 32(%esp),%edx\n"
+    "movl 36(%esp),%esi\n"
+    "movl 40(%esp),%edi\n"
+    "movl 44(%esp),%ebp\n"
+    "int $0x80\n"
+    "popl %ebx\n"
+    ".cfi_restore %ebx\n"
+    ".cfi_adjust_cfa_offset -4\n"
+    "popl %esi\n"
+    ".cfi_restore %esi\n"
+    ".cfi_adjust_cfa_offset -4\n"
+    "popl %edi\n"
+    ".cfi_restore %edi\n"
+    ".cfi_adjust_cfa_offset -4\n"
+    "popl %ebp\n"
+    ".cfi_restore %ebp\n"
+    ".cfi_adjust_cfa_offset -4\n"
+    "ret\n"
+    ".cfi_endproc\n"
+    ".size yukiihook_raw_call6_i386,.-yukiihook_raw_call6_i386\n"
+    ".popsection\n");
+#endif
+
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
 inline constexpr bool kHasRawSyscalls = true;
 
 #if defined(__GNUC__) && !defined(__clang__) && defined(__arm__)
@@ -101,6 +167,8 @@ inline long raw_call6(long number, uintptr_t a1 = 0, uintptr_t a2 = 0, uintptr_t
       : "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5)
       : "memory", "cc");
   return r0;
+#elif defined(__i386__)
+  return yukiihook_raw_call6_i386(number, a1, a2, a3, a4, a5, a6);
 #else
   register uintptr_t r10 asm("r10") = a4;
   register uintptr_t r8 asm("r8") = a5;
@@ -124,8 +192,27 @@ inline constexpr bool kHasRawSyscalls = false;
   return static_cast<unsigned long>(rc) >= static_cast<unsigned long>(-4095L);
 }
 
+// Query the calling thread without changing its CET state. Zero means the query
+// succeeded; negative errno values include unsupported kernels/architectures.
+// The feature mask is written only on success; bit 0 denotes enabled SHSTK.
+[[nodiscard]] inline long raw_x64_shstk_status(uint64_t* features_out) noexcept {
+  if (features_out == nullptr) return -EINVAL;
+#if defined(__linux__) && defined(__x86_64__) && defined(__NR_arch_prctl)
+  // Linux UAPI: ARCH_SHSTK_STATUS is 0x5005; 0x5001 enables SHSTK.
+  constexpr uintptr_t kArchShstkStatus = 0x5005U;
+  unsigned long features = 0UL;
+  const long rc =
+      raw_call6(__NR_arch_prctl, kArchShstkStatus, reinterpret_cast<uintptr_t>(&features));
+  if (rc == 0) *features_out = static_cast<uint64_t>(features);
+  return rc;
+#else
+  return -ENOSYS;
+#endif
+}
+
 [[nodiscard]] inline pid_t sys_gettid() noexcept {
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
   return static_cast<pid_t>(raw_call6(__NR_gettid));
 #else
   return static_cast<pid_t>(syscall(SYS_gettid));
@@ -133,7 +220,8 @@ inline constexpr bool kHasRawSyscalls = false;
 }
 
 [[nodiscard]] inline pid_t sys_getpid() noexcept {
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
   return static_cast<pid_t>(raw_call6(__NR_getpid));
 #else
   return getpid();
@@ -143,7 +231,7 @@ inline constexpr bool kHasRawSyscalls = false;
 [[nodiscard]] inline uid_t sys_getuid() noexcept {
 #if defined(__linux__) && (defined(__aarch64__) || defined(__x86_64__))
   return static_cast<uid_t>(raw_call6(__NR_getuid));
-#elif defined(__linux__) && defined(__arm__)
+#elif defined(__linux__) && (defined(__arm__) || defined(__i386__))
   return static_cast<uid_t>(raw_call6(__NR_getuid32));
 #else
   return getuid();
@@ -151,7 +239,8 @@ inline constexpr bool kHasRawSyscalls = false;
 }
 
 inline void sys_sched_yield() noexcept {
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
   (void)raw_call6(__NR_sched_yield);
 #else
   (void)usleep(0);
@@ -159,7 +248,8 @@ inline void sys_sched_yield() noexcept {
 }
 
 [[nodiscard]] inline long sys_tgkill(pid_t tgid, pid_t tid, int sig) noexcept {
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
   return raw_call6(__NR_tgkill, static_cast<uintptr_t>(tgid), static_cast<uintptr_t>(tid),
                    static_cast<uintptr_t>(sig));
 #else
@@ -171,10 +261,11 @@ inline void sys_sched_yield() noexcept {
 [[nodiscard]] inline int sys_openat_ro(const char* path, int extra_flags = 0) noexcept {
   if (path == nullptr) return -1;
   int flags = O_RDONLY | O_CLOEXEC | extra_flags;
-#if defined(__linux__) && defined(__arm__)
+#if defined(__linux__) && (defined(__arm__) || defined(__i386__))
   flags |= O_LARGEFILE;
 #endif
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
   long rc = -EINTR;
   while (rc == -EINTR) {
     rc = raw_call6(__NR_openat, static_cast<uintptr_t>(AT_FDCWD), reinterpret_cast<uintptr_t>(path),
@@ -184,7 +275,11 @@ inline void sys_sched_yield() noexcept {
 #else
   int fd = -1;
   do {
+#if defined(__linux__) && defined(__i386__)
+    fd = open64(path, flags);
+#else
     fd = open(path, flags);
+#endif
   } while (fd < 0 && errno == EINTR);
   return fd;
 #endif
@@ -192,7 +287,8 @@ inline void sys_sched_yield() noexcept {
 
 inline int sys_close(int fd) noexcept {
   if (fd < 0) return -1;
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
   // Linux close() always releases the descriptor entry before returning EINTR.
   return raw_call6(__NR_close, static_cast<uintptr_t>(fd)) == 0 ? 0 : -1;
 #else
@@ -203,7 +299,8 @@ inline int sys_close(int fd) noexcept {
 [[nodiscard]] inline ssize_t sys_read(int fd, void* buf, size_t len) noexcept {
   if (fd < 0 || buf == nullptr) return -1;
   if (len == 0) return 0;
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
   long rc = -EINTR;
   while (rc == -EINTR) {
     rc = raw_call6(__NR_read, static_cast<uintptr_t>(fd), reinterpret_cast<uintptr_t>(buf), len);
@@ -237,6 +334,15 @@ inline int sys_close(int fd) noexcept {
                    static_cast<uintptr_t>(offset >> 32U));
   }
   return rc >= 0 ? static_cast<ssize_t>(rc) : -1;
+#elif defined(__linux__) && defined(__i386__)
+  // IA-32 packs the low/high offset words into ESI/EDI without ARM EABI padding.
+  long rc = -EINTR;
+  while (rc == -EINTR) {
+    rc = raw_call6(__NR_pread64, static_cast<uintptr_t>(fd), reinterpret_cast<uintptr_t>(buf), len,
+                   static_cast<uintptr_t>(offset & 0xffffffffULL),
+                   static_cast<uintptr_t>(offset >> 32U));
+  }
+  return rc >= 0 ? static_cast<ssize_t>(rc) : -1;
 #else
   ssize_t rc = -1;
   do {
@@ -263,7 +369,8 @@ inline int sys_close(int fd) noexcept {
 [[nodiscard]] inline ssize_t sys_write(int fd, const void* buf, size_t len) noexcept {
   if (fd < 0 || buf == nullptr) return -1;
   if (len == 0) return 0;
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
   long rc = -EINTR;
   while (rc == -EINTR) {
     rc = raw_call6(__NR_write, static_cast<uintptr_t>(fd), reinterpret_cast<uintptr_t>(buf), len);
@@ -290,37 +397,11 @@ inline bool sys_write_all(int fd, const void* buf, size_t len) noexcept {
   return true;
 }
 
-[[nodiscard]] inline bool sys_regular_file_size(int fd, uint64_t* size_out) noexcept {
-  if (fd < 0 || size_out == nullptr) return false;
-  // Probe offset 0 via pread64 so directories (-EISDIR) and non-seekable pipes/FIFOs (-ESPIPE)
-  // are rejected without depending on architecture-specific kernel stat layouts.
-  uint8_t probe = 0;
-  const ssize_t pread_rc = sys_pread64(fd, &probe, 1U, 0U);
-  if (pread_rc < 0) return false;
-#if defined(__linux__) && (defined(__aarch64__) || defined(__x86_64__))
-  const long end_rc = raw_call6(__NR_lseek, static_cast<uintptr_t>(fd), 0U, SEEK_END);
-  if (end_rc < 0) return false;
-  *size_out = static_cast<uint64_t>(end_rc);
-  return true;
-#elif defined(__linux__) && defined(__arm__)
-  uint64_t end_pos = 0;
-  const long rc = raw_call6(__NR__llseek, static_cast<uintptr_t>(fd), 0U, 0U,
-                            reinterpret_cast<uintptr_t>(&end_pos), SEEK_END);
-  if (rc != 0) return false;
-  *size_out = end_pos;
-  return true;
-#else
-  const off_t end_rc = lseek(fd, 0, SEEK_END);
-  if (end_rc < 0) return false;
-  *size_out = static_cast<uint64_t>(end_rc);
-  return true;
-#endif
-}
-
 struct RawFileIdentity {
   uint64_t dev = 0ULL;
   uint64_t ino = 0ULL;
   uint64_t size = 0ULL;
+  uint64_t nlink = 0ULL;
   int64_t mtime_sec = 0;
   int64_t mtime_nsec = 0;
   uint32_t dev_major = 0U;
@@ -369,6 +450,7 @@ struct RawFileIdentity {
   out->dev = kst.st_dev;
   out->ino = kst.st_ino;
   out->size = kst.st_size >= 0 ? static_cast<uint64_t>(kst.st_size) : 0ULL;
+  out->nlink = kst.st_nlink;
   out->mtime_sec = static_cast<int64_t>(kst.k_mtime);
   out->mtime_nsec = static_cast<int64_t>(kst.k_mtime_nsec);
   out->mode = kst.st_mode;
@@ -407,6 +489,7 @@ struct RawFileIdentity {
   out->dev = kst.st_dev;
   out->ino = kst.st_ino;
   out->size = kst.st_size >= 0 ? static_cast<uint64_t>(kst.st_size) : 0ULL;
+  out->nlink = kst.st_nlink;
   out->mtime_sec = static_cast<int64_t>(kst.k_mtime);
   out->mtime_nsec = static_cast<int64_t>(kst.k_mtime_nsec);
   out->mode = kst.st_mode;
@@ -449,7 +532,87 @@ struct RawFileIdentity {
   out->dev = kst.st_dev;
   out->ino = kst.st_ino;
   out->size = kst.st_size >= 0 ? static_cast<uint64_t>(kst.st_size) : 0ULL;
+  out->nlink = kst.st_nlink;
   out->mtime_sec = static_cast<int64_t>(kst.k_mtime);
+  out->mtime_nsec = static_cast<int64_t>(kst.k_mtime_nsec);
+  out->mode = kst.st_mode;
+  out->uid = kst.st_uid;
+  out->is_reg = (kst.st_mode & 0170000U) == 0100000U;
+  split_dev(out->dev, &out->dev_major, &out->dev_minor);
+  return true;
+#elif defined(__linux__) && defined(__i386__)
+#if !defined(__ANDROID__) && defined(__NR_statx) && defined(AT_EMPTY_PATH) && \
+    defined(STATX_MTIME) && defined(STATX_NLINK)
+  // The i386 fstat64 layout widens file sizes but still uses 32-bit timestamps.
+  if constexpr (sizeof(time_t) > 4U) {
+    constexpr uint32_t mask =
+        STATX_TYPE | STATX_MODE | STATX_NLINK | STATX_UID | STATX_INO | STATX_SIZE | STATX_MTIME;
+    // Kernel output only. Read fields after success and a complete mask.
+    struct statx info;
+    long result;
+    do {
+      result = raw_call6(__NR_statx, static_cast<uintptr_t>(fd), reinterpret_cast<uintptr_t>(""),
+                         AT_EMPTY_PATH, mask, reinterpret_cast<uintptr_t>(&info));
+    } while (result == -EINTR);
+    if (result == 0 && (info.stx_mask & mask) == mask) {
+      const uint64_t maj = info.stx_dev_major;
+      const uint64_t min = info.stx_dev_minor;
+      out->dev = ((maj & 0xfffULL) << 8U) | ((maj & ~0xfffULL) << 32U) | (min & 0xffULL) |
+                 ((min & ~0xffULL) << 12U);
+      out->dev_major = info.stx_dev_major;
+      out->dev_minor = info.stx_dev_minor;
+      out->ino = info.stx_ino;
+      out->size = info.stx_size;
+      out->nlink = info.stx_nlink;
+      out->mtime_sec = info.stx_mtime.tv_sec;
+      out->mtime_nsec = info.stx_mtime.tv_nsec;
+      out->mode = info.stx_mode;
+      out->uid = info.stx_uid;
+      out->is_reg = S_ISREG(info.stx_mode);
+      return true;
+    }
+    // Use the original layout for older kernels or incomplete filesystem metadata.
+    if (result != 0 && result != -ENOSYS && result != -EOPNOTSUPP) return false;
+  }
+#endif
+  struct __attribute__((packed, aligned(4))) KernelStat64X86 {
+    uint64_t st_dev;
+    uint8_t pad0[4];
+    uint32_t st_ino_low;
+    uint32_t st_mode;
+    uint32_t st_nlink;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint64_t st_rdev;
+    uint8_t pad3[4];
+    int64_t st_size;
+    uint32_t st_blksize;
+    uint64_t st_blocks;
+    uint32_t k_atime;
+    uint32_t k_atime_nsec;
+    uint32_t k_mtime;
+    uint32_t k_mtime_nsec;
+    uint32_t k_ctime;
+    uint32_t k_ctime_nsec;
+    uint64_t st_ino;
+  };
+  static_assert(sizeof(KernelStat64X86) == 96U && alignof(KernelStat64X86) == 4U);
+  static_assert(
+      offsetof(KernelStat64X86, st_mode) == 16U && offsetof(KernelStat64X86, st_uid) == 24U &&
+      offsetof(KernelStat64X86, st_size) == 44U && offsetof(KernelStat64X86, k_mtime) == 72U &&
+      offsetof(KernelStat64X86, k_mtime_nsec) == 76U && offsetof(KernelStat64X86, st_ino) == 88U);
+  KernelStat64X86 kst{};
+  long rc = -EINTR;
+  while (rc == -EINTR) {
+    rc = raw_call6(__NR_fstat64, static_cast<uintptr_t>(fd), reinterpret_cast<uintptr_t>(&kst));
+  }
+  if (rc != 0) return false;
+  out->dev = kst.st_dev;
+  out->ino = kst.st_ino;
+  out->size = kst.st_size >= 0 ? static_cast<uint64_t>(kst.st_size) : 0ULL;
+  out->nlink = kst.st_nlink;
+  // Preserve the signed legacy time32 interpretation, including pre-epoch times.
+  out->mtime_sec = static_cast<int64_t>(static_cast<int32_t>(kst.k_mtime));
   out->mtime_nsec = static_cast<int64_t>(kst.k_mtime_nsec);
   out->mode = kst.st_mode;
   out->uid = kst.st_uid;
@@ -462,12 +625,51 @@ struct RawFileIdentity {
 #endif
 }
 
+[[nodiscard]] inline bool sys_regular_file_size(int fd, uint64_t* size_out) noexcept {
+  if (fd < 0 || size_out == nullptr) return false;
+#if defined(__linux__) && (defined(__i386__) || defined(__x86_64__))
+  // Seeking to EOF changes the offset shared by dup and fork. Use the native
+  // stat layout for the size and keep the positioned read as an access check.
+  RawFileIdentity identity{};
+  if (!sys_fstat_identity(fd, &identity) || !identity.is_reg) return false;
+#endif
+  uint8_t probe = 0;
+  if (sys_pread64(fd, &probe, 1U, 0U) < 0) return false;
+#if defined(__linux__) && (defined(__i386__) || defined(__x86_64__))
+  *size_out = identity.size;
+  return true;
+#elif defined(__linux__) && defined(__aarch64__)
+  const long end_rc = raw_call6(__NR_lseek, static_cast<uintptr_t>(fd), 0U, SEEK_END);
+  if (end_rc < 0) return false;
+  *size_out = static_cast<uint64_t>(end_rc);
+  return true;
+#elif defined(__linux__) && defined(__arm__)
+  uint64_t end_pos = 0;
+  const long rc = raw_call6(__NR__llseek, static_cast<uintptr_t>(fd), 0U, 0U,
+                            reinterpret_cast<uintptr_t>(&end_pos), SEEK_END);
+  if (rc != 0) return false;
+  *size_out = end_pos;
+  return true;
+#else
+  const off_t end_rc = lseek(fd, 0, SEEK_END);
+  if (end_rc < 0) return false;
+  *size_out = static_cast<uint64_t>(end_rc);
+  return true;
+#endif
+}
+
 [[nodiscard]] inline bool sys_ftruncate(int fd, size_t length) noexcept {
   if (fd < 0) return false;
 #if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
   long rc = -EINTR;
   while (rc == -EINTR) {
     rc = raw_call6(__NR_ftruncate, static_cast<uintptr_t>(fd), length);
+  }
+  return rc == 0;
+#elif defined(__linux__) && defined(__i386__)
+  long rc = -EINTR;
+  while (rc == -EINTR) {
+    rc = raw_call6(__NR_ftruncate64, static_cast<uintptr_t>(fd), length, 0U);
   }
   return rc == 0;
 #else
@@ -493,7 +695,7 @@ struct RawFileIdentity {
     return MAP_FAILED;
   }
   return reinterpret_cast<void*>(static_cast<uintptr_t>(rc));
-#elif defined(__linux__) && defined(__arm__)
+#elif defined(__linux__) && (defined(__arm__) || defined(__i386__))
   if ((offset & 0xfffULL) != 0ULL) return MAP_FAILED;
   const uint64_t pgoff = offset >> 12U;
   if (pgoff > UINT32_MAX) return MAP_FAILED;
@@ -515,7 +717,8 @@ struct RawFileIdentity {
 
 inline bool sys_munmap(void* addr, size_t length) noexcept {
   if (addr == nullptr || length == 0) return false;
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
   return raw_call6(__NR_munmap, reinterpret_cast<uintptr_t>(addr), length) == 0;
 #else
   return munmap(addr, length) == 0;
@@ -524,7 +727,8 @@ inline bool sys_munmap(void* addr, size_t length) noexcept {
 
 [[nodiscard]] inline bool sys_mprotect(void* addr, size_t length, int prot) noexcept {
   if (addr == nullptr || length == 0) return false;
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
   return raw_call6(__NR_mprotect, reinterpret_cast<uintptr_t>(addr), length,
                    static_cast<uintptr_t>(prot)) == 0;
 #else
@@ -534,7 +738,8 @@ inline bool sys_munmap(void* addr, size_t length) noexcept {
 
 [[nodiscard]] inline bool sys_madvise(void* addr, size_t length, int advice) noexcept {
   if (addr == nullptr || length == 0) return false;
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
   return raw_call6(__NR_madvise, reinterpret_cast<uintptr_t>(addr), length,
                    static_cast<uintptr_t>(advice)) == 0;
 #else
@@ -544,36 +749,53 @@ inline bool sys_munmap(void* addr, size_t length) noexcept {
 
 inline long sys_prctl(int option, uintptr_t arg2 = 0, uintptr_t arg3 = 0, uintptr_t arg4 = 0,
                       uintptr_t arg5 = 0) noexcept {
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
   return raw_call6(__NR_prctl, static_cast<uintptr_t>(option), arg2, arg3, arg4, arg5);
 #else
   return prctl(option, arg2, arg3, arg4, arg5);
 #endif
 }
 
+// Pre-5.17 Android kernels store the raw userspace pointer without copying;
+// callers must pass storage that stays mapped and NUL-terminated for the VMA lifetime.
 inline void sys_set_vma_anon_name(void* addr, size_t length, const char* name) noexcept {
   if (addr == nullptr || length == 0 || name == nullptr) return;
   (void)sys_prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, reinterpret_cast<uintptr_t>(addr), length,
                   reinterpret_cast<uintptr_t>(name));
 }
 
+#if defined(__linux__) && (defined(__arm__) || defined(__i386__))
+inline long futex_private32(uint32_t* word, int op, uint32_t value, const void* timeout32 = nullptr,
+                            const void* timeout64 = nullptr) noexcept {
+#ifdef __NR_futex_time64
+  constexpr long kNrFutexTime64 = __NR_futex_time64;
+#else
+  constexpr long kNrFutexTime64 = 422;  // ARM EABI and i386 with older kernel headers.
+#endif
+  // Older Android releases allow the legacy futex. Retry only if that syscall is absent.
+  const long rc =
+      raw_call6(__NR_futex, reinterpret_cast<uintptr_t>(word), static_cast<uintptr_t>(op), value,
+                reinterpret_cast<uintptr_t>(timeout32));
+  if (rc != -ENOSYS) return rc;
+  return raw_call6(kNrFutexTime64, reinterpret_cast<uintptr_t>(word), static_cast<uintptr_t>(op),
+                   value, reinterpret_cast<uintptr_t>(timeout64));
+}
+#endif
+
 inline void sys_futex_wait_private(uint32_t* word, uint32_t expected) noexcept {
 #if defined(__linux__) && (defined(__aarch64__) || defined(__x86_64__))
   (void)raw_call6(__NR_futex, reinterpret_cast<uintptr_t>(word), FUTEX_WAIT_PRIVATE, expected, 0U,
                   0U, 0U);
-#elif defined(__linux__) && defined(__arm__)
-  constexpr uintptr_t kNrFutexTime64 = 422U;
-  if (raw_call6(__NR_futex, reinterpret_cast<uintptr_t>(word), FUTEX_WAIT_PRIVATE, expected, 0U, 0U,
-                0U) == -ENOSYS) {
-    (void)raw_call6(kNrFutexTime64, reinterpret_cast<uintptr_t>(word), FUTEX_WAIT_PRIVATE, expected,
-                    0U, 0U, 0U);
-  }
+#elif defined(__linux__) && (defined(__arm__) || defined(__i386__))
+  (void)futex_private32(word, FUTEX_WAIT_PRIVATE, expected);
 #else
   (void)syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, expected, nullptr, nullptr, 0);
 #endif
 }
 
-inline void sys_futex_wait_private_timeout(uint32_t* word, uint32_t expected,
+// Return the kernel result directly. Callers decide whether to retry after -EINTR.
+inline long sys_futex_wait_private_timeout(uint32_t* word, uint32_t expected,
                                            uint64_t timeout_ns) noexcept {
 #if defined(__linux__) && (defined(__aarch64__) || defined(__x86_64__))
   struct {
@@ -581,33 +803,29 @@ inline void sys_futex_wait_private_timeout(uint32_t* word, uint32_t expected,
     int64_t tv_nsec;
   } ts{static_cast<int64_t>(timeout_ns / 1000000000ULL),
        static_cast<int64_t>(timeout_ns % 1000000000ULL)};
-  (void)raw_call6(__NR_futex, reinterpret_cast<uintptr_t>(word), FUTEX_WAIT_PRIVATE, expected,
-                  reinterpret_cast<uintptr_t>(&ts), 0U, 0U);
-#elif defined(__linux__) && defined(__arm__)
-  constexpr uintptr_t kNrFutexTime64 = 422U;
-  const uint64_t sec64 = timeout_ns / 1000000000ULL;
-  const uint64_t nsec64 = timeout_ns % 1000000000ULL;
-  struct {
+  return raw_call6(__NR_futex, reinterpret_cast<uintptr_t>(word), FUTEX_WAIT_PRIVATE, expected,
+                   reinterpret_cast<uintptr_t>(&ts), 0U, 0U);
+#elif defined(__linux__) && (defined(__arm__) || defined(__i386__))
+  const struct {
+    int64_t tv_sec;
+    int64_t tv_nsec;
+  } ts64{static_cast<int64_t>(timeout_ns / 1000000000ULL),
+         static_cast<int64_t>(timeout_ns % 1000000000ULL)};
+  // The legacy syscall takes two 32-bit fields even when libc uses 64-bit time_t.
+  const struct {
     int32_t tv_sec;
     int32_t tv_nsec;
-  } ts32{sec64 > static_cast<uint64_t>(INT32_MAX) ? INT32_MAX : static_cast<int32_t>(sec64),
-         static_cast<int32_t>(nsec64)};
-  // Try legacy 32-bit futex first so Android 8-10 32-bit Zygote seccomp-bpf does not raise SIGSYS
-  // on futex_time64 (422); fall back to futex_time64 only if the kernel returns -ENOSYS.
-  if (raw_call6(__NR_futex, reinterpret_cast<uintptr_t>(word), FUTEX_WAIT_PRIVATE, expected,
-                reinterpret_cast<uintptr_t>(&ts32), 0U, 0U) == -ENOSYS) {
-    struct {
-      int64_t tv_sec;
-      int64_t tv_nsec;
-    } ts64{sec64 > static_cast<uint64_t>(INT64_MAX) ? INT64_MAX : static_cast<int64_t>(sec64),
-           static_cast<int64_t>(nsec64)};
-    (void)raw_call6(kNrFutexTime64, reinterpret_cast<uintptr_t>(word), FUTEX_WAIT_PRIVATE, expected,
-                    reinterpret_cast<uintptr_t>(&ts64), 0U, 0U);
-  }
+  } ts32{ts64.tv_sec > INT32_MAX ? INT32_MAX : static_cast<int32_t>(ts64.tv_sec),
+         static_cast<int32_t>(ts64.tv_nsec)};
+  return futex_private32(word, FUTEX_WAIT_PRIVATE, expected, &ts32, &ts64);
 #else
   timespec ts{static_cast<time_t>(timeout_ns / 1000000000ULL),
               static_cast<long>(timeout_ns % 1000000000ULL)};
-  (void)syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, expected, &ts, nullptr, 0);
+  const int saved_errno = errno;
+  const long rc = syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, expected, &ts, nullptr, 0);
+  const long result = rc < 0 ? -errno : rc;
+  errno = saved_errno;
+  return result;
 #endif
 }
 
@@ -615,13 +833,8 @@ inline void sys_futex_wake_private(uint32_t* word, int count) noexcept {
 #if defined(__linux__) && (defined(__aarch64__) || defined(__x86_64__))
   (void)raw_call6(__NR_futex, reinterpret_cast<uintptr_t>(word), FUTEX_WAKE_PRIVATE,
                   static_cast<uintptr_t>(count), 0U, 0U, 0U);
-#elif defined(__linux__) && defined(__arm__)
-  constexpr uintptr_t kNrFutexTime64 = 422U;
-  if (raw_call6(__NR_futex, reinterpret_cast<uintptr_t>(word), FUTEX_WAKE_PRIVATE,
-                static_cast<uintptr_t>(count), 0U, 0U, 0U) == -ENOSYS) {
-    (void)raw_call6(kNrFutexTime64, reinterpret_cast<uintptr_t>(word), FUTEX_WAKE_PRIVATE,
-                    static_cast<uintptr_t>(count), 0U, 0U, 0U);
-  }
+#elif defined(__linux__) && (defined(__arm__) || defined(__i386__))
+  (void)futex_private32(word, FUTEX_WAKE_PRIVATE, static_cast<uint32_t>(count));
 #else
   (void)syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, count, nullptr, nullptr, 0);
 #endif
@@ -629,7 +842,8 @@ inline void sys_futex_wake_private(uint32_t* word, int count) noexcept {
 
 [[nodiscard]] inline long sys_ioctl(int fd, unsigned long request, void* arg) noexcept {
   if (fd < 0) return -EBADF;
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
   return raw_call6(__NR_ioctl, static_cast<uintptr_t>(fd), static_cast<uintptr_t>(request),
                    reinterpret_cast<uintptr_t>(arg));
 #else
@@ -639,7 +853,8 @@ inline void sys_futex_wake_private(uint32_t* word, int count) noexcept {
 }
 
 [[nodiscard]] inline long sys_getdents64(int fd, void* dirp, size_t count) noexcept {
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
   long rc = -EINTR;
   while (rc == -EINTR) {
     rc = raw_call6(__NR_getdents64, static_cast<uintptr_t>(fd), reinterpret_cast<uintptr_t>(dirp),
@@ -664,7 +879,7 @@ inline void sys_futex_wake_private(uint32_t* word, int count) noexcept {
       ts.tv_sec < 0)
     return 0;
   return (static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL) + static_cast<uint64_t>(ts.tv_nsec);
-#elif defined(__linux__) && defined(__arm__)
+#elif defined(__linux__) && (defined(__arm__) || defined(__i386__))
   constexpr long kNrClockGettime64 = 403L;
   struct {
     int32_t tv_sec;
@@ -711,12 +926,81 @@ inline void sys_futex_wake_private(uint32_t* word, int count) noexcept {
   return ps;
 }
 
+[[nodiscard]] inline uintptr_t initial_stack_aux_ceiling() noexcept {
+#if defined(__linux__)
+  static std::atomic<uintptr_t> cached{0U};
+  const uintptr_t cur = cached.load(std::memory_order_relaxed);
+  if (cur != 0U) return cur == UINTPTR_MAX ? 0U : cur;
+  uintptr_t found = 0U;
+  const int fd = sys_openat_ro("/proc/self/auxv");
+  if (fd >= 0) {
+    constexpr size_t kEntryBytes = 2U * sizeof(uintptr_t);
+    alignas(uintptr_t) uint8_t raw[128U * sizeof(uintptr_t)]{};
+    size_t filled = 0U;
+    bool done = false;
+    while (!done) {
+      const ssize_t n = sys_read(fd, raw + filled, sizeof(raw) - filled);
+      if (n <= 0) break;
+      filled += static_cast<size_t>(n);
+      const size_t pairs = filled / kEntryBytes;
+      const auto* words = reinterpret_cast<const uintptr_t*>(raw);
+      for (size_t i = 0U; i != pairs; ++i) {
+        const uintptr_t type = words[i * 2U];
+        const uintptr_t val = words[i * 2U + 1U];
+        if (type == 0U) {
+          done = true;
+          break;
+        }
+        if (type == 25U && val != 0U) {  // AT_RANDOM sits below argv/envp string storage.
+          found = val & ~(sizeof(uintptr_t) - 1U);
+          done = true;
+          break;
+        }
+      }
+      if (!done) {
+        const size_t consumed = pairs * kEntryBytes;
+        const size_t rem = filled - consumed;
+        for (size_t j = 0U; j != rem; ++j) raw[j] = raw[consumed + j];
+        filled = rem;
+      }
+    }
+    (void)sys_close(fd);
+  }
+  cached.store(found != 0U ? found : UINTPTR_MAX, std::memory_order_relaxed);
+  return found;
+#else
+  return 0U;
+#endif
+}
+
+[[nodiscard]] inline uintptr_t clamp_stack_vma_end(uintptr_t vma_begin, uintptr_t vma_end,
+                                                   uintptr_t scan_lo) noexcept {
+  if (vma_begin >= vma_end) return vma_end;
+  const uintptr_t ceiling = initial_stack_aux_ceiling();
+  if (ceiling > vma_begin && ceiling < vma_end && ceiling > scan_lo) {
+    return ceiling;
+  }
+  return vma_end;
+}
+
+// Linux uses an eight-byte kernel signal set on both ILP32 and LP64.
+#if defined(__linux__) && defined(SYS_rt_sigprocmask)
+[[nodiscard]] inline bool sys_sigprocmask64(int how, const uint64_t* set, uint64_t* old) noexcept {
+#if defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__)
+  return raw_call6(__NR_rt_sigprocmask, static_cast<uintptr_t>(how),
+                   reinterpret_cast<uintptr_t>(set), reinterpret_cast<uintptr_t>(old),
+                   sizeof(uint64_t)) == 0;
+#else
+  return syscall(SYS_rt_sigprocmask, how, set, old, sizeof(uint64_t)) == 0;
+#endif
+}
+#endif
+
 inline void sys_unblock_signal(int sig) noexcept {
   if (sig <= 0 || sig > 64) return;
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && defined(SYS_rt_sigprocmask)
   const uint64_t kMask = uint64_t{1} << static_cast<unsigned>(sig - 1);
-  (void)raw_call6(__NR_rt_sigprocmask, 1U /* SIG_UNBLOCK */, reinterpret_cast<uintptr_t>(&kMask),
-                  0U, 8U);
+  (void)sys_sigprocmask64(SIG_UNBLOCK, &kMask, nullptr);
 #else
   sigset_t set{};
   sigemptyset(&set);
@@ -725,14 +1009,17 @@ inline void sys_unblock_signal(int sig) noexcept {
 #endif
 }
 
-#if defined(__linux__) && defined(__arm__)
-// Linux ARM32 kernel sigaction layout for __NR_rt_sigaction (8-byte sigset_t, 4-byte aligned).
+#if defined(__linux__) && (defined(__arm__) || defined(__i386__))
+// Linux ARM32/IA-32 rt_sigaction layout (8-byte kernel sigset_t, 4-byte aligned).
 struct Arm32KernelSigaction {
   uintptr_t k_sa_handler;
   unsigned long k_sa_flags;
   uintptr_t k_sa_restorer;
   uint32_t k_sa_mask[2];
 };
+static_assert(sizeof(Arm32KernelSigaction) == 20U && alignof(Arm32KernelSigaction) == 4U);
+static_assert(offsetof(Arm32KernelSigaction, k_sa_restorer) == 8U &&
+              offsetof(Arm32KernelSigaction, k_sa_mask) == 12U);
 
 [[nodiscard]] inline bool sys_arm32_get_sigaction_mask64(int sig, uint64_t* mask_out) noexcept {
   if (mask_out == nullptr || sig <= 0 || sig > 64) return false;
@@ -761,7 +1048,8 @@ struct Arm32KernelSigaction {
 #endif
 
 [[nodiscard]] inline int sys_sigaltstack(const stack_t* ss, stack_t* oss) noexcept {
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__)) && \
+#if defined(__linux__) &&                                                                     \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__)) && \
     defined(__NR_sigaltstack)
   return raw_call6(__NR_sigaltstack, reinterpret_cast<uintptr_t>(ss),
                    reinterpret_cast<uintptr_t>(oss)) == 0
@@ -902,6 +1190,15 @@ inline bool raw_flush_icache_range(uintptr_t start, uintptr_t end) noexcept {
   return true;
 #elif defined(__arm__) && defined(__linux__)
   return !is_syscall_error(raw_call6(0x0f0002 /* __ARM_NR_cacheflush */, start, end, 0U));
+#elif defined(__x86_64__) || defined(__i386__)
+  // Serialize this logical processor after code writes. The register outputs
+  // preserve the PIC GOT/callee-saved EBX/RBX through the compiler's ABI rules.
+  uint32_t eax = 0U;
+  uint32_t ebx;
+  uint32_t ecx;
+  uint32_t edx;
+  asm volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : : "memory");
+  return true;
 #else
   __builtin___clear_cache(reinterpret_cast<char*>(start), reinterpret_cast<char*>(end));
   return true;
@@ -966,18 +1263,28 @@ inline void raw_copy_bytes(void* dst, const void* src, size_t len) noexcept {
   return true;
 }
 
-template <typename T>
+template <typename T, std::enable_if_t<!std::is_pointer_v<T>, int> = 0>
 [[nodiscard]] inline T raw_load_unaligned(const void* src) noexcept {
   static_assert(std::is_trivially_copyable_v<T>, "T must be trivially copyable");
-  T out;
-  raw_copy_bytes(&out, src, sizeof(T));
+  T out{};
+  raw_copy_bytes(static_cast<void*>(&out), src, sizeof(T));
   return out;
 }
 
-template <typename T>
+template <typename T, std::enable_if_t<std::is_pointer_v<T>, int> = 0>
+[[nodiscard]] inline T raw_load_unaligned(const void* src) noexcept {
+  return reinterpret_cast<T>(raw_load_unaligned<uintptr_t>(src));
+}
+
+template <typename T, std::enable_if_t<!std::is_pointer_v<T>, int> = 0>
 inline void raw_store_unaligned(void* dst, const T& val) noexcept {
   static_assert(std::is_trivially_copyable_v<T>, "T must be trivially copyable");
-  raw_copy_bytes(dst, &val, sizeof(T));
+  raw_copy_bytes(dst, static_cast<const void*>(&val), sizeof(T));
+}
+
+template <typename T, std::enable_if_t<std::is_pointer_v<T>, int> = 0>
+inline void raw_store_unaligned(void* dst, T val) noexcept {
+  raw_store_unaligned<uintptr_t>(dst, reinterpret_cast<uintptr_t>(val));
 }
 
 [[nodiscard]] inline const char* raw_find_last_char(const char* buf, size_t len,
@@ -1000,7 +1307,8 @@ inline void raw_store_unaligned(void* dst, const T& val) noexcept {
   src_addr &= 0x00ffffffffffffffULL;
 #endif
   if (src_addr == 0U || src_addr > UINTPTR_MAX - len) return false;
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__)) && \
+#if defined(__linux__) &&                                                                     \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__)) && \
     defined(__NR_process_vm_readv)
   static std::atomic<int> support_state{0};  // 0: unknown, 1: supported, -1: unsupported
   if (support_state.load(std::memory_order_relaxed) < 0) {
@@ -1009,16 +1317,12 @@ inline void raw_store_unaligned(void* dst, const T& val) noexcept {
   }
   const pid_t self_pid = sys_getpid();
   if (self_pid <= 0) return false;
-  struct KernelIovec {
-    void* iov_base;
-    size_t iov_len;
-  };
   auto* out = static_cast<uint8_t*>(dst);
   size_t done = 0U;
   while (done < len) {
     const size_t chunk = len - done;
-    KernelIovec local_iov{out + done, chunk};
-    KernelIovec remote_iov{reinterpret_cast<void*>(src_addr + done), chunk};
+    iovec local_iov{out + done, chunk};
+    iovec remote_iov{reinterpret_cast<void*>(src_addr + done), chunk};
     const long rc = raw_call6(__NR_process_vm_readv, static_cast<uintptr_t>(self_pid),
                               reinterpret_cast<uintptr_t>(&local_iov), 1U,
                               reinterpret_cast<uintptr_t>(&remote_iov), 1U, 0U);
@@ -1055,17 +1359,15 @@ inline void raw_store_unaligned(void* dst, const T& val) noexcept {
   char buf[1024]{};
   size_t filled = 0U;
   size_t pos = 0U;
-  bool eof = false;
   auto next_line = [&](char* out, size_t cap) noexcept -> bool {
     size_t w = 0U;
-    bool trunc = false;
     for (;;) {
       if (pos >= filled) {
-        if (eof) return w > 0U;
         const ssize_t n = sys_read(fd, buf, sizeof(buf));
-        if (n <= 0) {
-          eof = true;
-          return w > 0U;
+        if (n < 0) return false;
+        if (n == 0) {
+          out[w] = '\0';
+          return w != 0U;
         }
         filled = static_cast<size_t>(n);
         pos = 0U;
@@ -1075,57 +1377,18 @@ inline void raw_store_unaligned(void* dst, const T& val) noexcept {
         out[w] = '\0';
         return true;
       }
-      if (!trunc) {
-        if (w + 1U < cap) {
-          out[w++] = ch;
-        } else {
-          out[w] = '\0';
-          trunc = true;
-        }
-      }
+      if (w + 1U < cap) out[w++] = ch;
     }
-  };
-  auto hex_digit = [](char c, uintptr_t* out_d) noexcept -> bool {
-    if (c >= '0' && c <= '9') {
-      *out_d = static_cast<uintptr_t>(c - '0');
-      return true;
-    }
-    if (c >= 'a' && c <= 'f') {
-      *out_d = static_cast<uintptr_t>(10 + (c - 'a'));
-      return true;
-    }
-    if (c >= 'A' && c <= 'F') {
-      *out_d = static_cast<uintptr_t>(10 + (c - 'A'));
-      return true;
-    }
-    return false;
   };
   char line[512]{};
   bool ok = false;
   while (next_line(line, sizeof(line))) {
-    size_t i = 0U;
     uintptr_t lo = 0U;
     uintptr_t hi = 0U;
-    uintptr_t d = 0U;
-    size_t n_lo = 0U;
-    while (hex_digit(line[i], &d)) {
-      lo = (lo << 4U) | d;
-      ++i;
-      ++n_lo;
-    }
-    if (n_lo == 0U || line[i] != '-') continue;
-    ++i;
-    size_t n_hi = 0U;
-    while (hex_digit(line[i], &d)) {
-      hi = (hi << 4U) | d;
-      ++i;
-      ++n_hi;
-    }
-    if (n_hi == 0U || line[i] != ' ') continue;
-    ++i;
-    const bool readable = (line[i] == 'r');
+    const char* perms = bounds_detail::parse_maps_permissions(line, &lo, &hi);
+    if (perms == nullptr) continue;
     if (hi <= cur) continue;
-    if (lo > cur || !readable) break;
+    if (lo > cur || perms[0] != 'r') break;
     if (hi >= target_end) {
       ok = true;
       break;

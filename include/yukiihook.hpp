@@ -24,6 +24,10 @@
 
 #include "yukiihook.h"
 
+#if defined(__linux__) && (YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86)
+#include <unwind.h>
+#endif
+
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC visibility push(hidden)
 #endif
@@ -166,12 +170,19 @@ enum class Feature : uint32_t {
   kForeignStubCoexist = YUKIIHOOK_C_FEATURE_FOREIGN_STUB_COEXIST,
   kLinkerApiBaseline = YUKIIHOOK_C_FEATURE_LINKER_API_BASELINE,
   kIdleStorage = YUKIIHOOK_C_FEATURE_IDLE_STORAGE,
+  kX64Engine = YUKIIHOOK_C_FEATURE_X64_ENGINE,
+  kX86Engine = YUKIIHOOK_C_FEATURE_X86_ENGINE,
+  kCetIbtSupport = YUKIIHOOK_C_FEATURE_CET_IBT_SUPPORT,
+  kCetShstkSupport = YUKIIHOOK_C_FEATURE_CET_SHSTK_SUPPORT,
+  kAvxPreservation = YUKIIHOOK_C_FEATURE_AVX_PRESERVATION,
 };
 
 enum class Arch : uint32_t {
   kUnknown = YUKIIHOOK_C_ARCH_UNKNOWN,
   kArm64 = YUKIIHOOK_C_ARCH_ARM64,
   kArm32 = YUKIIHOOK_C_ARCH_ARM32,
+  kX64 = YUKIIHOOK_C_ARCH_X64,
+  kX86 = YUKIIHOOK_C_ARCH_X86,
 };
 
 enum class SymbolHookState : uint32_t {
@@ -218,6 +229,15 @@ enum class SelectedPath : uint32_t {
   kA64Trap = YUKIIHOOK_C_PATH_A64_TRAP,
   kA32Trap = YUKIIHOOK_C_PATH_A32_TRAP,
   kA32Deflector = YUKIIHOOK_C_PATH_A32_DEFLECTOR,
+  kX64Near = YUKIIHOOK_C_PATH_X64_NEAR,
+  kX64NearIsland = YUKIIHOOK_C_PATH_X64_NEAR_ISLAND,
+  kX64ElfGap = YUKIIHOOK_C_PATH_X64_ELF_GAP,
+  kX64FarAbs = YUKIIHOOK_C_PATH_X64_FAR_ABS,
+  kX64WholeFunc = YUKIIHOOK_C_PATH_X64_WHOLE_FUNC,
+  kX64Trap = YUKIIHOOK_C_PATH_X64_TRAP,
+  kX86Near = YUKIIHOOK_C_PATH_X86_NEAR,
+  kX86WholeFunc = YUKIIHOOK_C_PATH_X86_WHOLE_FUNC,
+  kX86Trap = YUKIIHOOK_C_PATH_X86_TRAP,
 };
 
 enum class ReclaimMode : uint32_t {
@@ -363,16 +383,35 @@ struct PatchBackend {
     return out;
   }
 
-  [[nodiscard]] static PatchBackend from_c(const yukiihook_c_patch_backend& native) noexcept {
+  [[nodiscard]] static PatchBackend from_c(const yukiihook_c_patch_backend* native) noexcept {
     PatchBackend out;
-    out.kind = static_cast<BackendKind>(native.kind);
-    out.patch_checked = native.patch_checked;
-    out.discard_cow = native.discard_cow;
-    out.user_data = native.user_data;
-    out.capabilities = native.capabilities;
-    out.pause_blocked_peers = native.pause_blocked_peers;
-    out.resume_blocked_peers = native.resume_blocked_peers;
+    if (native == nullptr) return out;
+    uint32_t struct_size = 0U;
+    std::memcpy(&struct_size, static_cast<const void*>(native), sizeof(struct_size));
+    constexpr size_t kV1Size = offsetof(yukiihook_c_patch_backend, capabilities);
+    constexpr size_t kV2Size = offsetof(yukiihook_c_patch_backend, pause_blocked_peers);
+    if (struct_size < kV1Size) return out;
+    const size_t copy_size = struct_size >= sizeof(yukiihook_c_patch_backend)
+                                 ? sizeof(yukiihook_c_patch_backend)
+                                 : (struct_size >= kV2Size ? kV2Size : kV1Size);
+    yukiihook_c_patch_backend copy{};
+    std::memcpy(&copy, static_cast<const void*>(native), copy_size);
+    out.kind = static_cast<BackendKind>(copy.kind);
+    out.patch_checked = copy.patch_checked;
+    out.discard_cow = copy.discard_cow;
+    out.user_data = copy.user_data;
+    if (copy_size >= kV2Size) {
+      out.capabilities = copy.capabilities;
+    }
+    if (copy_size >= sizeof(yukiihook_c_patch_backend)) {
+      out.pause_blocked_peers = copy.pause_blocked_peers;
+      out.resume_blocked_peers = copy.resume_blocked_peers;
+    }
     return out;
+  }
+
+  [[nodiscard]] static PatchBackend from_c(const yukiihook_c_patch_backend& native) noexcept {
+    return from_c(std::addressof(native));
   }
 };
 
@@ -499,35 +538,20 @@ template <typename Op>
 }
 
 template <typename T>
-struct StripNoexceptFnPtr {
-  using type = T;
-};
+using IsFnPtr = std::conjunction<std::is_pointer<T>, std::is_function<std::remove_pointer_t<T>>>;
 
-template <typename R, typename... Args>
-struct StripNoexceptFnPtr<R (*)(Args...) noexcept> {
-  using type = R (*)(Args...);
-};
-
-template <typename R, typename... Args>
-struct StripNoexceptFnPtr<R (*)(Args..., ...) noexcept> {
-  using type = R (*)(Args..., ...);
-};
-
-template <typename T>
-inline constexpr bool kIsFnPtrV =
-    std::is_pointer_v<T> && std::is_function_v<std::remove_pointer_t<T>>;
-
+// C++17 permits dropping an outer noexcept without changing the calling convention
+// or the types of nested callbacks. Either argument can be the noexcept one.
 template <typename A, typename B>
-inline constexpr bool kSameFnSignatureIgnoreNoexceptV =
-    kIsFnPtrV<A> && kIsFnPtrV<B> &&
-    std::is_same_v<typename StripNoexceptFnPtr<A>::type, typename StripNoexceptFnPtr<B>::type>;
+using SameFnSignatureIgnoreNoexcept =
+    std::conjunction<IsFnPtr<A>, IsFnPtr<B>,
+                     std::disjunction<std::is_convertible<A, B>, std::is_convertible<B, A>>>;
 
 }  // namespace detail
 
 template <typename Fn>
 class OriginalSlot {
-  static_assert(std::is_pointer_v<Fn> && std::is_function_v<std::remove_pointer_t<Fn>>,
-                "OriginalSlot<Fn> requires a function pointer type");
+  static_assert(detail::IsFnPtr<Fn>::value, "OriginalSlot<Fn> requires a function pointer type");
 
  public:
   OriginalSlot() noexcept = default;
@@ -662,6 +686,23 @@ class Hook {
 
 [[nodiscard]] inline uint32_t abi_version() noexcept { return yukiihook_c_get_abi_version(); }
 
+// Call from each module that links a hidden static unwinder, before installing
+// hooks through which its C++ exceptions may propagate. This takes the addresses
+// visible to the calling module; it does not substitute the SDK's own unwinder.
+[[nodiscard]] inline Error register_unwind_provider() noexcept {
+#if defined(__linux__) && (YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86)
+  const yukiihook_c_unwind_provider provider{sizeof(yukiihook_c_unwind_provider),
+                                             YUKIIHOOK_C_UNWIND_PROVIDER_VERSION,
+                                             &_Unwind_GetIP,
+                                             &_Unwind_SetGR,
+                                             &_Unwind_SetIP,
+                                             &_Unwind_Resume};
+  return static_cast<Error>(yukiihook_c_register_unwind_provider(&provider));
+#else
+  return Error::kUnsupportedArchitecture;
+#endif
+}
+
 [[nodiscard]] inline bool has_feature(Feature feature) noexcept {
   return yukiihook_c_has_feature(static_cast<uint32_t>(feature)) != 0;
 }
@@ -747,8 +788,8 @@ inline void fill_c_options(const InstallOptions& options, yukiihook_c_install_op
 }
 
 template <typename TargetFn, typename ReplFn, typename SlotFn,
-          std::enable_if_t<detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, ReplFn> &&
-                               detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, SlotFn>,
+          std::enable_if_t<detail::SameFnSignatureIgnoreNoexcept<TargetFn, ReplFn>::value &&
+                               detail::SameFnSignatureIgnoreNoexcept<TargetFn, SlotFn>::value,
                            int> = 0>
 [[nodiscard]] inline Result<Hook> install(TargetFn target, ReplFn replacement,
                                           OriginalSlot<SlotFn>* original_slot,
@@ -766,7 +807,9 @@ template <typename TargetFn, typename ReplFn, typename SlotFn,
     resolved.pre_publish_trampoline_slot = original_slot->output_address();
   auto res = install(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(target)),
                      reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(replacement)), resolved);
-  if (res.value.original() != nullptr)
+  if (res.value.original() != nullptr &&
+      (res.ok() || (original_slot->output_address() != resolved.pre_publish_trampoline_slot &&
+                    original_slot->output_address() != resolved.pre_publish_entry_slot)))
     original_slot->store(
         reinterpret_cast<SlotFn>(reinterpret_cast<uintptr_t>(res.value.original())));
   return res;
@@ -790,7 +833,7 @@ template <typename TargetFn, typename ReplFn, typename SlotFn,
 }
 
 template <typename TargetFn, typename ReplFn,
-          std::enable_if_t<detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, ReplFn>, int> = 0>
+          std::enable_if_t<detail::SameFnSignatureIgnoreNoexcept<TargetFn, ReplFn>::value, int> = 0>
 [[nodiscard]] inline Result<Hook> install_closure(TargetFn target, ReplFn replacement,
                                                   void* user_data = nullptr,
                                                   const InstallOptions& options = {}) noexcept {
@@ -814,8 +857,8 @@ template <typename TargetFn, typename ReplFn,
 }
 
 template <typename TargetFn, typename ReplFn, typename SlotFn,
-          std::enable_if_t<detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, ReplFn> &&
-                               detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, SlotFn>,
+          std::enable_if_t<detail::SameFnSignatureIgnoreNoexcept<TargetFn, ReplFn>::value &&
+                               detail::SameFnSignatureIgnoreNoexcept<TargetFn, SlotFn>::value,
                            int> = 0>
 [[nodiscard]] inline Error chain_hook(TargetFn target, ReplFn replacement,
                                       OriginalSlot<SlotFn>* original_slot,
@@ -853,14 +896,14 @@ template <typename TargetFn, typename ReplFn, typename SlotFn,
 }
 
 template <typename TargetFn, typename ReplFn,
-          std::enable_if_t<detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, ReplFn>, int> = 0>
+          std::enable_if_t<detail::SameFnSignatureIgnoreNoexcept<TargetFn, ReplFn>::value, int> = 0>
 [[nodiscard]] inline Error chain_unhook(TargetFn target, ReplFn replacement,
                                         UnhookMode mode = UnhookMode::kRestoreBytes) noexcept {
   return chain_unhook(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(target)),
                       reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(replacement)), mode);
 }
 
-template <typename TargetFn, std::enable_if_t<detail::kIsFnPtrV<TargetFn>, int> = 0>
+template <typename TargetFn, std::enable_if_t<detail::IsFnPtr<TargetFn>::value, int> = 0>
 [[nodiscard]] inline Error chain_unhook(TargetFn target, std::nullptr_t = nullptr,
                                         UnhookMode mode = UnhookMode::kRestoreBytes) noexcept {
   return chain_unhook(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(target)),
@@ -969,7 +1012,7 @@ class ChainNode {
 }
 
 template <typename TargetFn, typename ReplFn,
-          std::enable_if_t<detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, ReplFn>, int> = 0>
+          std::enable_if_t<detail::SameFnSignatureIgnoreNoexcept<TargetFn, ReplFn>::value, int> = 0>
 [[nodiscard]] inline Result<ChainNode> chain_hook_closure(
     TargetFn target, ReplFn replacement, void* user_data = nullptr,
     const InstallOptions& options = {}) noexcept {
@@ -985,7 +1028,7 @@ template <typename T = void>
 
 template <typename Fn = void*>
 [[nodiscard]] inline Fn current_original() noexcept {
-  if constexpr (std::is_pointer_v<Fn> && std::is_function_v<std::remove_pointer_t<Fn>>) {
+  if constexpr (detail::IsFnPtr<Fn>::value) {
     return reinterpret_cast<Fn>(reinterpret_cast<uintptr_t>(yukiihook_c_get_current_original()));
   } else {
     return reinterpret_cast<Fn>(yukiihook_c_get_current_original());
@@ -1100,9 +1143,7 @@ using SymbolHookCallback = yukiihook_c_symbol_hook_callback_fn;
   return out;
 }
 
-template <typename Fn,
-          std::enable_if_t<std::is_pointer_v<Fn> && std::is_function_v<std::remove_pointer_t<Fn>>,
-                           int> = 0>
+template <typename Fn, std::enable_if_t<detail::IsFnPtr<Fn>::value, int> = 0>
 [[nodiscard]] inline Result<Hook> instrument(Fn address, InstrumentCallback callback,
                                              void* user_data = nullptr,
                                              const InstallOptions& options = {}) noexcept {
@@ -1210,9 +1251,7 @@ class Listener {
   return out;
 }
 
-template <typename Fn,
-          std::enable_if_t<std::is_pointer_v<Fn> && std::is_function_v<std::remove_pointer_t<Fn>>,
-                           int> = 0>
+template <typename Fn, std::enable_if_t<detail::IsFnPtr<Fn>::value, int> = 0>
 [[nodiscard]] inline Result<Listener> attach(Fn target, const InvocationListener& listener,
                                              const InstallOptions& options = {}) noexcept {
   return attach(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(target)), listener, options);
@@ -1769,9 +1808,7 @@ class SymbolHook {
   return out;
 }
 
-template <typename Fn,
-          std::enable_if_t<std::is_pointer_v<Fn> && std::is_function_v<std::remove_pointer_t<Fn>>,
-                           int> = 0>
+template <typename Fn, std::enable_if_t<detail::IsFnPtr<Fn>::value, int> = 0>
 [[nodiscard]] inline Result<SymbolHook> hook_symbol(
     const char* lib_name, const char* sym_name, Fn replacement,
     const SymbolHookOptions& options = {}) noexcept {
@@ -1779,9 +1816,7 @@ template <typename Fn,
                      reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(replacement)), options);
 }
 
-template <typename Fn,
-          std::enable_if_t<std::is_pointer_v<Fn> && std::is_function_v<std::remove_pointer_t<Fn>>,
-                           int> = 0>
+template <typename Fn, std::enable_if_t<detail::IsFnPtr<Fn>::value, int> = 0>
 [[nodiscard]] inline Result<SymbolHook> hook_symbol_closure(
     const char* lib_name, const char* sym_name, Fn replacement, void* hook_user_data = nullptr,
     const SymbolHookOptions& options = {}) noexcept {
@@ -1791,7 +1826,7 @@ template <typename Fn,
 }
 
 template <typename ReplFn, typename SlotFn,
-          std::enable_if_t<detail::kSameFnSignatureIgnoreNoexceptV<ReplFn, SlotFn>, int> = 0>
+          std::enable_if_t<detail::SameFnSignatureIgnoreNoexcept<ReplFn, SlotFn>::value, int> = 0>
 [[nodiscard]] inline Result<SymbolHook> hook_symbol(
     const char* lib_name, const char* sym_name, ReplFn replacement,
     OriginalSlot<SlotFn>* original_slot, const SymbolHookOptions& options = {}) noexcept {
@@ -1831,7 +1866,7 @@ template <typename Ptr = void*>
 [[nodiscard]] inline Ptr strip_pac(Ptr ptr) noexcept {
   void* const stripped =
       yukiihook_c_strip_pac(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ptr)));
-  if constexpr (std::is_pointer_v<Ptr> && std::is_function_v<std::remove_pointer_t<Ptr>>) {
+  if constexpr (detail::IsFnPtr<Ptr>::value) {
     return reinterpret_cast<Ptr>(reinterpret_cast<uintptr_t>(stripped));
   } else {
     return reinterpret_cast<Ptr>(stripped);
@@ -1840,7 +1875,7 @@ template <typename Ptr = void*>
 
 template <typename Fn = void*>
 [[nodiscard]] inline Fn load_original_slot(void* const* storage) noexcept {
-  if constexpr (std::is_pointer_v<Fn> && std::is_function_v<std::remove_pointer_t<Fn>>) {
+  if constexpr (detail::IsFnPtr<Fn>::value) {
     return reinterpret_cast<Fn>(
         reinterpret_cast<uintptr_t>(yukiihook_c_load_original_slot(storage)));
   } else {
@@ -2090,9 +2125,7 @@ class SlotInterceptor {
   return out;
 }
 
-template <typename Fn,
-          std::enable_if_t<std::is_pointer_v<Fn> && std::is_function_v<std::remove_pointer_t<Fn>>,
-                           int> = 0>
+template <typename Fn, std::enable_if_t<detail::IsFnPtr<Fn>::value, int> = 0>
 [[nodiscard]] inline Result<SlotInterceptor> create_slot_closure(
     Fn replacement, void* user_data = nullptr,
     uint32_t flags = YUKIIHOOK_C_SLOT_SAFE_RECLAIM) noexcept {
@@ -2253,9 +2286,7 @@ template <typename Fn,
   return out;
 }
 
-template <typename Fn,
-          std::enable_if_t<std::is_pointer_v<Fn> && std::is_function_v<std::remove_pointer_t<Fn>>,
-                           int> = 0>
+template <typename Fn, std::enable_if_t<detail::IsFnPtr<Fn>::value, int> = 0>
 [[nodiscard]] inline Result<AddressInfo> resolve_address(
     Fn address, uint32_t resolve_flags = YUKIIHOOK_C_RESOLVE_DEFAULT) noexcept {
   return resolve_address(reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(address)),
@@ -2270,9 +2301,7 @@ template <typename Fn,
   return out;
 }
 
-template <typename Fn,
-          std::enable_if_t<std::is_pointer_v<Fn> && std::is_function_v<std::remove_pointer_t<Fn>>,
-                           int> = 0>
+template <typename Fn, std::enable_if_t<detail::IsFnPtr<Fn>::value, int> = 0>
 [[nodiscard]] inline Result<InsnTargetInfo> decode_insn_target(
     Fn insn_address, uint32_t flags = DecodeFlags::kDefault) noexcept {
   return decode_insn_target(
@@ -2364,9 +2393,7 @@ using StubInfo = yukiihook_c_stub_info;
   return out;
 }
 
-template <typename Fn,
-          std::enable_if_t<std::is_pointer_v<Fn> && std::is_function_v<std::remove_pointer_t<Fn>>,
-                           int> = 0>
+template <typename Fn, std::enable_if_t<detail::IsFnPtr<Fn>::value, int> = 0>
 [[nodiscard]] inline Result<StubInfo> inspect_target_stub(Fn target) noexcept {
   return inspect_target_stub(reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(target)));
 }

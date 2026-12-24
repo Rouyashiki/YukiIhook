@@ -23,6 +23,11 @@ TEST_EXPORT int yukiihook_test_file_backed_add(int a, int b) {
   return x + y;
 }
 
+// Take the address in this -Bsymbolic DSO so a non-PIE test executable cannot supply its PLT.
+TEST_EXPORT uintptr_t yukiihook_test_file_backed_add_address(void) {
+  return (uintptr_t)yukiihook_test_file_backed_add;
+}
+
 TEST_EXPORT int yukiihook_test_concurrent_fn(int x) {
   volatile int acc = x + 1;
   return acc;
@@ -82,7 +87,7 @@ TEST_EXPORT int yukiihook_test_recursive_sum(int n) {
 
 #define DEFINE_BATCH_FN(idx)                                   \
   static __attribute__((noinline)) int batch_fn_##idx(int x) { \
-    volatile int v = x + (idx + 1);                            \
+    volatile int v = x + ((idx) + 1);                          \
     return v * 2;                                              \
   }
 
@@ -102,7 +107,8 @@ TEST_EXPORT void* yukiihook_test_get_batch_fn(unsigned idx) {
   return (void*)(uintptr_t)kTable[idx];
 }
 
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
 static __attribute__((noinline)) int ifunc_impl_fn(int x) {
   volatile int v = x * 4 + 9;
   return v;

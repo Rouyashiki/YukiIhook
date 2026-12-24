@@ -10,6 +10,12 @@ loaders and GOT/vtable interception.
 | --- | --- | --- | --- |
 | `arm64-v8a` | Supported | 23 | BTI/PAC/GCS/XOM-aware rewrite, ARMv9 SVE/SME preservation, Caller-LR thunk translation, `±4 GiB` `ADRP` 12B jumps, `WHOLE_FUNC`, cross-DSO/Dead-Init caves, `UDF` trap |
 | `armeabi-v7a` | Supported | 23 | A32 & Thumb-2 (`IT`, literal/PC-rel) rewrite, Caller-LR thunk translation, leaf/non-leaf/`IT` `WHOLE_FUNC`, cross-DSO/Dead-Init caves, 6B shared deflector, 2B `UDF` trap, XOM, Tango sync |
+| `x86_64` | Supported | 23 | Near/far patches, native originals, chains, listeners, instrumentation, slot interception, DWARF backtraces and `UD2` trap |
+| `x86` | Supported | 23 | IA-32 patches, chains, listeners, instrumentation, slot interception, `ret N`/x87 preservation, DWARF backtraces and `UD2` trap |
+
+Intel native originals require kernel support for sealed `memfd` files with
+the default backing. Some API 23 emulator kernels lack this support. IA-32
+dispatchers also require FXSR and SSE. See the [runtime requirements](docs/building.md#android-ndk-cross-compilation).
 
 Shared artifacts use 16 KiB LOAD alignment (`-Wl,-z,max-page-size=16384`) and
 `-Wl,-z,nodelete`. Static builds define `YUKIIHOOK_STATIC=1` and hide internal
@@ -61,14 +67,17 @@ symbols inside the consuming DSO.
   - Per-hook `NO_REENTRANT` and thread-scoped `ThreadIgnoreGuard` anti-recursion.
 - **SIMD binary pattern scanner & instruction target decoder**: IDA/Frida byte &
   nibble wildcard scanner (`scan_pattern`, `scan_masked`, `scan_image_pattern`)
-  accelerated with ARM NEON and x86_64 SSE2 16-byte anchors, paired with XOM-safe
+  with 16-byte anchor scans using ARM NEON or x86/x86_64 SSE2, paired with XOM-safe
   `decode_insn_target` (`B`/`BL`/`CBZ`/`ADR`/`ADRP+ADD`/`ADRP+LDR`, ARM32/Thumb
-  `B`/`BL`/`BLX`/PIC `LDR+ADD PC`, and optional GOT dereference).
-- **Instruction-level instrumentation & ARMv9 SVE/SME safety**: Entry or
-  mid-function `instrument` callbacks preserving GPRs, `NZCV`/`APSR`,
-  `FPSR`/`FPCR`/`FPSCR`, SIMD registers (or GPR-only `INSTRUMENT_NO_SIMD`), and
-  dynamic **ARMv9 SVE / Streaming SME** wide vectors (`Z0..Z31`), predicates
-  (`P0..P15`), and `FFR`, with full DWARF CFI / ARM EHABI unwind tables.
+  `B`/`BL`/`BLX`/PIC `LDR+ADD PC`, x86/x86_64 static branches/calls/operands,
+  IA-32 get-PC thunk PIC fusion, x86_64 `MOVABS + CALL/JMP` fusion, and optional
+  GOT dereference).
+- **Instruction-level instrumentation & wide register safety**: Entry or
+  mid-function `instrument` callbacks preserving GPRs, `NZCV`/`APSR`/`EFLAGS`,
+  `FPSR`/`FPCR`/`FPSCR`/x87 state, SIMD registers (or GPR-only
+  `INSTRUMENT_NO_SIMD`), Intel `XSAVE64`/`FXSAVE`, and dynamic **ARMv9 SVE /
+  Streaming SME** wide vectors (`Z0..Z31`), predicates (`P0..P15`), and `FFR`,
+  with full DWARF CFI / ARM EHABI unwind tables.
 - **Rich ELF symbol introspection & full deferred lifecycle**: `DT_GNU_HASH` /
   `DT_HASH` O(1) lookup, LRU-cached offline `.symtab` + XZ `.gnu_debugdata`
   index (`sym_cache`), Clang ThinLTO / CFI clone suffix matching

@@ -27,6 +27,8 @@
 #define __NR_rt_tgsigqueueinfo 363
 #elif defined(__x86_64__)
 #define __NR_rt_tgsigqueueinfo 297
+#elif defined(__i386__)
+#define __NR_rt_tgsigqueueinfo 335
 #endif
 #endif
 #endif
@@ -34,6 +36,45 @@
 namespace yukiihook {
 
 namespace quiesce_detail {
+
+bool kernel_handler_matches(int sig, uintptr_t expected_handler) noexcept {
+#if defined(__linux__) && ((defined(__x86_64__) && !defined(__ILP32__)) || defined(__i386__))
+  if (sig <= 0 || sig > 64 || expected_handler == 0U) return false;
+  // The Intel kernel action starts with native-word handler/flags fields.
+  // Keep its remaining opaque fields in a sufficiently large aligned buffer.
+  alignas(uintptr_t) uint8_t action[64]{};
+  if (raw_sys::raw_call6(__NR_rt_sigaction, static_cast<uintptr_t>(sig), 0U,
+                         reinterpret_cast<uintptr_t>(action), sizeof(uint64_t)) != 0)
+    return false;
+  uintptr_t handler = 0U, flags = 0U;
+  raw_sys::raw_copy_bytes(&handler, action, sizeof(handler));
+  raw_sys::raw_copy_bytes(&flags, action + sizeof(handler), sizeof(flags));
+  return handler == expected_handler && (flags & static_cast<uintptr_t>(SA_SIGINFO)) != 0U;
+#else
+  (void)sig;
+  (void)expected_handler;
+  return false;
+#endif
+}
+
+[[nodiscard]] uintptr_t query_kernel_sa_restorer(int sig) noexcept {
+#if defined(__linux__) && ((defined(__x86_64__) && !defined(__ILP32__)) || defined(__i386__))
+  if (sig <= 0 || sig > 64) return 0U;
+  alignas(uintptr_t) uint8_t action[64]{};
+  if (raw_sys::raw_call6(__NR_rt_sigaction, static_cast<uintptr_t>(sig), 0U,
+                         reinterpret_cast<uintptr_t>(action), sizeof(uint64_t)) != 0)
+    return 0U;
+  uintptr_t flags = 0U, restorer = 0U;
+  raw_sys::raw_copy_bytes(&flags, action + sizeof(uintptr_t), sizeof(flags));
+  constexpr uintptr_t kSaRestorerFlag = 0x04000000UL;
+  if ((flags & kSaRestorerFlag) == 0U) return 0U;
+  raw_sys::raw_copy_bytes(&restorer, action + 2U * sizeof(uintptr_t), sizeof(restorer));
+  return restorer;
+#else
+  (void)sig;
+  return 0U;
+#endif
+}
 
 namespace {
 
@@ -106,6 +147,8 @@ struct PeerTidBuffer {
   return static_cast<uint64_t>(static_cast<const ucontext_t*>(uctx)->uc_mcontext.pstate);
 #elif defined(__arm__)
   return static_cast<uint64_t>(static_cast<const ucontext_t*>(uctx)->uc_mcontext.arm_cpsr);
+#elif (defined(__x86_64__) || defined(__i386__)) && defined(__linux__)
+  return static_cast<uint64_t>(static_cast<const ucontext_t*>(uctx)->uc_mcontext.gregs[REG_EFL]);
 #else
   (void)uctx;
   return 0ULL;
@@ -121,6 +164,8 @@ struct PeerTidBuffer {
          ~uintptr_t{1};
 #elif defined(__x86_64__) && defined(__linux__)
   return static_cast<uintptr_t>(static_cast<const ucontext_t*>(uctx)->uc_mcontext.gregs[REG_RIP]);
+#elif defined(__i386__) && defined(__linux__)
+  return static_cast<uintptr_t>(static_cast<const ucontext_t*>(uctx)->uc_mcontext.gregs[REG_EIP]);
 #else
   (void)uctx;
   return 0;
@@ -135,6 +180,8 @@ struct PeerTidBuffer {
   return static_cast<uintptr_t>(static_cast<const ucontext_t*>(uctx)->uc_mcontext.arm_sp);
 #elif defined(__x86_64__) && defined(__linux__)
   return static_cast<uintptr_t>(static_cast<const ucontext_t*>(uctx)->uc_mcontext.gregs[REG_RSP]);
+#elif defined(__i386__) && defined(__linux__)
+  return static_cast<uintptr_t>(static_cast<const ucontext_t*>(uctx)->uc_mcontext.gregs[REG_ESP]);
 #else
   (void)uctx;
   return 0;
@@ -163,7 +210,91 @@ uint64_t quiesce_handler_entries() noexcept {
   return g_quiesce_handler_entries.load(std::memory_order_acquire);
 }
 
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+extern "C" {
+__attribute__((used, visibility("hidden"))) uint32_t yukiihook_quiesce_asm_active = 0U;
+void yukiihook_quiesce_signal_entry_end() noexcept;
+__attribute__((used, visibility("hidden"))) void yukiihook_quiesce_signal_body(int sig,
+                                                                               siginfo_t* info,
+                                                                               void* uctx) noexcept;
+}
+#if defined(__x86_64__)
+asm(".pushsection .text.yukiihook_quiesce,\"ax\",@progbits\n"
+    ".balign 16\n"
+    ".hidden yukiihook_quiesce_asm_active\n"
+    ".hidden yukiihook_quiesce_signal_body\n"
+    ".globl yukiihook_quiesce_signal_entry\n"
+    ".hidden yukiihook_quiesce_signal_entry\n"
+    ".type yukiihook_quiesce_signal_entry,@function\n"
+    "yukiihook_quiesce_signal_entry:\n"
+    ".cfi_startproc\n"
+    ".byte 0xf3,0x0f,0x1e,0xfa\n"
+    "pushq %rbp\n"
+    ".cfi_def_cfa_offset 16\n"
+    ".cfi_offset %rbp,-16\n"
+    "movq %rsp,%rbp\n"
+    ".cfi_def_cfa_register %rbp\n"
+    "lock incl yukiihook_quiesce_asm_active(%rip)\n"
+    "call yukiihook_quiesce_signal_body\n"
+    "lock decl yukiihook_quiesce_asm_active(%rip)\n"
+    "popq %rbp\n"
+    ".cfi_def_cfa %rsp,8\n"
+    ".cfi_restore %rbp\n"
+    "ret\n"
+    ".cfi_endproc\n"
+    ".globl yukiihook_quiesce_signal_entry_end\n"
+    ".hidden yukiihook_quiesce_signal_entry_end\n"
+    "yukiihook_quiesce_signal_entry_end:\n"
+    ".size yukiihook_quiesce_signal_entry,.-yukiihook_quiesce_signal_entry\n"
+    ".popsection\n");
+#else
+asm(".pushsection .text.yukiihook_quiesce,\"ax\",@progbits\n"
+    ".balign 16\n"
+    ".hidden yukiihook_quiesce_asm_active\n"
+    ".hidden yukiihook_quiesce_signal_body\n"
+    ".globl yukiihook_quiesce_signal_entry\n"
+    ".hidden yukiihook_quiesce_signal_entry\n"
+    ".type yukiihook_quiesce_signal_entry,@function\n"
+    "yukiihook_quiesce_signal_entry:\n"
+    ".cfi_startproc\n"
+    ".byte 0xf3,0x0f,0x1e,0xfb\n"
+    "pushl %ebp\n"
+    ".cfi_def_cfa_offset 8\n"
+    ".cfi_offset %ebp,-8\n"
+    "movl %esp,%ebp\n"
+    ".cfi_def_cfa_register %ebp\n"
+    "pushl %ebx\n"
+    ".cfi_offset %ebx,-12\n"
+    "subl $8,%esp\n"
+    "call .Lyh_quiesce_get_pc\n"
+    ".Lyh_quiesce_get_pc:\n"
+    "popl %ebx\n"
+    "lock incl yukiihook_quiesce_asm_active-.Lyh_quiesce_get_pc(%ebx)\n"
+    "pushl 16(%ebp)\n"
+    "pushl 12(%ebp)\n"
+    "pushl 8(%ebp)\n"
+    "call yukiihook_quiesce_signal_body\n"
+    "addl $12,%esp\n"
+    "lock decl yukiihook_quiesce_asm_active-.Lyh_quiesce_get_pc(%ebx)\n"
+    "addl $8,%esp\n"
+    "popl %ebx\n"
+    ".cfi_restore %ebx\n"
+    "popl %ebp\n"
+    ".cfi_def_cfa %esp,4\n"
+    ".cfi_restore %ebp\n"
+    "ret\n"
+    ".cfi_endproc\n"
+    ".globl yukiihook_quiesce_signal_entry_end\n"
+    ".hidden yukiihook_quiesce_signal_entry_end\n"
+    "yukiihook_quiesce_signal_entry_end:\n"
+    ".size yukiihook_quiesce_signal_entry,.-yukiihook_quiesce_signal_entry\n"
+    ".popsection\n");
+#endif
+extern "C" __attribute__((used, visibility("hidden"))) void yukiihook_quiesce_signal_body(
+    int, siginfo_t* info, void* uctx) noexcept {
+#else
 void quiesce_handler(int, siginfo_t* info, void* uctx) {
+#endif
   // Zero-PLT handler: uses only raw syscalls and atomics, so libc errno is never modified.
   g_quiesce_handler_entries.fetch_add(1ULL, std::memory_order_acq_rel);
   QuiesceState& st = state();
@@ -211,6 +342,11 @@ void quiesce_handler(int, siginfo_t* info, void* uctx) {
              st.active_epoch.load(std::memory_order_acquire) == cur_epoch) {
         raw_sys::sys_futex_wait_private(st.phase_futex_word(), 1U);
       }
+#if defined(__x86_64__) || defined(__i386__)
+      // The executing peer must serialize after observing the code publication.
+      // Intel's backend uses CPUID; these nonempty sentinel bounds access no memory.
+      (void)raw_sys::raw_flush_icache_range(1U, 2U);
+#endif
       if (my_slot != nullptr) {
         my_slot->uctx.store(nullptr, std::memory_order_release);
       }
@@ -228,26 +364,30 @@ void quiesce_handler(int, siginfo_t* info, void* uctx) {
   st.in_handler.fetch_sub(1U, std::memory_order_release);
 }
 
-namespace {
-
-void uninstall_quiesce_signal_locked(QuiesceState& st) noexcept {
-  if (st.installed_sig <= 0) return;
+void uninstall_quiesce_signal_locked(QuiesceState& st, SigactionExchange exchange) noexcept {
+  if (st.installed_sig <= 0 || exchange == nullptr) return;
   struct sigaction cur{};
-  const bool still_ours = sigaction(st.installed_sig, nullptr, &cur) == 0 &&
-                          (cur.sa_flags & SA_SIGINFO) != 0 && cur.sa_sigaction == quiesce_handler;
-  if (still_ours) {
-    if (st.has_unacked_signal && (st.old_action.sa_flags & SA_SIGINFO) == 0 &&
+  if (exchange(st.installed_sig, nullptr, &cur) != 0) return;
+  const bool still_ours = (cur.sa_flags & SA_SIGINFO) != 0 && cur.sa_sigaction == quiesce_handler;
+  const bool owned_ignore = st.ignore_installed_for_restore && (cur.sa_flags & SA_SIGINFO) == 0 &&
+                            cur.sa_handler == SIG_IGN;
+  if (still_ours || owned_ignore) {
+    if (still_ours && st.has_unacked_signal && (st.old_action.sa_flags & SA_SIGINFO) == 0 &&
         st.old_action.sa_handler == SIG_DFL) {
       struct sigaction ign{};
       ign.sa_handler = SIG_IGN;
       sigemptyset(&ign.sa_mask);
-      (void)sigaction(st.installed_sig, &ign, nullptr);
+      if (exchange(st.installed_sig, &ign, nullptr) != 0) return;
+      st.ignore_installed_for_restore = true;
     }
-    (void)sigaction(st.installed_sig, &st.old_action, nullptr);
+    if (exchange(st.installed_sig, &st.old_action, nullptr) != 0) return;
   }
+  st.ignore_installed_for_restore = false;
   st.has_unacked_signal = false;
   st.installed_sig = 0;
 }
+
+namespace {
 
 [[nodiscard]] bool parse_tid(const char* name, pid_t* out) {
   if (name == nullptr || out == nullptr || name[0] < '0' || name[0] > '9') return false;
@@ -319,7 +459,8 @@ void uninstall_quiesce_signal_locked(QuiesceState& st) noexcept {
 }
 
 [[nodiscard]] long send_tgkill(pid_t pid, pid_t tid, int sig) {
-#if defined(__linux__) && (defined(__arm__) || defined(__aarch64__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__arm__) || defined(__aarch64__) || defined(__x86_64__) || defined(__i386__))
   return raw_sys::raw_call6(__NR_tgkill, static_cast<uintptr_t>(pid), static_cast<uintptr_t>(tid),
                             static_cast<uintptr_t>(sig));
 #else
@@ -334,7 +475,7 @@ void uninstall_quiesce_signal_locked(QuiesceState& st) noexcept {
                                        bool* used_sigqueue,
                                        std::atomic<bool>* use_sigqueue_flag = nullptr) {
 #if defined(__linux__) && defined(__NR_rt_tgsigqueueinfo) && \
-    (defined(__arm__) || defined(__aarch64__) || defined(__x86_64__))
+    (defined(__arm__) || defined(__aarch64__) || defined(__x86_64__) || defined(__i386__))
   siginfo_t info{};
   info.si_signo = sig;
   info.si_code = SI_QUEUE;
@@ -515,7 +656,8 @@ namespace {
 
 [[nodiscard]] bool list_peer_tids(pid_t self_tid, PeerTidBuffer* buf, size_t* count_out) {
   if (buf == nullptr || count_out == nullptr) return false;
-#if defined(__linux__) && (defined(__arm__) || defined(__aarch64__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__arm__) || defined(__aarch64__) || defined(__x86_64__) || defined(__i386__))
   const int fd = raw_sys::sys_openat_ro("/proc/self/task", O_DIRECTORY);
   if (fd < 0) return false;
 
@@ -523,7 +665,7 @@ namespace {
   bool overflow = false;
   bool complete = false;
   for (;;) {
-    alignas(uint64_t) uint8_t entries[2048];
+    alignas(uint64_t) uint8_t entries[2048]{};
     const long length = raw_sys::sys_getdents64(fd, entries, sizeof(entries));
     if (length == 0) {
       complete = true;
@@ -719,6 +861,10 @@ void apply_pc_redirect(void* raw_uctx, uintptr_t dst_pc, uint32_t flags) noexcep
   (void)flags;
   auto* uc = static_cast<ucontext_t*>(raw_uctx);
   uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(dst_pc);
+#elif defined(__i386__) && defined(__linux__)
+  (void)flags;
+  auto* uc = static_cast<ucontext_t*>(raw_uctx);
+  uc->uc_mcontext.gregs[REG_EIP] = static_cast<greg_t>(dst_pc);
 #else
   (void)flags;
 #endif
@@ -751,7 +897,197 @@ bool QuiesceGuard::acquire_batch(const quiesce_detail::GuardRange* ranges, size_
   return acquire_impl(ranges, count);
 }
 
+bool QuiesceGuard::arm_prepared_migrations(size_t max_peers) noexcept {
+  if (locked_ || acquired_ || paused_ || prepared_mode_ != PreparedMode::kLegacy ||
+      max_peers == 0U || max_peers > quiesce_detail::kMaxDynamicPeerThreads)
+    return false;
+  // Management only, before acquire/any peer is paused. Fill every eventual
+  // entry so dynamic capacity and backing pages are already present.
+  pending_migrations_.clear();
+  for (size_t i = 0U; i != max_peers; ++i) {
+    if (!pending_migrations_.push({0U, 0U, 0U})) {
+      pending_migrations_.reset();
+      return false;
+    }
+  }
+  pending_migrations_.clear();
+  prepared_budget_ = max_peers;
+  prepared_mode_ = PreparedMode::kArmed;
+  return true;
+}
+
+bool QuiesceGuard::prepared_context_valid() const noexcept {
+  return acquired_ && locked_ && guard_generation_ != 0U && owner_pid_ > 0 && owner_tid_ > 0 &&
+         owner_pid_ == raw_sys::sys_getpid() && owner_tid_ == raw_sys::sys_gettid();
+}
+
+bool QuiesceGuard::prepared_peer_valid(
+    const quiesce_detail::PausedPeerIdentity& peer) const noexcept {
+  if (!prepared_context_valid() || !paused_ || peer.guard_generation != guard_generation_ ||
+      peer.process_id != owner_pid_ || peer.guard_tid != owner_tid_ || peer.epoch != epoch_ ||
+      peer.tid <= 0 || peer.native_context == nullptr)
+    return false;
+  const auto& st = quiesce_detail::state();
+  const auto* records = st.active_paused.load(std::memory_order_acquire);
+  const uint32_t count = st.paused_count.load(std::memory_order_acquire);
+  const uint32_t capacity = st.active_paused_cap.load(std::memory_order_acquire);
+  if (records == nullptr || count > capacity || peer.peer_index >= count ||
+      st.active_epoch.load(std::memory_order_acquire) != epoch_ ||
+      st.paused_overflow.load(std::memory_order_acquire) != 0U)
+    return false;
+  const auto& record = records[peer.peer_index];
+  return record.epoch.load(std::memory_order_acquire) == peer.epoch &&
+         record.tid.load(std::memory_order_relaxed) == peer.tid &&
+         record.pc.load(std::memory_order_relaxed) == peer.source_pc &&
+         record.sp.load(std::memory_order_relaxed) == peer.source_sp &&
+         record.uctx.load(std::memory_order_relaxed) == peer.native_context &&
+         record.arch_flags.load(std::memory_order_relaxed) == peer.arch_flags &&
+         quiesce_detail::context_pc(peer.native_context) == peer.source_pc &&
+         quiesce_detail::context_sp(peer.native_context) == peer.source_sp &&
+         quiesce_detail::context_arch_flags(peer.native_context) == peer.arch_flags;
+}
+
+namespace {
+bool prepared_destination_valid(uintptr_t destination, uint32_t flags) noexcept {
+  if (destination == 0U) return false;
+#if defined(__aarch64__)
+  return (destination & 3U) == 0U && (flags & ~quiesce_detail::kRelocClearBtype) == 0U;
+#elif defined(__arm__)
+  return (flags & ~quiesce_detail::kRelocClearIt) == 0U &&
+         ((destination & 1U) != 0U || (destination & 3U) == 0U);
+#else
+  return flags == 0U;
+#endif
+}
+}  // namespace
+
+void QuiesceGuard::for_each_prepared_peer_erased(
+    void (*emit)(const quiesce_detail::PausedPeerIdentity&, void*) noexcept,
+    void* context) const noexcept {
+  if (emit == nullptr || !prepared_context_valid() || !paused_ ||
+      (prepared_mode_ != PreparedMode::kPreparing && prepared_mode_ != PreparedMode::kSealed))
+    return;
+  const auto& st = quiesce_detail::state();
+  const auto* records = st.active_paused.load(std::memory_order_acquire);
+  const uint32_t count = st.paused_count.load(std::memory_order_acquire);
+  const uint32_t capacity = st.active_paused_cap.load(std::memory_order_acquire);
+  if (records == nullptr || count > capacity) return;
+  for (uint32_t index = 0U; index != count; ++index) {
+    const auto& record = records[index];
+    quiesce_detail::PausedPeerIdentity peer{};
+    peer.guard_generation = guard_generation_;
+    peer.process_id = owner_pid_;
+    peer.guard_tid = owner_tid_;
+    peer.epoch = epoch_;
+    peer.peer_index = index;
+    peer.tid = record.tid.load(std::memory_order_relaxed);
+    peer.source_pc = record.pc.load(std::memory_order_relaxed);
+    peer.source_sp = record.sp.load(std::memory_order_relaxed);
+    peer.native_context = record.uctx.load(std::memory_order_relaxed);
+    peer.arch_flags = record.arch_flags.load(std::memory_order_relaxed);
+    if (prepared_peer_valid(peer)) emit(peer, context);
+  }
+}
+
+quiesce_detail::BindPeerResult QuiesceGuard::try_bind_prepared_peer(
+    const quiesce_detail::PausedPeerIdentity& peer, uintptr_t expected_previous_destination,
+    uintptr_t destination, uint32_t flags, quiesce_detail::PreparedPeerBinding* output) noexcept {
+  using Result = quiesce_detail::BindPeerResult;
+  if (prepared_mode_ != PreparedMode::kPreparing) return Result::kAlreadySealedOrCommitted;
+  if (!prepared_peer_valid(peer)) return Result::kStaleIdentity;
+  if (output == nullptr || !prepared_destination_valid(destination, flags))
+    return Result::kInvalidDestination;
+#if defined(__arm__)
+  if (((peer.arch_flags & (1ULL << 5U)) != 0U) != ((destination & 1U) != 0U))
+    return Result::kInvalidDestination;
+#endif
+  auto& st = quiesce_detail::state();
+  const auto* records = st.active_paused.load(std::memory_order_acquire);
+  if (records[peer.peer_index].redirect_pc.load(std::memory_order_acquire) != 0U)
+    return Result::kAlreadySealedOrCommitted;
+  quiesce_detail::PendingMigration* selected = nullptr;
+  for (size_t i = 0U; i != pending_migrations_.count; ++i) {
+    auto& pending = pending_migrations_.items[i];
+    if (pending.peer_index != peer.peer_index) continue;
+    if (selected != nullptr) return Result::kNotStaged;
+    selected = &pending;
+  }
+  if (selected == nullptr) return Result::kNotStaged;
+  auto& pending = *selected;
+  if (pending.binding_generation == 0U) {
+    if (pending.dst_pc != expected_previous_destination) return Result::kDestinationConflict;
+    if (next_binding_generation_ == UINT64_MAX) return Result::kCapacity;
+    pending.prepared_peer = peer;
+    pending.previous_destination = pending.dst_pc;
+    pending.previous_flags = pending.flags;
+    pending.binding_generation = ++next_binding_generation_;
+    pending.dst_pc = destination;
+    pending.flags = flags;
+  } else if (pending.previous_destination != expected_previous_destination ||
+             pending.dst_pc != destination || pending.flags != flags) {
+    return Result::kDestinationConflict;
+  }
+  output->peer = pending.prepared_peer;
+  output->binding_generation = pending.binding_generation;
+  output->previous_destination = pending.previous_destination;
+  output->prepared_destination = pending.dst_pc;
+  output->flags = pending.flags;
+  output->previous_flags = pending.previous_flags;
+  return Result::kReady;
+}
+
+bool QuiesceGuard::seal_prepared_batch(size_t expected_count) noexcept {
+  if (!prepared_context_valid() ||
+      (prepared_mode_ != PreparedMode::kPreparing && prepared_mode_ != PreparedMode::kSealed) ||
+      pending_migrations_.count != expected_count || expected_count > prepared_budget_)
+    return false;
+  for (size_t i = 0U; i != pending_migrations_.count; ++i) {
+    const auto& pending = pending_migrations_.items[i];
+    if (pending.binding_generation == 0U || !prepared_peer_valid(pending.prepared_peer) ||
+        pending.prepared_peer.peer_index != pending.peer_index ||
+        !prepared_destination_valid(pending.dst_pc, pending.flags))
+      return false;
+  }
+  prepared_mode_ = PreparedMode::kSealed;
+  return true;
+}
+
+bool QuiesceGuard::cancel_prepared_batch_before_commit() noexcept {
+  if (!prepared_context_valid()) return false;
+  if (prepared_mode_ == PreparedMode::kCancelled) return true;
+  if (prepared_mode_ != PreparedMode::kPreparing && prepared_mode_ != PreparedMode::kSealed &&
+      prepared_mode_ != PreparedMode::kBlocked)
+    return false;
+  const auto& st = quiesce_detail::state();
+  const auto* records = st.active_paused.load(std::memory_order_acquire);
+  const uint32_t capacity = st.active_paused_cap.load(std::memory_order_acquire);
+  for (size_t i = 0U; i != pending_migrations_.count; ++i) {
+    const auto index = pending_migrations_.items[i].peer_index;
+    if (records == nullptr || index >= capacity ||
+        records[index].redirect_pc.load(std::memory_order_acquire) != 0U)
+      return false;
+  }
+  // Terminal for this acquisition. Never restore an executable raw-PC fallback.
+  prepared_mode_ = PreparedMode::kCancelled;
+  return true;
+}
+
+bool QuiesceGuard::begin_prepared_commit() noexcept {
+  if (prepared_mode_ == PreparedMode::kLegacy) return true;
+  if (!prepared_context_valid()) return false;
+  if (prepared_mode_ == PreparedMode::kPreparing) {
+    prepared_mode_ = PreparedMode::kBlocked;
+    return false;
+  }
+  if (prepared_mode_ != PreparedMode::kSealed && prepared_mode_ != PreparedMode::kCommitted)
+    return false;
+  // Every full/range commit attempt closes the writer, including an empty range.
+  prepared_mode_ = PreparedMode::kCommitted;
+  return true;
+}
+
 size_t QuiesceGuard::commit_migrations() noexcept {
+  if (!begin_prepared_commit()) return 0U;
   if (!acquired_ || !paused_ || migrations_committed_ || pending_migrations_.count == 0U) {
     return 0U;
   }
@@ -763,6 +1099,9 @@ size_t QuiesceGuard::commit_migrations() noexcept {
   for (size_t i = 0U; i != pending_migrations_.count; ++i) {
     const quiesce_detail::PendingMigration& m = pending_migrations_.items[i];
     if (m.peer_index < cap && m.dst_pc != 0U) {
+      if (prepared_mode_ != PreparedMode::kLegacy &&
+          arr[m.peer_index].redirect_pc.load(std::memory_order_acquire) != 0U)
+        continue;
       arr[m.peer_index].redirect_flags.store(m.flags, std::memory_order_relaxed);
       arr[m.peer_index].redirect_pc.store(m.dst_pc, std::memory_order_release);
       ++applied;
@@ -776,6 +1115,7 @@ size_t QuiesceGuard::commit_migrations() noexcept {
 }
 
 size_t QuiesceGuard::commit_migrations_for_range(uintptr_t start, uintptr_t end) noexcept {
+  if (!begin_prepared_commit()) return 0U;
   if (!acquired_ || !paused_ || start >= end || pending_migrations_.count == 0U) {
     return 0U;
   }
@@ -788,7 +1128,10 @@ size_t QuiesceGuard::commit_migrations_for_range(uintptr_t start, uintptr_t end)
     const quiesce_detail::PendingMigration& m = pending_migrations_.items[i];
     if (m.peer_index >= cap || m.dst_pc == 0U) continue;
     if (arr[m.peer_index].redirect_pc.load(std::memory_order_relaxed) != 0U) continue;
-    const uintptr_t ppc = arr[m.peer_index].pc.load(std::memory_order_relaxed) & ~uintptr_t{1};
+    uintptr_t ppc = arr[m.peer_index].pc.load(std::memory_order_relaxed);
+#if defined(__arm__)
+    ppc &= ~uintptr_t{1};
+#endif
     if (ppc >= start && ppc < end) {
       arr[m.peer_index].redirect_flags.store(m.flags, std::memory_order_relaxed);
       arr[m.peer_index].redirect_pc.store(m.dst_pc, std::memory_order_release);
@@ -799,6 +1142,30 @@ size_t QuiesceGuard::commit_migrations_for_range(uintptr_t start, uintptr_t end)
     st.total_pc_migrations.fetch_add(static_cast<uint64_t>(applied), std::memory_order_relaxed);
   }
   return applied;
+}
+
+size_t QuiesceGuard::count_staged_migrations_for_range(uintptr_t start,
+                                                       uintptr_t end) const noexcept {
+  if (!acquired_ || !paused_ || start >= end || pending_migrations_.count == 0U ||
+      prepared_mode_ == PreparedMode::kCancelled || prepared_mode_ == PreparedMode::kBlocked) {
+    return 0U;
+  }
+  const quiesce_detail::QuiesceState& st = quiesce_detail::state();
+  const quiesce_detail::PausedPeerFrame* arr = st.active_paused.load(std::memory_order_acquire);
+  const uint32_t cap = st.active_paused_cap.load(std::memory_order_acquire);
+  if (arr == nullptr) return 0U;
+  size_t count = 0U;
+  for (size_t i = 0U; i != pending_migrations_.count; ++i) {
+    const quiesce_detail::PendingMigration& m = pending_migrations_.items[i];
+    if (m.peer_index >= cap || m.dst_pc == 0U) continue;
+    if (arr[m.peer_index].redirect_pc.load(std::memory_order_relaxed) != 0U) continue;
+    uintptr_t ppc = arr[m.peer_index].pc.load(std::memory_order_relaxed);
+#if defined(__arm__)
+    ppc &= ~uintptr_t{1};
+#endif
+    if (ppc >= start && ppc < end) ++count;
+  }
+  return count;
 }
 
 void QuiesceGuard::for_each_paused_peer_erased(void (*emit)(pid_t, uintptr_t, uintptr_t, uintptr_t,
@@ -844,7 +1211,10 @@ bool QuiesceGuard::frozen_stacks_hit_ret_guard(const quiesce_detail::QuiesceStat
   const size_t ps = raw_sys::page_size();
   auto hits_ret = [&](uintptr_t raw_val) noexcept -> bool {
     if (raw_val == 0U) return false;
-    const uintptr_t code_pc = strip_pac_insn_ptr(raw_val) & ~uintptr_t{1};
+    uintptr_t code_pc = strip_pac_insn_ptr(raw_val);
+#if defined(__arm__)
+    code_pc &= ~uintptr_t{1};
+#endif
     for (size_t i = 0; i != range_count; ++i) {
       if (ranges[i].ret_start < ranges[i].ret_end && code_pc >= ranges[i].ret_start &&
           code_pc < ranges[i].ret_end) {
@@ -859,7 +1229,7 @@ bool QuiesceGuard::frozen_stacks_hit_ret_guard(const quiesce_detail::QuiesceStat
     if (arr[p].on_altstack.load(std::memory_order_relaxed) != 0U) return true;
     const uintptr_t sp = arr[p].sp.load(std::memory_order_relaxed);
     if (hits_ret(arr[p].lr.load(std::memory_order_relaxed))) return true;
-    if (sp == 0U) continue;
+    if (sp == 0U) return true;
     bounds_detail::ParsedVma vma;
     raw_sys::raw_zero_bytes(&vma, sizeof(vma));
     const uintptr_t aligned_sp = sp & ~(sizeof(uintptr_t) - 1U);
@@ -879,8 +1249,9 @@ bool QuiesceGuard::frozen_stacks_hit_ret_guard(const quiesce_detail::QuiesceStat
       if (!quiesce_detail::is_verified_android_primary_stack_vma(vma.path)) return true;
 #endif
     }
-    if (vma.end < scan_end) {
-      scan_end = vma.end;
+    const uintptr_t vma_hi = raw_sys::clamp_stack_vma_end(vma.begin, vma.end, aligned_sp);
+    if (vma_hi < scan_end) {
+      scan_end = vma_hi;
     }
     raw_sys::ScopedMteTagCheckOverride mte_tco;
     uintptr_t cur = aligned_sp;
@@ -917,11 +1288,24 @@ bool QuiesceGuard::evaluate_pc_conflicts_and_stage(const quiesce_detail::Quiesce
   const quiesce_detail::PausedPeerFrame* arr = st.active_paused.load(std::memory_order_acquire);
   const uint32_t cap = st.active_paused_cap.load(std::memory_order_acquire);
   if (arr == nullptr || total > cap) return false;
+  bool any_pc_range = false;
+  for (size_t r = 0U; r != range_count; ++r) {
+    if (ranges[r].start < ranges[r].end) {
+      any_pc_range = true;
+      break;
+    }
+  }
 
   for (uint32_t p = 0U; p != total; ++p) {
     if (arr[p].epoch.load(std::memory_order_acquire) != epoch_) continue;
     const uintptr_t pc = arr[p].pc.load(std::memory_order_relaxed);
-    if (pc == 0U) continue;
+    if (pc == 0U) {
+      if (any_pc_range) {
+        pending_migrations_.clear();
+        return false;
+      }
+      continue;
+    }
     for (size_t r = 0U; r != range_count; ++r) {
       const quiesce_detail::GuardRange& gr = ranges[r];
       if (gr.start >= gr.end || pc < gr.start || pc >= gr.end) continue;
@@ -949,7 +1333,10 @@ bool QuiesceGuard::evaluate_pc_conflicts_and_stage(const quiesce_detail::Quiesce
             return false;
           }
 #endif
-          if (!pending_migrations_.push({p, gr.relocs[k].dst_pc, gr.relocs[k].flags})) {
+          if ((prepared_mode_ != PreparedMode::kLegacy &&
+               (pending_migrations_.count >= prepared_budget_ ||
+                pending_migrations_.count >= pending_migrations_.capacity)) ||
+              !pending_migrations_.push({p, gr.relocs[k].dst_pc, gr.relocs[k].flags})) {
             pending_migrations_.clear();
             return false;
           }
@@ -983,6 +1370,7 @@ void QuiesceGuard::release_external_peers() noexcept {
 }
 
 bool QuiesceGuard::acquire_impl(const quiesce_detail::GuardRange* ranges, size_t range_count) {
+  signal_context_unverified_ = false;
   if (acquired_) return false;
   // Pre-install fault probe handlers and MTE detection before pausing any peer threads so code
   // inside QuiesceGuard never enters libc sigaction / Android ART libsigchain.
@@ -995,11 +1383,26 @@ bool QuiesceGuard::acquire_impl(const quiesce_detail::GuardRange* ranges, size_t
   quiesce_detail::QuiesceState& st = quiesce_detail::state();
   st.mutex.lock();
   locked_ = true;
+  // Finish an owned temporary disposition before another epoch can send.
+  if (st.ignore_installed_for_restore) {
+    if (st.in_handler.load(std::memory_order_acquire) == 0U)
+      quiesce_detail::uninstall_quiesce_signal_locked(st);
+    if (st.ignore_installed_for_restore) {
+      release();
+      return false;
+    }
+  }
 
   const pid_t pid = raw_sys::sys_getpid();
   const uid_t uid = raw_sys::sys_getuid();
   const pid_t self_tid = raw_sys::sys_gettid();
   owner_pid_ = pid;
+  owner_tid_ = self_tid;
+  guard_generation_ = st.management_generation == UINT64_MAX ? 0U : ++st.management_generation;
+  if (prepared_mode_ != PreparedMode::kLegacy && guard_generation_ == 0U) {
+    release();
+    return false;
+  }
 
   quiesce_detail::PeerTidBuffer initial_peers;
   size_t initial_count = 0;
@@ -1015,6 +1418,7 @@ bool QuiesceGuard::acquire_impl(const quiesce_detail::GuardRange* ranges, size_t
       quiesce_detail::release_dynamic_paused_locked(st);
     }
     acquired_ = true;
+    if (prepared_mode_ == PreparedMode::kArmed) prepared_mode_ = PreparedMode::kPreparing;
     paused_ = false;
     all_entered_ = true;
     return true;
@@ -1077,7 +1481,19 @@ bool QuiesceGuard::acquire_impl(const quiesce_detail::GuardRange* ranges, size_t
       raw_sys::raw_zero_bytes(&prev_sa, sizeof(prev_sa));
       if (sigaction(cand, &sa, &prev_sa) != 0) continue;
       if ((prev_sa.sa_flags & SA_SIGINFO) == 0 && prev_sa.sa_handler == SIG_DFL) {
-#if defined(__linux__) && defined(__arm__) && defined(__ANDROID__)
+        st.old_action = prev_sa;
+        st.installed_sig = cand;
+        st.ignore_installed_for_restore = false;
+        sig_ = cand;
+#if defined(__linux__) && defined(__ANDROID__) && defined(__i386__)
+        if (!quiesce_detail::kernel_handler_matches(
+                cand, reinterpret_cast<uintptr_t>(&quiesce_detail::quiesce_handler))) {
+          signal_context_unverified_ = true;
+          release();
+          return false;
+        }
+#endif
+#if defined(__linux__) && defined(__ANDROID__) && (defined(__arm__) || defined(__i386__))
         // 32-bit Android sigset_t is only 32 bits; widen the kernel rt_sigaction mask to all
         // 64 signals so RT signals 33..64 cannot interrupt paused peers inside quiesce_handler.
         uint64_t full_mask = ~uint64_t{0ULL};
@@ -1090,14 +1506,29 @@ bool QuiesceGuard::acquire_impl(const quiesce_detail::GuardRange* ranges, size_t
 #ifdef SIGSYS
         full_mask &= ~(uint64_t{1} << (SIGSYS - 1));
 #endif
-        (void)raw_sys::sys_arm32_widen_sigaction_mask64(cand, full_mask);
+        if (!raw_sys::sys_arm32_widen_sigaction_mask64(cand, full_mask)) {
+          // Never publish a handler that leaves high RT signals able to enter a paused peer.
+          quiesce_detail::uninstall_quiesce_signal_locked(st);
+          if (st.installed_sig > 0) {
+            release();
+            return false;
+          }
+          sig_ = -1;
+          continue;
+        }
 #endif
-        st.old_action = prev_sa;
         std::atomic_thread_fence(std::memory_order_release);
         sig = cand;
         break;
       }
-      (void)sigaction(cand, &prev_sa, nullptr);
+      if (sigaction(cand, &prev_sa, nullptr) != 0) {
+        st.old_action = prev_sa;
+        st.installed_sig = cand;
+        st.ignore_installed_for_restore = false;
+        sig_ = cand;
+        release();
+        return false;
+      }
     }
     if (sig <= 0) {
       release();
@@ -1106,6 +1537,16 @@ bool QuiesceGuard::acquire_impl(const quiesce_detail::GuardRange* ranges, size_t
     st.installed_sig = sig;
   }
   sig_ = sig;
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+  // A readable callback context is insufficient: redirecting a delayed copy
+  // cannot change the peer's real signal-return PC. Do not send under a proxy.
+  if (!quiesce_detail::kernel_handler_matches(
+          sig, reinterpret_cast<uintptr_t>(&quiesce_detail::quiesce_handler))) {
+    signal_context_unverified_ = true;
+    release();
+    return false;
+  }
+#endif
   if (ranges != nullptr) {
     for (size_t i = 0; i != range_count; ++i) {
       if (ranges[i].ret_start < ranges[i].ret_end) {
@@ -1459,6 +1900,7 @@ bool QuiesceGuard::acquire_impl(const quiesce_detail::GuardRange* ranges, size_t
             ext_resume_ = quiescer.resume_blocked_peers;
             ext_user_data_ = quiescer.user_data;
 
+            // Re-check /proc/self/task once in case a thread spawned before external pause settled.
             size_t verify_count = 0U;
             bool spawned_during_pause = false;
             if (!quiesce_detail::list_peer_tids(self_tid, &peers, &verify_count)) {
@@ -1494,19 +1936,38 @@ bool QuiesceGuard::acquire_impl(const quiesce_detail::GuardRange* ranges, size_t
             }
             bool handler_race = false;
             if (dispatch_ok) {
-              const uintptr_t handler_entry = strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(
-                                                  &quiesce_detail::quiesce_handler)) &
-                                              ~uintptr_t{1};
+              uintptr_t handler_entry =
+                  strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(&quiesce_detail::quiesce_handler));
+#if defined(__arm__)
+              handler_entry &= ~uintptr_t{1};
+#endif
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+              const uintptr_t handler_end =
+                  reinterpret_cast<uintptr_t>(&quiesce_detail::yukiihook_quiesce_signal_entry_end);
+              const uintptr_t restorer_entry = quiesce_detail::query_kernel_sa_restorer(sig_);
+              const bool asm_active_mismatch =
+                  __atomic_load_n(&quiesce_detail::yukiihook_quiesce_asm_active,
+                                  __ATOMIC_ACQUIRE) != expected;
+#else
+              const uintptr_t handler_end = handler_entry != 0U ? (handler_entry + 128U) : 0U;
+              constexpr uintptr_t restorer_entry = 0U;
+              constexpr bool asm_active_mismatch = false;
+#endif
               handler_race =
+                  asm_active_mismatch ||
                   st.in_handler.load(std::memory_order_acquire) != expected ||
                   st.entered[eslot].load(std::memory_order_acquire) != expected ||
                   (quiesce_detail::quiesce_handler_entries() - handler_entries_before) != expected;
               if (!handler_race && handler_entry != 0U) {
                 for (size_t i = 0U; i != ext_count; ++i) {
                   if ((ext_frames[i].flags & YUKIIHOOK_C_PAUSED_PEER_FLAG_EXITED) != 0U) continue;
-                  const uintptr_t peer_code_pc =
-                      strip_pac_insn_ptr(ext_frames[i].pc) & ~uintptr_t{1};
-                  if (peer_code_pc >= handler_entry && peer_code_pc < handler_entry + 128U) {
+                  uintptr_t peer_code_pc = strip_pac_insn_ptr(ext_frames[i].pc);
+#if defined(__arm__)
+                  peer_code_pc &= ~uintptr_t{1};
+#endif
+                  if ((peer_code_pc >= handler_entry && peer_code_pc < handler_end) ||
+                      (restorer_entry != 0U && peer_code_pc >= restorer_entry &&
+                       peer_code_pc < restorer_entry + 32U)) {
                     handler_race = true;
                     break;
                   }
@@ -1618,6 +2079,7 @@ bool QuiesceGuard::acquire_impl(const quiesce_detail::GuardRange* ranges, size_t
     const bool pc_ok = !ret_busy && evaluate_pc_conflicts_and_stage(st, ranges, range_count);
     if (pc_ok) {
       acquired_ = true;
+      if (prepared_mode_ == PreparedMode::kArmed) prepared_mode_ = PreparedMode::kPreparing;
       paused_ = true;
       all_entered_ = true;
       return true;
@@ -1643,6 +2105,18 @@ bool QuiesceGuard::acquire_impl(const quiesce_detail::GuardRange* ranges, size_t
 }
 
 void QuiesceGuard::release() {
+  // A fork child must not consume or unlock its parent's live guard state.
+  if (owner_pid_ > 0 && owner_pid_ != raw_sys::sys_getpid()) {
+    release_external_peers();
+    pending_migrations_.reset();
+    locked_ = acquired_ = paused_ = all_entered_ = migrations_committed_ = false;
+    sig_ = -1;
+    epoch_ = 0U;
+    prepared_mode_ = PreparedMode::kLegacy;
+    prepared_budget_ = guard_generation_ = next_binding_generation_ = 0U;
+    owner_pid_ = owner_tid_ = 0;
+    return;
+  }
   bool settled = true;
   if (paused_) {
     settled = resume_peers(epoch_, all_entered_, true);
@@ -1661,10 +2135,12 @@ void QuiesceGuard::release() {
   release_external_peers();
   pending_migrations_.reset();
   migrations_committed_ = false;
+  prepared_mode_ = PreparedMode::kLegacy;
+  prepared_budget_ = guard_generation_ = next_binding_generation_ = 0U;
+  owner_pid_ = owner_tid_ = 0;
   acquired_ = false;
   all_entered_ = false;
   sig_ = -1;
-  owner_pid_ = 0;
   epoch_ = 0U;
   if (locked_) {
     quiesce_detail::QuiesceState& st = quiesce_detail::state();
@@ -1715,6 +2191,9 @@ void sanitize_quiesce_after_fork_child() noexcept {
   st.mutex.reset_after_fork();
   st.phase.store(0U, std::memory_order_release);
   st.in_handler.store(0U, std::memory_order_release);
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+  __atomic_store_n(&quiesce_detail::yukiihook_quiesce_asm_active, 0U, __ATOMIC_RELEASE);
+#endif
   st.paused_count.store(0U, std::memory_order_release);
   st.paused_overflow.store(0U, std::memory_order_release);
   quiesce_detail::g_quiesce_handler_entries.store(0ULL, std::memory_order_relaxed);

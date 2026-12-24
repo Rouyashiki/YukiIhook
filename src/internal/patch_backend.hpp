@@ -151,6 +151,23 @@ void register_public_userspace_patch_fn(yukiihook_c_patch_checked_fn fn) noexcep
 #endif
 }
 
+enum class PcMigrationStatus : uint8_t { kUnknown, kNone, kCommitted };
+
+struct PatchMigrationObservation {
+  PcMigrationStatus status = PcMigrationStatus::kUnknown;
+  bool signal_context_unverified = false;
+  size_t committed = 0U;
+};
+
+// The optional observation describes only this invocation's local guard after
+// an applied patch. It does not certify a custom backend's private migrations.
+// An outer batch guard or bypassed guard leaves it unknown. A rejected or
+// indeterminate result also leaves it unknown, even when the count is zero.
+// signal_context_unverified identifies a refusal before signaling because the
+// installed kernel action could not certify direct native-context delivery.
+// cmodx_safe_word is only an architecture-specific hint. Intel has no decoded
+// first-instruction evidence even for 2-byte EB/UD2. Intel requires quiescence or
+// an explicit backend capability instead of trusting this hint.
 [[nodiscard]] uint8_t patch_bytes_checked(
     const yukiihook_c_patch_backend& backend, uintptr_t addr, const void* expected,
     const void* replacement, size_t len, bool single_word_atomic, uintptr_t guard_start,
@@ -158,13 +175,16 @@ void register_public_userspace_patch_fn(yukiihook_c_patch_checked_fn fn) noexcep
     uintptr_t ret_guard_end = 0U, const quiesce_detail::PcRelocEntry* relocs = nullptr,
     size_t reloc_count = 0U, const InstructionSyncPlan* tango_sync_plan = nullptr,
     SyncOperation tango_sync_op = SyncOperation::Publish, bool* sync_confirmed_out = nullptr,
-    bool cmodx_safe_word = false, std::atomic<bool>* publish_on_commit = nullptr) noexcept;
+    bool cmodx_safe_word = false, std::atomic<bool>* publish_on_commit = nullptr,
+    PatchMigrationObservation* migration_out = nullptr) noexcept;
 
+// The same Intel restriction applies when restoring bytes through discard_cow.
 [[nodiscard]] bool discard_cow_checked(const yukiihook_c_patch_backend& backend, uintptr_t addr,
                                        const void* patched, const void* saved, size_t len,
                                        bool* indeterminate_out, uintptr_t guard_start = 0U,
                                        uintptr_t guard_end = 0U, bool single_word_atomic = false,
-                                       bool cmodx_safe_word = false) noexcept;
+                                       bool cmodx_safe_word = false, uintptr_t ret_guard_start = 0U,
+                                       uintptr_t ret_guard_end = 0U) noexcept;
 
 [[nodiscard]] bool read_executable_bytes(uintptr_t addr, void* dst, size_t len) noexcept;
 

@@ -66,6 +66,14 @@ TrapRegistry& registry() noexcept {
   return instance;
 }
 
+[[nodiscard]] uintptr_t normalize_trap_pc(uintptr_t pc) noexcept {
+#if defined(__arm__)
+  return pc & ~uintptr_t{1};
+#else
+  return pc;
+#endif
+}
+
 [[nodiscard]] size_t hash_pc(uintptr_t pc) noexcept {
   uint64_t x = static_cast<uint64_t>(pc);
   x ^= x >> 33U;
@@ -101,6 +109,8 @@ bool try_handle_trap_sigill(int sig, siginfo_t* info, void* raw_uctx) noexcept {
     fault_pc = static_cast<uintptr_t>(uc->uc_mcontext.arm_pc) & ~uintptr_t{1};
 #elif defined(__x86_64__) && defined(__linux__)
     fault_pc = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
+#elif defined(__i386__) && defined(__linux__)
+    fault_pc = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_EIP]);
 #endif
     if (fault_pc > 1U) {
       const pid_t self_tid = raw_sys::sys_gettid();
@@ -164,7 +174,14 @@ bool try_handle_trap_sigill(int sig, siginfo_t* info, void* raw_uctx) noexcept {
                 return true;
 #elif defined(__x86_64__) && defined(__linux__)
                 (void)clear_it_val;
+                (void)raw_sys::raw_flush_icache_range(1U, 2U);
                 uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(dst);
+                reg.in_handler.fetch_sub(1U, std::memory_order_release);
+                return true;
+#elif defined(__i386__) && defined(__linux__)
+                (void)clear_it_val;
+                (void)raw_sys::raw_flush_icache_range(1U, 2U);
+                uc->uc_mcontext.gregs[REG_EIP] = static_cast<greg_t>(dst);
                 reg.in_handler.fetch_sub(1U, std::memory_order_release);
                 return true;
 #endif
@@ -175,6 +192,10 @@ bool try_handle_trap_sigill(int sig, siginfo_t* info, void* raw_uctx) noexcept {
               while (retries != 0U) {
                 if (slot.grace_retries.compare_exchange_weak(retries, retries - 1U,
                                                              std::memory_order_relaxed)) {
+#if defined(__x86_64__) || defined(__i386__)
+                  // Resume restored code only after this executing core has serialized.
+                  (void)raw_sys::raw_flush_icache_range(1U, 2U);
+#endif
                   reg.in_handler.fetch_sub(1U, std::memory_order_release);
                   return true;
                 }
@@ -223,7 +244,7 @@ bool get_global_fallback() noexcept {
 bool register_trap(uintptr_t raw_pc, uintptr_t landing_target, bool clear_it_state,
                    uint64_t* out_gen) noexcept {
   if (out_gen != nullptr) *out_gen = 0ULL;
-  const uintptr_t key_pc = raw_pc & ~uintptr_t{1};
+  const uintptr_t key_pc = detail::normalize_trap_pc(raw_pc);
   if (key_pc <= 1U || landing_target == 0U) return false;
 
   detail::TrapRegistry& reg = detail::registry();
@@ -243,7 +264,8 @@ bool register_trap(uintptr_t raw_pc, uintptr_t landing_target, bool clear_it_sta
 
   auto write_slot_seqlock = [&](detail::TrapSlot* s, uintptr_t pc, uintptr_t dst, uint64_t gen,
                                 uint32_t clear_it_val) noexcept {
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
     constexpr uint64_t kSyncMask = (uint64_t{1} << (SIGSEGV - 1)) | (uint64_t{1} << (SIGBUS - 1)) |
                                    (uint64_t{1} << (SIGILL - 1)) | (uint64_t{1} << (SIGFPE - 1)) |
                                    (uint64_t{1} << (SIGTRAP - 1)) | (uint64_t{1} << (SIGABRT - 1));
@@ -268,7 +290,8 @@ bool register_trap(uintptr_t raw_pc, uintptr_t landing_target, bool clear_it_sta
     s->landing_target.store(dst, std::memory_order_relaxed);
     s->seq.store(cur_seq + 2U, std::memory_order_release);
     reg.writer_tid.store(0, std::memory_order_release);
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
     if (masked) {
       (void)raw_sys::raw_call6(__NR_rt_sigprocmask, 2U /* SIG_SETMASK */,
                                reinterpret_cast<uintptr_t>(&prev_mask), 0U, sizeof(prev_mask));
@@ -350,7 +373,7 @@ bool register_trap(uintptr_t raw_pc, uintptr_t landing_target, bool clear_it_sta
 }
 
 bool redirect_trap(uintptr_t raw_pc, uintptr_t new_landing_target, uint64_t expected_gen) noexcept {
-  const uintptr_t key_pc = raw_pc & ~uintptr_t{1};
+  const uintptr_t key_pc = detail::normalize_trap_pc(raw_pc);
   if (key_pc <= 1U || new_landing_target == 0U) return false;
 
   detail::TrapRegistry& reg = detail::registry();
@@ -377,7 +400,7 @@ bool redirect_trap(uintptr_t raw_pc, uintptr_t new_landing_target, uint64_t expe
 }
 
 void commit_trap(uintptr_t raw_pc, uint64_t expected_gen) noexcept {
-  const uintptr_t key_pc = raw_pc & ~uintptr_t{1};
+  const uintptr_t key_pc = detail::normalize_trap_pc(raw_pc);
   if (key_pc <= 1U) return;
   detail::TrapRegistry& reg = detail::registry();
   arena::LockGuard<arena::InternalMutex> lock(reg.mutex);
@@ -404,7 +427,7 @@ void commit_trap(uintptr_t raw_pc, uint64_t expected_gen) noexcept {
 }
 
 void unregister_trap(uintptr_t raw_pc, uint64_t expected_gen, bool restore_prev_bypassed) noexcept {
-  const uintptr_t key_pc = raw_pc & ~uintptr_t{1};
+  const uintptr_t key_pc = detail::normalize_trap_pc(raw_pc);
   if (key_pc <= 1U) return;
 
   detail::TrapRegistry& reg = detail::registry();
@@ -429,7 +452,8 @@ void unregister_trap(uintptr_t raw_pc, uint64_t expected_gen, bool restore_prev_
           slot.prev_bypassed_target = 0U;
           slot.prev_bypassed_gen = 0ULL;
           slot.prev_bypassed_clear_it = 0U;
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
           constexpr uint64_t kSyncMaskRestore =
               (uint64_t{1} << (SIGSEGV - 1)) | (uint64_t{1} << (SIGBUS - 1)) |
               (uint64_t{1} << (SIGILL - 1)) | (uint64_t{1} << (SIGFPE - 1)) |
@@ -455,7 +479,8 @@ void unregister_trap(uintptr_t raw_pc, uint64_t expected_gen, bool restore_prev_
           slot.landing_target.store(prev_target, std::memory_order_relaxed);
           slot.seq.store(cur_seq + 2U, std::memory_order_release);
           reg.writer_tid.store(0, std::memory_order_release);
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
           if (masked_r) {
             (void)raw_sys::raw_call6(__NR_rt_sigprocmask, 2U /* SIG_SETMASK */,
                                      reinterpret_cast<uintptr_t>(&prev_mask_r), 0U,
@@ -473,7 +498,8 @@ void unregister_trap(uintptr_t raw_pc, uint64_t expected_gen, bool restore_prev_
         slot.prev_bypassed_gen = 0ULL;
         slot.prev_bypassed_clear_it = 0U;
         const uint64_t now = raw_sys::sys_clock_monotonic_ns();
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
         constexpr uint64_t kSyncMask =
             (uint64_t{1} << (SIGSEGV - 1)) | (uint64_t{1} << (SIGBUS - 1)) |
             (uint64_t{1} << (SIGILL - 1)) | (uint64_t{1} << (SIGFPE - 1)) |
@@ -496,7 +522,8 @@ void unregister_trap(uintptr_t raw_pc, uint64_t expected_gen, bool restore_prev_
         const uintptr_t prev_dst = slot.landing_target.exchange(0U, std::memory_order_acq_rel);
         slot.seq.store(cur_seq + 2U, std::memory_order_release);
         reg.writer_tid.store(0, std::memory_order_release);
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
         if (masked) {
           (void)raw_sys::raw_call6(__NR_rt_sigprocmask, 2U /* SIG_SETMASK */,
                                    reinterpret_cast<uintptr_t>(&prev_mask), 0U, sizeof(prev_mask));
@@ -526,7 +553,7 @@ void unregister_trap(uintptr_t raw_pc, uint64_t expected_gen, bool restore_prev_
 }
 
 void mark_trap_bypassed(uintptr_t raw_pc, uint64_t expected_gen, bool bypassed) noexcept {
-  const uintptr_t key_pc = raw_pc & ~uintptr_t{1};
+  const uintptr_t key_pc = detail::normalize_trap_pc(raw_pc);
   if (key_pc <= 1U) return;
   detail::TrapRegistry& reg = detail::registry();
   arena::LockGuard<arena::InternalMutex> lock(reg.mutex);
@@ -609,6 +636,10 @@ void drain_trap_tombstones(bool immediate_if_quiesced, uint64_t grace_ns) noexce
     arena::free_obj(extra);
     extra = next;
   }
+}
+
+bool handlers_idle() noexcept {
+  return detail::registry().in_handler.load(std::memory_order_acquire) == 0U;
 }
 
 bool trap_idle() noexcept {

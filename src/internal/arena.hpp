@@ -120,7 +120,7 @@ void unlock_after_fork_parent() noexcept;
 void sanitize_after_fork_child() noexcept;
 
 void configure_arena_vma_naming(bool enable, const char* custom_name = nullptr) noexcept;
-void apply_arena_vma_naming(void* addr, size_t bytes) noexcept;
+void apply_arena_vma_naming(void* addr, size_t bytes, char (&mapping_name)[32]) noexcept;
 
 [[nodiscard]] void* alloc_bytes(size_t size) noexcept;
 void mark_bypassed_pinned(void* ptr) noexcept;

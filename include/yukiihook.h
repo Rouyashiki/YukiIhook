@@ -13,6 +13,10 @@
 #define YUKIIHOOK_VERSION_STRING "0.1.0"
 #define YUKIIHOOK_C_ABI_VERSION 1U
 
+#if defined(__iamcu__)
+#error "Intel MCU (-miamcu) is incompatible with the YukiIhook i386 System V ABI"
+#endif
+
 #if defined(__aarch64__) || defined(_M_ARM64)
 #define YUKIIHOOK_ARCH_ARM64 1
 #define YUKIIHOOK_ARCH_ARM32 0
@@ -24,7 +28,23 @@
 #define YUKIIHOOK_ARCH_ARM32 0
 #endif
 
-#define YUKIIHOOK_ARCH_SUPPORTED (YUKIIHOOK_ARCH_ARM64 || YUKIIHOOK_ARCH_ARM32)
+#if !YUKIIHOOK_ARCH_ARM64 && !YUKIIHOOK_ARCH_ARM32 && (defined(__x86_64__) || defined(_M_X64)) && \
+    !defined(__ILP32__)
+#define YUKIIHOOK_ARCH_X64 1
+#else
+#define YUKIIHOOK_ARCH_X64 0
+#endif
+
+#if !YUKIIHOOK_ARCH_ARM64 && !YUKIIHOOK_ARCH_ARM32 && !YUKIIHOOK_ARCH_X64 && \
+    (defined(__i386__) || defined(_M_IX86))
+#define YUKIIHOOK_ARCH_X86 1
+#else
+#define YUKIIHOOK_ARCH_X86 0
+#endif
+
+/* Availability of the native hook engine on the target CPU. */
+#define YUKIIHOOK_ARCH_SUPPORTED \
+  (YUKIIHOOK_ARCH_ARM64 || YUKIIHOOK_ARCH_ARM32 || YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86)
 
 #if defined(YUKIIHOOK_STATIC) && ((1 - YUKIIHOOK_STATIC - 1) != 0) && defined(__ELF__)
 #define YUKIIHOOK_API __attribute__((visibility("hidden")))
@@ -37,8 +57,14 @@
 #ifdef __cplusplus
 extern "C" {
 #define YUKIIHOOK_C_NOEXCEPT noexcept
+#if defined(__GNUC__) || defined(__clang__)
+#define YUKIIHOOK_C_HEADER_INLINE inline __attribute__((visibility("hidden")))
+#else
+#define YUKIIHOOK_C_HEADER_INLINE inline
+#endif
 #else
 #define YUKIIHOOK_C_NOEXCEPT
+#define YUKIIHOOK_C_HEADER_INLINE static inline
 #endif
 
 // NOLINTBEGIN(modernize-use-using, modernize-redundant-void-arg)
@@ -160,7 +186,16 @@ enum yukiihook_c_selected_path {
   YUKIIHOOK_C_PATH_A32_WHOLE_FUNC = 12,
   YUKIIHOOK_C_PATH_A64_TRAP = 13,
   YUKIIHOOK_C_PATH_A32_TRAP = 14,
-  YUKIIHOOK_C_PATH_A32_DEFLECTOR = 15
+  YUKIIHOOK_C_PATH_A32_DEFLECTOR = 15,
+  YUKIIHOOK_C_PATH_X64_NEAR = 16,
+  YUKIIHOOK_C_PATH_X64_NEAR_ISLAND = 17,
+  YUKIIHOOK_C_PATH_X64_ELF_GAP = 18,
+  YUKIIHOOK_C_PATH_X64_FAR_ABS = 19,
+  YUKIIHOOK_C_PATH_X64_WHOLE_FUNC = 20,
+  YUKIIHOOK_C_PATH_X64_TRAP = 21,
+  YUKIIHOOK_C_PATH_X86_NEAR = 22,
+  YUKIIHOOK_C_PATH_X86_WHOLE_FUNC = 23,
+  YUKIIHOOK_C_PATH_X86_TRAP = 24
 };
 
 enum yukiihook_c_reclaim_mode {
@@ -224,13 +259,20 @@ enum yukiihook_c_feature {
   YUKIIHOOK_C_FEATURE_FORK_SAFETY = 52,
   YUKIIHOOK_C_FEATURE_FOREIGN_STUB_COEXIST = 53,
   YUKIIHOOK_C_FEATURE_LINKER_API_BASELINE = 54,
-  YUKIIHOOK_C_FEATURE_IDLE_STORAGE = 55
+  YUKIIHOOK_C_FEATURE_IDLE_STORAGE = 55,
+  YUKIIHOOK_C_FEATURE_X64_ENGINE = 56,
+  YUKIIHOOK_C_FEATURE_X86_ENGINE = 57,
+  YUKIIHOOK_C_FEATURE_CET_IBT_SUPPORT = 58,
+  YUKIIHOOK_C_FEATURE_CET_SHSTK_SUPPORT = 59,
+  YUKIIHOOK_C_FEATURE_AVX_PRESERVATION = 60
 };
 
 enum yukiihook_c_arch {
   YUKIIHOOK_C_ARCH_UNKNOWN = 0,
   YUKIIHOOK_C_ARCH_ARM64 = 1,
-  YUKIIHOOK_C_ARCH_ARM32 = 2
+  YUKIIHOOK_C_ARCH_ARM32 = 2,
+  YUKIIHOOK_C_ARCH_X64 = 3,
+  YUKIIHOOK_C_ARCH_X86 = 4
 };
 
 enum yukiihook_c_symbol_hook_state {
@@ -356,6 +398,37 @@ typedef struct yukiihook_c_arm32_context {
   uint64_t d[32];
 } yukiihook_c_arm32_context;
 
+typedef struct yukiihook_c_x64_context {
+  uint64_t rax, rcx, rdx, rbx;
+  uint64_t rsp, rbp, rsi, rdi;
+  uint64_t r8, r9, r10, r11;
+  uint64_t r12, r13, r14, r15;
+  uint64_t rip, rflags;
+  uint32_t mxcsr;
+  uint16_t fpu_cw;
+  uint16_t reserved;
+  uint8_t st0[16];
+  uint8_t xmm[16][16];
+} yukiihook_c_x64_context;
+
+enum yukiihook_c_x86_fpu_ret_mode {
+  YUKIIHOOK_C_X86_FPU_RET_NONE = 0,
+  YUKIIHOOK_C_X86_FPU_RET_F32 = 1,
+  YUKIIHOOK_C_X86_FPU_RET_F64 = 2
+};
+
+typedef struct yukiihook_c_x86_context {
+  uint32_t eax, ecx, edx, ebx;
+  uint32_t esp, ebp, esi, edi;
+  uint32_t eip, eflags;
+  uint32_t mxcsr;
+  uint16_t fpu_cw;
+  uint16_t fpu_ret_mode;
+  uint64_t reserved;
+  uint8_t st0[16];
+  uint8_t xmm[8][16];
+} yukiihook_c_x86_context;
+
 typedef struct yukiihook_c_register_context {
   uint32_t struct_size;
   uint32_t arch;
@@ -363,6 +436,8 @@ typedef struct yukiihook_c_register_context {
   union {
     yukiihook_c_arm64_context arm64;
     yukiihook_c_arm32_context arm32;
+    yukiihook_c_x64_context x64;
+    yukiihook_c_x86_context x86;
   } regs;
 } yukiihook_c_register_context;
 
@@ -392,15 +467,42 @@ typedef struct yukiihook_c_symbol_hook_status {
   void* original;
 } yukiihook_c_symbol_hook_status;
 
+/* Optional Intel exception-unwinder integration for a module with a hidden
+ * static unwinder. All four functions must belong to the same loaded image.
+ * Register before publishing hooks; a successful registration pins that image
+ * for the lifetime of the SDK instance. Its own unwinder shares the SDK image's
+ * lifetime without a self-reference. No unregister operation is provided. */
+/* These platform ABI tags must match <unwind.h>. */
+struct _Unwind_Context; /* NOLINT(bugprone-reserved-identifier) */
+#if defined(__arm__) && \
+    !(defined(__USING_SJLJ_EXCEPTIONS__) || defined(__ARM_DWARF_EH__) || defined(__SEH__))
+struct _Unwind_Control_Block; /* NOLINT(bugprone-reserved-identifier) */
+typedef struct _Unwind_Control_Block yukiihook_c_unwind_exception;
+#else
+struct _Unwind_Exception; /* NOLINT(bugprone-reserved-identifier) */
+typedef struct _Unwind_Exception yukiihook_c_unwind_exception;
+#endif
+#define YUKIIHOOK_C_UNWIND_PROVIDER_VERSION 1U
+typedef struct yukiihook_c_unwind_provider {
+  uint32_t struct_size;
+  uint32_t version;
+  uintptr_t (*get_ip)(struct _Unwind_Context* context);
+  void (*set_gr)(struct _Unwind_Context* context, int reg, uintptr_t value);
+  void (*set_ip)(struct _Unwind_Context* context, uintptr_t value);
+  void (*resume)(yukiihook_c_unwind_exception* exception);
+} yukiihook_c_unwind_provider;
+
 YUKIIHOOK_API uint32_t yukiihook_c_get_abi_version(void) YUKIIHOOK_C_NOEXCEPT;
 YUKIIHOOK_API int yukiihook_c_has_feature(uint32_t feature) YUKIIHOOK_C_NOEXCEPT;
 YUKIIHOOK_API const char* yukiihook_c_error_name(int32_t error) YUKIIHOOK_C_NOEXCEPT;
+YUKIIHOOK_API int32_t yukiihook_c_register_unwind_provider(
+    const yukiihook_c_unwind_provider* provider) YUKIIHOOK_C_NOEXCEPT;
 
 YUKIIHOOK_API void yukiihook_c_install_options_init_sized(yukiihook_c_install_options* options,
                                                           size_t size) YUKIIHOOK_C_NOEXCEPT;
 #define yukiihook_c_install_options_init yukiihook_c_install_options_init_current
-static inline void yukiihook_c_install_options_init_current(yukiihook_c_install_options* options)
-    YUKIIHOOK_C_NOEXCEPT {
+YUKIIHOOK_C_HEADER_INLINE void yukiihook_c_install_options_init_current(
+    yukiihook_c_install_options* options) YUKIIHOOK_C_NOEXCEPT {
   yukiihook_c_install_options_init_sized(options, sizeof(*options));
 }
 
@@ -448,7 +550,7 @@ YUKIIHOOK_API int32_t yukiihook_c_instrument_install(
 YUKIIHOOK_API void yukiihook_c_symbol_hook_options_init_sized(
     yukiihook_c_symbol_hook_options* options, size_t size) YUKIIHOOK_C_NOEXCEPT;
 #define yukiihook_c_symbol_hook_options_init yukiihook_c_symbol_hook_options_init_current
-static inline void yukiihook_c_symbol_hook_options_init_current(
+YUKIIHOOK_C_HEADER_INLINE void yukiihook_c_symbol_hook_options_init_current(
     yukiihook_c_symbol_hook_options* options) YUKIIHOOK_C_NOEXCEPT {
   yukiihook_c_symbol_hook_options_init_sized(options, sizeof(*options));
 }
@@ -815,6 +917,39 @@ typedef struct yukiihook_c_address_info {
   char symbol_name[256];
 } yukiihook_c_address_info;
 
+#if (YUKIIHOOK_ARCH_X86 || YUKIIHOOK_ARCH_X64) && defined(__linux__) && \
+    (defined(__cplusplus) || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L))
+// Packing can change an array's stride or reduce alignment without changing size.
+#ifdef __cplusplus
+#define YUKIIHOOK_ABI_ASSERT static_assert
+#define YUKIIHOOK_ABI_ALIGNOF alignof
+#else
+#define YUKIIHOOK_ABI_ASSERT _Static_assert
+#define YUKIIHOOK_ABI_ALIGNOF _Alignof
+#endif
+#if YUKIIHOOK_ARCH_X86
+YUKIIHOOK_ABI_ASSERT(YUKIIHOOK_ABI_ALIGNOF(yukiihook_c_register_context) == 4U &&
+                         sizeof(yukiihook_c_symbol_info) == 292U &&
+                         offsetof(yukiihook_c_symbol_info, instance_token) == 20U &&
+                         sizeof(yukiihook_c_address_info) == 560U &&
+                         offsetof(yukiihook_c_address_info, instance_token) == 20U &&
+                         sizeof(yukiihook_c_flight_record) == 188U,
+                     "YukiIhook i386 ABI requires the default 4-byte struct alignment. "
+                     "Check -malign-double, -fpack-struct and #pragma pack.");
+#else
+YUKIIHOOK_ABI_ASSERT(YUKIIHOOK_ABI_ALIGNOF(yukiihook_c_register_context) == 8U &&
+                         sizeof(yukiihook_c_symbol_info) == 304U &&
+                         offsetof(yukiihook_c_symbol_info, instance_token) == 32U &&
+                         sizeof(yukiihook_c_address_info) == 584U &&
+                         offsetof(yukiihook_c_address_info, instance_token) == 32U &&
+                         sizeof(yukiihook_c_flight_record) == 200U,
+                     "YukiIhook x86_64 ABI requires the default 8-byte struct alignment. "
+                     "Check -fpack-struct and #pragma pack.");
+#endif
+#undef YUKIIHOOK_ABI_ALIGNOF
+#undef YUKIIHOOK_ABI_ASSERT
+#endif
+
 YUKIIHOOK_API int32_t yukiihook_c_resolve_address(const void* address, uint32_t resolve_flags,
                                                   yukiihook_c_address_info* out_info)
     YUKIIHOOK_C_NOEXCEPT;
@@ -1011,5 +1146,7 @@ YUKIIHOOK_API int32_t yukiihook_c_trim_idle_storage(void) YUKIIHOOK_C_NOEXCEPT;
 #ifdef __cplusplus
 }  // extern "C"
 #endif
+
+#undef YUKIIHOOK_C_HEADER_INLINE
 
 #endif  // YUKIIHOOK_H_

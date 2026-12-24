@@ -45,23 +45,43 @@ jobs:
             xargs -0 -r clang-format --dry-run --Werror
 
   host:
-    name: Linux / ${{ matrix.variant.name }}
+    name: Linux / ${{ matrix.abi == 'i386' && 'i386-' || '' }}${{ matrix.variant.name }}
     needs: format
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
+        abi: [x86_64, i386]
         variant:
           - {name: full-shared, type: SHARED, profile: FULL, stealth: 'OFF'}
           - {name: full-static, type: STATIC, profile: FULL, stealth: 'OFF'}
+          - {name: core-shared, type: SHARED, profile: CORE, stealth: 'OFF'}
           - {name: core-static, type: STATIC, profile: CORE, stealth: 'OFF'}
+          - {name: lite-shared, type: SHARED, profile: LITE, stealth: 'OFF'}
           - {name: lite-static, type: STATIC, profile: LITE, stealth: 'OFF'}
-          - {name: stealth-lite, type: STATIC, profile: LITE, stealth: 'ON'}
+          - {name: asan-ubsan, type: SHARED, profile: FULL, sanitizer: 'address,undefined'}
+        include:
+          - abi: x86_64
+            variant: {name: stealth-lite, type: STATIC, profile: LITE, stealth: 'ON'}
+          - abi: x86_64
+            variant: {name: tsan, type: SHARED, profile: FULL, sanitizer: thread}
+          - abi: x86_64
+            variant: {name: gcc-lto, type: STATIC, profile: FULL, lto: 'ON'}
+          - abi: x86_64
+            variant: {name: clang-lto, type: STATIC, profile: FULL, lto: 'ON'}
+          - abi: i386
+            variant: {name: time64, type: SHARED, profile: FULL, flags: '-D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64'}
     env:
+      CC: ${{ (matrix.variant.name == 'time64' || matrix.variant.name == 'gcc-lto') && 'gcc' || 'clang' }}
+      CXX: ${{ (matrix.variant.name == 'time64' || matrix.variant.name == 'gcc-lto') && 'g++' || 'clang++' }}
+      CFLAGS: ${{ format('{0} {1}', matrix.abi == 'i386' && '-m32' || '-m64', matrix.variant.flags || '') }}
+      CXXFLAGS: ${{ format('{0} {1}', matrix.abi == 'i386' && '-m32' || '-m64', matrix.variant.flags || '') }}
+      SANITIZER: ${{ matrix.variant.sanitizer }}
       LIBRARY_TYPE: ${{ matrix.variant.type }}
       PROFILE: ${{ matrix.variant.profile }}
       STEALTH_OPTS: ${{ matrix.variant.stealth }}
+      LTO: ${{ matrix.variant.lto || 'OFF' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -72,7 +92,15 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "cmake;$CMAKE_VERSION"
           echo "$ANDROID_HOME/cmake/$CMAKE_VERSION/bin" >> "$GITHUB_PATH"
 
+      - name: Install the 32-bit development libraries
+        if: matrix.abi == 'i386' || matrix.variant.name == 'full-shared'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-multilib clang-tidy
+
       - name: Build and run Linux Host suites
+        env:
+          UBSAN_OPTIONS: halt_on_error=1
         run: |
           stealth_flags=()
           if [ "$STEALTH_OPTS" = ON ]; then
@@ -80,19 +108,125 @@ jobs:
               -DYUKIIHOOK_ENABLE_SIG_GUARD=OFF
               -DYUKIIHOOK_ENABLE_PTHREAD_TSD=OFF
               -DYUKIIHOOK_ENABLE_RAW_ATFORK=OFF
+              -DYUKIIHOOK_ENABLE_VMA_NAMING=OFF
             )
           fi
+          build_type=Release
+          if [ -n "$SANITIZER" ]; then
+            build_type=RelWithDebInfo
+            export CFLAGS="$CFLAGS -fsanitize=$SANITIZER -fno-omit-frame-pointer"
+            export CXXFLAGS="$CXXFLAGS -fsanitize=$SANITIZER -fno-omit-frame-pointer"
+          fi
           cmake -S tests -B out/tests -G Ninja \
-            -DCMAKE_C_COMPILER=clang \
-            -DCMAKE_CXX_COMPILER=clang++ \
-            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_TYPE="$build_type" \
             -DYUKIIHOOK_LIBRARY_TYPE="$LIBRARY_TYPE" \
             -DYUKIIHOOK_PROFILE="$PROFILE" \
+            -DYUKIIHOOK_LTO="$LTO" \
             "${stealth_flags[@]}"
           cmake --build out/tests --parallel 4
-          ctest --test-dir out/tests --output-on-failure
+          ctest_flags=()
+          if [ "$SANITIZER" = thread ]; then
+            ctest_flags+=(--verbose)
+          fi
+          ctest --test-dir out/tests --output-on-failure "${ctest_flags[@]}"
+
+      - name: Run clang-tidy on Linux Host build
+        if: matrix.variant.name == 'full-shared'
+        run: |
+          clang-tidy --version
+          python3 - <<'PY' | xargs -0 -r -n 1 -P 4 clang-tidy -p out/tests --warnings-as-errors='*'
+          import json
+          from pathlib import Path
+          root = Path.cwd().resolve()
+          allowed_dirs = (root / "src", root / "tests", root / "cmake" / "runtime")
+          entries = json.loads(Path("out/tests/compile_commands.json").read_text())
+          sources = sorted({
+              Path(e["file"]).resolve()
+              for e in entries
+              if any(Path(e["file"]).resolve().is_relative_to(d) for d in allowed_dirs)
+              and Path(e["file"]).suffix in {".c", ".cpp"}
+          })
+          if not sources:
+              raise SystemExit("No compile_commands.json sources matched for Linux clang-tidy")
+          for path in sources:
+              print(path, end="\0")
+          PY
+
+      - name: Check the CET helper tools
+        if: matrix.abi == 'x86_64' && matrix.variant.name == 'full-shared'
+        run: |
+          python3 tests/test_linux_cet_runner.py
+          python3 tests/test_android_cet_runtime.py
+
+      - name: Exercise LITE with listeners enabled
+        if: matrix.variant.name == 'lite-shared'
+        run: |
+          cmake -S tests -B out/lite-listener -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DYUKIIHOOK_LIBRARY_TYPE=SHARED -DYUKIIHOOK_PROFILE=LITE \
+            -DYUKIIHOOK_ENABLE_LISTENER=ON
+          cmake --build out/lite-listener --parallel 4
+          ctest --test-dir out/lite-listener --output-on-failure --no-tests=error
+
+      - name: Check GCC visitor diagnostics with an explicit compiler triple
+        if: matrix.variant.name == 'gcc-lto'
+        run: |
+          cmake -S tests -B out/visitor-gcc -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            "-DCMAKE_CXX_COMPILER_TARGET=$("$CXX" -dumpmachine)"
+          ctest --test-dir out/visitor-gcc -R '^(image|symbol)_visitor_' --no-tests=error --output-on-failure
+
+      - name: Exercise unoptimized i386 engine fixtures
+        if: matrix.abi == 'i386' && matrix.variant.name == 'full-static'
+        run: |
+          cmake -S tests -B out/i386-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DYUKIIHOOK_LIBRARY_TYPE=STATIC
+          cmake --build out/i386-debug --target engine_tests --parallel 4
+          ctest --test-dir out/i386-debug -R '^engine_tests$' --no-tests=error --output-on-failure
+
+      - name: Check CET properties with ASan confined to Debug
+        if: matrix.abi == 'x86_64' && matrix.variant.name == 'full-shared'
+        run: |
+          build=out/cet-multi
+          cmake -S tests -B "$build" -G "Ninja Multi-Config" \
+            '-DCMAKE_CONFIGURATION_TYPES=Debug;Release' '-DCMAKE_CXX_FLAGS_DEBUG=-g -fsanitize=address'
+          cmake --build "$build" --config Release --target intel_cet_crt_tests --parallel 4
+          ctest --test-dir "$build" -C Release -R '^intel_cet_crt_' --output-on-failure | tee "$build/release.log"
+          grep -E 'intel_cet_crt_property_check .*Passed' "$build/release.log"
+
+      - name: Run the offline architecture cases
+        if: matrix.variant.name == 'full-shared'
+        env:
+          NATIVE_MODE: ${{ matrix.abi == 'i386' && 'x86' || 'x64' }}
+        run: |
+          iterations=100000
+          log=out/tests/reloc_fuzz.log
+          out/tests/reloc_fuzz --iterations "$iterations" | tee "$log"
+          # Both modes check operands and blocks; the native mode executes reloc + whole-function.
+          for mode in x86 x64; do
+            expected=0
+            if [ "$mode" = "$NATIVE_MODE" ]; then
+              expected=$((iterations * 2))
+            fi
+            pattern="^PASS reloc_fuzz \[$mode relative operands\] iterations=$iterations"
+            if ! grep -Eq "$pattern .* blocks=$iterations executed_blocks=$expected$" "$log"; then
+              echo "Expected $iterations $mode blocks with $expected executed on $NATIVE_MODE" >&2
+              exit 1
+            fi
+          done
+
+      - name: Verify the i386 shared library
+        if: matrix.abi == 'i386' && matrix.variant.type == 'SHARED' && !matrix.variant.sanitizer
+        run: |
+          library=out/tests/sdk/src/libyukiihook.so
+          elf_report=out/tests/elf.txt
+          LC_ALL=C readelf -h -d -W "$library" > "$elf_report"
+          grep -Eq 'Class:[[:space:]]+ELF32$' "$elf_report"
+          grep -Eq 'Machine:[[:space:]]+Intel 80386$' "$elf_report"
+          if grep -qw TEXTREL "$elf_report"; then
+            echo "Unexpected text relocation in $library" >&2
+            exit 1
+          fi
 
       - name: Verify Linux Host SDK package and source consumers
+        if: ${{ !matrix.variant.sanitizer }}
         run: |
           stealth_flags=()
           if [ "$STEALTH_OPTS" = ON ]; then
@@ -100,80 +234,315 @@ jobs:
               -DYUKIIHOOK_ENABLE_SIG_GUARD=OFF
               -DYUKIIHOOK_ENABLE_PTHREAD_TSD=OFF
               -DYUKIIHOOK_ENABLE_RAW_ATFORK=OFF
+              -DYUKIIHOOK_ENABLE_VMA_NAMING=OFF
             )
           fi
           cmake -S . -B out/sdk -G Ninja \
-            -DCMAKE_C_COMPILER=clang \
-            -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=Release \
             -DYUKIIHOOK_LIBRARY_TYPE="$LIBRARY_TYPE" \
             -DYUKIIHOOK_PROFILE="$PROFILE" \
+            -DYUKIIHOOK_LTO="$LTO" \
             "${stealth_flags[@]}"
           cmake --build out/sdk --parallel 4
           cmake --install out/sdk --prefix "$PWD/out/install" --component production
 
-          consumer_dir="$RUNNER_TEMP/yukiihook-host-consumer"
-          mkdir -p "$consumer_dir"
-          cat > "$consumer_dir/CMakeLists.txt" <<'EOF'
-          cmake_minimum_required(VERSION 3.22)
-          set(YH_LANG CXX CACHE STRING "C or CXX")
-          set(YH_FORM package CACHE STRING "package or sources")
-          set(YH_LIB_TYPE SHARED CACHE STRING "SHARED or STATIC")
-          set(YH_ROOT "" CACHE PATH "YukiIhook source root")
-          if(YH_LANG STREQUAL "C" AND YH_FORM STREQUAL "package" AND YH_LIB_TYPE STREQUAL "SHARED")
-            project(YukiIhookHostConsumer LANGUAGES C)
-          else()
-            project(YukiIhookHostConsumer LANGUAGES C CXX)
-          endif()
-          find_package(Threads REQUIRED)
-          if(YH_LANG STREQUAL "C")
-            add_library(core SHARED probe.c)
-            set_target_properties(core PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
-          else()
-            add_library(core SHARED probe.cpp)
-            set_target_properties(core PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-          endif()
-          target_compile_options(core PRIVATE -Wall -Wextra -Wpedantic -Werror)
-          if(YH_FORM STREQUAL "package")
-            find_package(YukiIhook CONFIG REQUIRED)
-            target_link_libraries(core PRIVATE YukiIhook::yukiihook Threads::Threads ${CMAKE_DL_LIBS})
-          else()
-            include("${YH_ROOT}/cmake/YukiIhookSources.cmake")
-            target_sources(core PRIVATE ${YUKIIHOOK_SOURCES})
-            target_include_directories(core PRIVATE ${YUKIIHOOK_INCLUDE_DIRS})
-            target_compile_definitions(core PRIVATE ${YUKIIHOOK_EMBED_DEFINITIONS})
-            target_link_libraries(core PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
-          endif()
-          EOF
-          cat > "$consumer_dir/probe.c" <<'EOF'
-          #include <yukiihook.h>
-          uint32_t probe_abi(void) { return yukiihook_c_get_abi_version(); }
-          EOF
-          cat > "$consumer_dir/probe.cpp" <<'EOF'
-          #include <yukiihook.hpp>
-          uint32_t probe_abi() { return yukiihook::abi_version(); }
-          EOF
+          consumer_dir=tests/cmake/consumer
 
           for lang in C CXX; do
             cmake -S "$consumer_dir" -B "out/consumer-pkg-$lang" -G Ninja \
-              -DCMAKE_C_COMPILER=clang \
-              -DCMAKE_CXX_COMPILER=clang++ \
-              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_BUILD_TYPE=Release -DYUKIIHOOK_PROFILE="$PROFILE" \
               -DYH_FORM=package -DYH_LANG="$lang" -DYH_LIB_TYPE="$LIBRARY_TYPE" \
               -DCMAKE_PREFIX_PATH="$PWD/out/install"
-            cmake --build "out/consumer-pkg-$lang" --target core --parallel 4
+            cmake --build "out/consumer-pkg-$lang" --target consumer --parallel 4
+            "out/consumer-pkg-$lang/consumer"
+
+            if [ "$LIBRARY_TYPE" = STATIC ]; then
+              cmake -S "$consumer_dir" -B "out/consumer-src-$lang" -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INTERPROCEDURAL_OPTIMIZATION="$LTO" \
+                -DYH_FORM=sources -DYH_LANG="$lang" -DYH_LIB_TYPE=STATIC \
+                -DYUKIIHOOK_PROFILE="$PROFILE" \
+                "${stealth_flags[@]}"
+              cmake --build "out/consumer-src-$lang" --target consumer --parallel 4
+              "out/consumer-src-$lang/consumer"
+            fi
           done
 
-          if [ "$LIBRARY_TYPE" = STATIC ]; then
-            cmake -S "$consumer_dir" -B out/consumer-src -G Ninja \
-              -DCMAKE_C_COMPILER=clang \
-              -DCMAKE_CXX_COMPILER=clang++ \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DYH_FORM=sources -DYH_LANG=CXX -DYH_LIB_TYPE=STATIC -DYH_ROOT="$PWD" \
-              -DYUKIIHOOK_PROFILE="$PROFILE" \
-              "${stealth_flags[@]}"
-            cmake --build out/consumer-src --target core --parallel 4
+      - name: Consume a multi-config LTO archive through a subdirectory
+        if: matrix.variant.lto == 'ON'
+        run: |
+          sdk=out/multi-sdk
+          prefix="$PWD/out/multi-install"
+          cmake -S . -B "$sdk" -G 'Ninja Multi-Config' -DCMAKE_DEBUG_POSTFIX=d \
+            -DYUKIIHOOK_PROFILE=LITE -DYUKIIHOOK_LIBRARY_TYPE=STATIC -DYUKIIHOOK_LTO=ON
+          # Debug first falls back to the only installed archive, then uses its own.
+          for config in Release Debug; do
+            cmake --build "$sdk" --config "$config" --parallel 4
+            cmake --install "$sdk" --config "$config" --prefix "$prefix" --component production
+            build="out/wrapped-$config"
+            cmake -S tests/cmake/consumer -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+              -DCMAKE_PREFIX_PATH="$prefix" -DYH_LIB_TYPE=STATIC -DYH_WRAP_PACKAGE=ON \
+              -DYUKIIHOOK_PROFILE=LITE
+            cmake --build "$build" --target consumer --parallel 4
+            "$build/consumer"
+            ninja -C "$build" -t commands core > "$build/commands.txt"
+            if [ "$config" = Release ]; then
+              grep -w -- -flto "$build/commands.txt"
+            else
+              grep -F libyukiihookd.a "$build/commands.txt"
+              if grep -w -- -flto "$build/commands.txt"; then exit 1; fi
+            fi
+          done
+
+      - name: Check fully static Linux backtraces
+        if: matrix.variant.name == 'full-static'
+        run: |
+          if ! command -v clang-tidy >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y clang-tidy
           fi
+          for form in package sources; do
+            args=()
+            if [ "$form" = package ]; then
+              args=(-DCMAKE_PREFIX_PATH="$PWD/out/install")
+            fi
+            build="out/consumer-static-$form"
+            CC=gcc CXX=g++ cmake -S tests/cmake/consumer -B "$build" -G Ninja \
+              -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+              -DCMAKE_BUILD_TYPE=Release -DYH_LANG=C -DYH_LIB_TYPE=STATIC \
+              -DYH_FORM="$form" -DYUKIIHOOK_PROFILE=FULL "${args[@]}"
+            cmake --build "$build" --target static_backtrace --parallel 4
+            clang-tidy -p "$build" --warnings-as-errors='*' tests/cmake/consumer/static_backtrace.c
+            LC_ALL=C readelf -lW "$build/static_backtrace" > "$build/headers.txt"
+            grep -w GNU_EH_FRAME "$build/headers.txt"
+            if grep -Eq 'INTERP|DYNAMIC' "$build/headers.txt"; then exit 1; fi
+            "$build/static_backtrace"
+          done
+
+      - name: Check independent backtrace settings in Intel consumers
+        if: matrix.variant.name == 'full-static' || matrix.variant.name == 'core-static' || matrix.variant.name == 'lite-static'
+        env:
+          CC: gcc
+          CXX: g++
+        run: |
+          trace=ON
+          if [ "$PROFILE" = FULL ]; then trace=OFF; fi
+          common=(-G Ninja -DCMAKE_BUILD_TYPE=Release "-DYUKIIHOOK_PROFILE=$PROFILE"
+                  "-DYUKIIHOOK_ENABLE_BACKTRACER=$trace")
+          if [ "$PROFILE" = LITE ]; then
+            cmake -S tests -B out/lite-trace "${common[@]}" -DYUKIIHOOK_LIBRARY_TYPE=STATIC
+            cmake --build out/lite-trace --target engine_tests --parallel 4
+            ctest --test-dir out/lite-trace -R '^engine_tests$' --no-tests=error --output-on-failure
+          fi
+          cmake -S . -B out/sdk-override "${common[@]}" -DYUKIIHOOK_LIBRARY_TYPE=STATIC
+          cmake --build out/sdk-override --parallel 4
+          cmake --install out/sdk-override --prefix "$PWD/out/install-override" --component production
+          for form in package sources; do
+            args=(-DYH_LANG=CXX)
+            if [ "$form" = package ]; then
+              args=(-DYH_LANG=C "-DCMAKE_PREFIX_PATH=$PWD/out/install-override")
+            fi
+            build="out/override-$form"
+            cmake -S tests/cmake/consumer -B "$build" "${common[@]}" "${args[@]}" \
+              -DYH_FORM="$form" -DYH_LIB_TYPE=STATIC
+            cmake --build "$build" --target consumer --parallel 4
+            "$build/consumer"
+            if [ "$trace" = ON ]; then
+              cmake --build "$build" --target static_backtrace --parallel 4
+              "$build/static_backtrace"
+            fi
+          done
+
+      - name: Check Linux toolchains without a processor name
+        if: matrix.variant.name == 'full-shared'
+        run: |
+          cmake -S tests -B out/tests-cross -G Ninja -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_BUILD_TYPE=Release -DYUKIIHOOK_LIBRARY_TYPE=SHARED
+          cmp out/tests-cross/sdk/src/host-arch.txt out/install/lib/cmake/YukiIhook/host-arch.txt
+          for build in out/tests out/tests-cross; do
+            ctest --test-dir "$build" --show-only=json-v1 |
+              python3 -c 'import json, sys
+          for name in sorted(t["name"] for t in json.load(sys.stdin)["tests"]):
+              print(name)' > "$build/registered.txt"
+          done
+          grep -Fx image_visitor_noexcept out/tests/registered.txt
+          grep -Fx symbol_visitor_noexcept out/tests/registered.txt
+          grep -Fx elf_enumeration out/tests/registered.txt
+          grep -Ev '^((image|symbol)_visitor_|elf_(cache|enumeration)$)' out/tests/registered.txt > out/tests/registered.common.txt
+          grep -Ev '^((image|symbol)_visitor_|elf_(cache|enumeration)$)' out/tests-cross/registered.txt > out/tests-cross/registered.common.txt
+          diff -u out/tests/registered.common.txt out/tests-cross/registered.common.txt
+          grep -Fx intel_backtrace out/tests-cross/registered.txt
+          grep -Fx intel_concurrent_backtrace out/tests-cross/registered.txt
+          grep -Fx intel_cet_crt_tests out/tests-cross/registered.txt
+          grep -Fx engine_tests out/tests-cross/registered.txt
+          cmake -S tests/cmake/consumer -B out/consumer-cross -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_BUILD_TYPE=Release -DYH_LANG=C \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            -DCMAKE_PREFIX_PATH="$PWD/out/install"
+          cmake --build out/consumer-cross --target consumer --parallel 4
+          out/consumer-cross/consumer
+
+      - name: Distinguish i386 from x32 and Intel MCU without compiler ABI metadata
+        if: matrix.abi == 'i386' && matrix.variant.name == 'full-shared'
+        run: |
+          printf '%s\n' 'unset(CMAKE_C_COMPILER_ABI)' 'unset(CMAKE_CXX_COMPILER_ABI)' > "$RUNNER_TEMP/no-abi.cmake"
+          args=(-G Ninja -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY
+                "-DCMAKE_PROJECT_INCLUDE=$RUNNER_TEMP/no-abi.cmake")
+          if CFLAGS=-mx32 CXXFLAGS=-mx32 cmake -S . -B out/sdk-x32 "${args[@]}" > out/sdk-x32.log 2>&1; then
+            echo 'The x32 compiler was accepted as an i386 SDK producer' >&2
+            exit 1
+          fi
+          grep -F 'YukiIhook requires i386' out/sdk-x32.log
+          # The other compiler may still report a valid i386 ABI.
+          for lang in C CXX; do
+            c=-m32
+            cxx=-m32
+            if [ "$lang" = C ]; then c=-mx32; else cxx=-mx32; fi
+            echo "unset(CMAKE_${lang}_COMPILER_ABI)" > "$RUNNER_TEMP/mixed-abi.cmake"
+            build="out/mixed-x32-$lang"
+            if CFLAGS="$c" CXXFLAGS="$cxx" cmake -S tests/cmake/consumer -B "$build" -G Ninja \
+              -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DYH_LANG=CXX \
+              "-DCMAKE_PROJECT_INCLUDE=$RUNNER_TEMP/mixed-abi.cmake" \
+              "-DCMAKE_PREFIX_PATH=$PWD/out/install" > "$build.log" 2>&1; then
+              echo "The i386 SDK was accepted with an x32 $lang compiler" >&2
+              exit 1
+            fi
+            grep -F 'unsupported x32 ABI' "$build.log"
+          done
+          args+=("-DCMAKE_PREFIX_PATH=$PWD/out/install" -DYH_LANG=C)
+          if CFLAGS=-mx32 cmake -S tests/cmake/consumer -B out/consumer-x32 "${args[@]}" > out/consumer-x32.log 2>&1; then
+            echo 'An x32 consumer accepted the i386 SDK' >&2
+            exit 1
+          fi
+          grep -F 'unsupported x32 ABI' out/consumer-x32.log
+          if CFLAGS='-m32 -miamcu' cmake -S tests/cmake/consumer -B out/consumer-mcu "${args[@]}" > out/consumer-mcu.log 2>&1; then
+            echo 'An Intel MCU consumer accepted the i386 SDK' >&2
+            exit 1
+          fi
+          grep -F 'C ABI mismatch for i386' out/consumer-mcu.log
+          CFLAGS=-m32 cmake -S tests/cmake/consumer -B out/consumer-i386 "${args[@]}" \
+            -DCMAKE_C_COMPILER_TARGET=x86_64-unknown-linux-gnux32
+          cmake --build out/consumer-i386 --target consumer --parallel 4
+          out/consumer-i386/consumer
+
+      - name: Reject mismatched Intel targets before building the SDK or embedding sources
+        if: matrix.variant.name == 'full-shared'
+        run: |
+          # A non-Intel C++ target must also reject an equal-width Intel C compiler.
+          arm_target=aarch64-linux-gnu
+          if [[ "$CFLAGS" == -m32* ]]; then arm_target=arm-linux-gnueabihf; fi
+          if CXXFLAGS= cmake -S tests/cmake/consumer -B out/mixed-arm -G Ninja \
+            -DYH_FORM=sources -DYH_LANG=C -DYH_LIB_TYPE=STATIC \
+            -DCMAKE_CXX_COMPILER_TARGET="$arm_target" -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            > out/mixed-arm.log 2>&1; then
+            echo "Accepted C $CFLAGS with C++ $arm_target" >&2
+            exit 1
+          fi
+          grep -F 'YukiIhook requires the same ARM ABI for C and C++' out/mixed-arm.log
+
+          c_flags=(-m32)
+          if [[ "$CXXFLAGS" == -m32* ]]; then c_flags=(-m64 -mx32); fi
+          for c_flag in "${c_flags[@]}"; do
+            for form in sdk sources; do
+              args=(-S .)
+              if [ "$form" = sources ]; then
+                args=(-S tests/cmake/consumer -DYH_FORM=sources -DYH_LANG=C -DYH_LIB_TYPE=STATIC)
+              fi
+              build="out/mixed-$form$c_flag"
+              configure=(cmake "${args[@]}" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release
+                         -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY)
+              if CFLAGS="$c_flag" "${configure[@]}" > "$build.log" 2>&1; then
+                echo "Accepted C $c_flag with C++ $CXXFLAGS in $form" >&2
+                exit 1
+              fi
+              grep -F 'YukiIhook requires the same Intel ABI for C and C++' "$build.log"
+
+              # Correct C, then switch only the C++ Release flags in the same build directory.
+              "${configure[@]}" "-DCMAKE_C_FLAGS=$CFLAGS"
+              if "${configure[@]}" "-DCMAKE_CXX_FLAGS_RELEASE=-O2 $c_flag" > "$build-cxx.log" 2>&1; then
+                echo "Accepted C++ $c_flag after configuring $form for $CXXFLAGS" >&2
+                exit 1
+              fi
+              grep -F 'YukiIhook requires i386' "$build-cxx.log"
+              "${configure[@]}" -DCMAKE_CXX_FLAGS_RELEASE=-O2
+            done
+          done
+
+          if [[ "$CXXFLAGS" == -m32* ]]; then
+            # Clang accepts -miamcu for C only. Its pointer width still matches i386.
+            if CFLAGS='-m32 -miamcu' cmake -S . -B out/sdk-mcu -G Ninja \
+              -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY > out/sdk-mcu.log 2>&1; then
+              echo 'The i386 SDK accepted an Intel MCU C compiler' >&2
+              exit 1
+            fi
+            grep -F 'YukiIhook requires the same Intel ABI for C and C++' out/sdk-mcu.log
+          else
+            cmake -S tests/cmake/consumer -B out/target-override -G Ninja -DYH_LANG=C \
+              -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_C_COMPILER_TARGET=aarch64-linux-gnu -DCMAKE_C_FLAGS_RELEASE=--target=x86_64-linux-gnu \
+              "-DCMAKE_PREFIX_PATH=$PWD/out/install"
+            cmake --build out/target-override --target consumer --parallel 4
+            out/target-override/consumer
+          fi
+
+      - name: Reject incompatible Linux packages on first configure and reconfigure
+        if: matrix.variant.name == 'full-shared'
+        run: |
+          log=out/consumer-wrong-width.log
+          sdk_bits=${{ matrix.abi == 'i386' && '32' || '64' }}
+          flag=-m32
+          if [ "$sdk_bits" = 32 ]; then flag=-m64; fi
+          if CFLAGS="$flag" CXXFLAGS="$flag" cmake -S tests/cmake/consumer \
+            -B out/consumer-wrong-width -G Ninja -DYH_LANG=C \
+            -DCMAKE_PREFIX_PATH="$PWD/out/install" > "$log" 2>&1; then
+            echo "Incompatible consumer accepted the ${sdk_bits}-bit SDK" >&2
+            exit 1
+          fi
+          grep -F "$PWD/out/install/" "$log" | grep -F "(${sdk_bits}bit)"
+
+          # A Release-only flag can override the ABI cached for the other configurations.
+          for lang in C CXX; do
+            build="out/consumer-reconfigure-$lang"
+            configure=(cmake -S tests/cmake/consumer -B "$build" -G "Ninja Multi-Config"
+                       "-DYH_LANG=$lang" "-DCMAKE_PREFIX_PATH=$PWD/out/install")
+            "${configure[@]}"
+            if "${configure[@]}" "-DCMAKE_${lang}_FLAGS_RELEASE=-O2 $flag" > "$build.log" 2>&1; then
+              echo "Accepted $lang $flag for the ${sdk_bits}-bit SDK" >&2
+              exit 1
+            fi
+            grep -F "$lang ABI mismatch" "$build.log"
+            "${configure[@]}" "-DCMAKE_${lang}_FLAGS_RELEASE=-O2"
+            cmake --build "$build" --config Release --target consumer --parallel 4
+            "$build/Release/consumer"
+          done
+
+          # Directory-level compile options override CMAKE_<LANG>_FLAGS_<CONFIG> in both directions.
+          good_flag=-m64
+          if [ "$sdk_bits" = 32 ]; then good_flag=-m32; fi
+          build_ok=out/consumer-dir-override-ok
+          cmake -S tests/cmake/consumer -B "$build_ok" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            "-DCMAKE_C_FLAGS_RELEASE=-O2 $flag" "-DCMAKE_CXX_FLAGS_RELEASE=-O2 $flag" \
+            "-DYH_DIR_COMPILE_OPTIONS=$good_flag" "-DYH_DIR_LINK_OPTIONS=$good_flag" \
+            "-DCMAKE_PREFIX_PATH=$PWD/out/install"
+          cmake --build "$build_ok" --target consumer --parallel 4
+          "$build_ok/consumer"
+
+          build_env_ok=out/consumer-dir-override-env-ok
+          CFLAGS="$flag" CXXFLAGS="$flag" cmake -S tests/cmake/consumer -B "$build_env_ok" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release "-DYH_DIR_COMPILE_OPTIONS=$good_flag" \
+            "-DYH_DIR_LINK_OPTIONS=$good_flag" "-DCMAKE_PREFIX_PATH=$PWD/out/install"
+          cmake --build "$build_env_ok" --target consumer --parallel 4
+          "$build_env_ok/consumer"
+
+          build_bad=out/consumer-dir-override-bad
+          if cmake -S tests/cmake/consumer -B "$build_bad" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            "-DCMAKE_C_FLAGS_RELEASE=-O2 $good_flag" "-DCMAKE_CXX_FLAGS_RELEASE=-O2 $good_flag" \
+            "-DYH_DIR_COMPILE_OPTIONS=$flag" "-DYH_DIR_LINK_OPTIONS=$flag" \
+            "-DCMAKE_PREFIX_PATH=$PWD/out/install" > "$build_bad.log" 2>&1; then
+            echo "Incompatible directory override accepted the ${sdk_bits}-bit SDK" >&2
+            exit 1
+          fi
+          grep -F 'ABI mismatch' "$build_bad.log"
 
   android:
     name: Android / ${{ matrix.abi }} / ${{ matrix.variant.name }}
@@ -183,10 +552,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        abi: [arm64-v8a, armeabi-v7a]
+        abi: [arm64-v8a, armeabi-v7a, x86_64, x86]
         variant:
           - {name: shared-libcxx-static, type: SHARED, stl: c++_static, profile: FULL}
           - {name: shared-libcxx-shared, type: SHARED, stl: c++_shared, profile: FULL}
+          - {name: shared-core, type: SHARED, stl: c++_static, profile: CORE}
+          - {name: shared-lite, type: SHARED, stl: c++_static, profile: LITE}
           - {name: static, type: STATIC, stl: c++_static, profile: FULL}
           - {name: static-core, type: STATIC, stl: c++_static, profile: CORE}
           - {name: static-lite, type: STATIC, stl: c++_static, profile: LITE}
@@ -208,8 +579,21 @@ jobs:
           echo "$ANDROID_HOME/cmake/$CMAKE_VERSION/bin" >> "$GITHUB_PATH"
           echo "$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
 
+      - name: Prepare Intel Android CET runtime
+        if: startsWith(matrix.abi, 'x86') && matrix.variant.type == 'SHARED'
+        run: |
+          mkdir -p out
+          ln -s "$(command -v ninja)" out/ninja
+          python3 tools/build_android_cet_runtime.py --ndk "$NDK_ROOT" \
+            --llvm-source out/cet-llvm --fetch --abi "$ABI" --api 23 \
+            --ninja ./out/ninja --output out/cet-runtime
+
       - name: Build and install selected SDK
         run: |
+          cet_flags=()
+          if [[ "$ABI" == x86* && "$LIBRARY_TYPE" == SHARED ]]; then
+            cet_flags=(-DYUKIIHOOK_CET_RUNTIME_DIR="$PWD/out/cet-runtime")
+          fi
           cmake -S . -B build -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK_ROOT/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI="$ABI" \
@@ -221,16 +605,27 @@ jobs:
             -DYUKIIHOOK_LIBRARY_TYPE="$LIBRARY_TYPE" \
             -DYUKIIHOOK_PROFILE="$PROFILE" \
             -DYUKIIHOOK_LTO=ON \
-            -DYUKIIHOOK_RELEASE_OPTIMIZATION=Oz
+            -DYUKIIHOOK_RELEASE_OPTIMIZATION=Oz \
+            "${cet_flags[@]}"
           cmake --build build --parallel 4
+          if [ "${#cet_flags[@]}" -gt 0 ]; then
+            mv out/cet-runtime out/built-runtime
+          fi
           cmake --install build --prefix "$PWD/package" --component production
+          if [ "${#cet_flags[@]}" -gt 0 ]; then
+            cmp out/built-runtime/yukiihook-cet-runtime.json \
+              "package/share/doc/YukiIhook/runtime/$ABI/yukiihook-cet-runtime.json"
+            for license in out/built-runtime/LICENSE-*.txt; do
+              cmp "$license" "package/share/licenses/YukiIhook/${license##*/}"
+            done
+          fi
 
-      - name: Run clang-tidy
+      - name: Run clang-tidy on the SDK
         if: matrix.variant.name == 'shared-libcxx-static'
         run: |
           clang-tidy --version
           git ls-files -z -- ':(glob)src/**/*.cpp' |
-            xargs -0 -r -n 1 -P 4 clang-tidy -p build
+            xargs -0 -r -n 1 -P 4 clang-tidy -p build --warnings-as-errors='*'
 
       - name: Verify and strip packaged library
         run: |
@@ -239,12 +634,31 @@ jobs:
             test -s "$library"
             llvm-nm --dynamic --defined-only "$library" > "$RUNNER_TEMP/exports-before.txt"
             llvm-strip --strip-unneeded "$library"
+            cmake "-DREADELF=$(command -v llvm-readelf)" -DABI="$ABI" -DLIB_TYPE=SDK \
+              -DFILE="$library" -P tests/cmake/consumer/android_elf.cmake
             llvm-nm --dynamic --defined-only "$library" > "$RUNNER_TEMP/exports-after.txt"
+            awk '/^[[:space:]]+yukiihook_c_[[:alnum:]_]+;$/ { sub(/;$/, "", $1); print $1 }' \
+              src/yukiihook.map | LC_ALL=C sort > "$RUNNER_TEMP/expected-api.txt"
+            awk '$NF != "__cfi_check" { print $NF }' "$RUNNER_TEMP/exports-after.txt" | \
+              LC_ALL=C sort > "$RUNNER_TEMP/actual-api.txt"
+            test -s "$RUNNER_TEMP/expected-api.txt"
+            diff -u "$RUNNER_TEMP/expected-api.txt" "$RUNNER_TEMP/actual-api.txt"
             test -s "$RUNNER_TEMP/exports-after.txt"
             cmp "$RUNNER_TEMP/exports-before.txt" "$RUNNER_TEMP/exports-after.txt"
-            if awk '{ print $NF }' "$RUNNER_TEMP/exports-after.txt" | grep -Evq '^(yukiihook_c_|__cfi_check$)'; then
-              echo 'Packaged shared library exports unexpected non-C-ABI symbols' >&2
-              exit 1
+            if [ "$ABI" = x86 ] || [ "$ABI" = x86_64 ]; then
+              cmake "-DREADELF=$(command -v llvm-readelf)" -DABI="$ABI" \
+                -DFILE="$library" -P cmake/CheckCetProperty.cmake
+              endbr=endbr32
+              if [ "$ABI" = x86_64 ]; then endbr=endbr64; fi
+              llvm-objdump -d --no-show-raw-insn "$library" > "$RUNNER_TEMP/disassembly.txt"
+              awk -v endbr="$endbr" '
+                function address(s) { sub(/:$/, "", s); sub(/^0+/, "", s); return s }
+                NR == FNR { if ($3 ~ /^yukiihook_c_/) { api[address($1)] = $3; count++ } next }
+                $2 == endbr { delete api[address($1)] }
+                END {
+                  for (pc in api) { print api[pc] " is missing " endbr > "/dev/stderr"; missing = 1 }
+                  exit (!count || missing)
+                }' "$RUNNER_TEMP/exports-after.txt" "$RUNNER_TEMP/disassembly.txt"
             fi
             llvm-readelf --sections "$library" > "$RUNNER_TEMP/sections.txt"
             if grep -Eq '\.(debug_|zdebug_|symtab[[:space:]])' "$RUNNER_TEMP/sections.txt"; then
@@ -252,6 +666,10 @@ jobs:
               exit 1
             fi
             llvm-readelf -d "$library" > "$RUNNER_TEMP/dynamic.txt"
+            if grep -Eq '\(TEXTREL\)|\(FLAGS\).*TEXTREL' "$RUNNER_TEMP/dynamic.txt"; then
+              echo 'Packaged shared library contains DT_TEXTREL or DF_TEXTREL' >&2
+              exit 1
+            fi
             if grep -Eq '\((RPATH|RUNPATH)\)' "$RUNNER_TEMP/dynamic.txt"; then
               echo 'Packaged shared library contains a build-host RPATH or RUNPATH' >&2
               exit 1
@@ -301,86 +719,63 @@ jobs:
               -DYUKIIHOOK_PROFILE=LITE \
               -DYUKIIHOOK_ENABLE_SIG_GUARD=OFF \
               -DYUKIIHOOK_ENABLE_PTHREAD_TSD=OFF \
-              -DYUKIIHOOK_ENABLE_RAW_ATFORK=OFF
+              -DYUKIIHOOK_ENABLE_RAW_ATFORK=OFF \
+              -DYUKIIHOOK_ENABLE_VMA_NAMING=OFF
             cmake --build out/hosts-stealth --parallel 4
           fi
 
       - name: Verify CMake package and source consumers
         run: |
-          consumer_dir="$RUNNER_TEMP/yukiihook-consumer"
-          mkdir -p "$consumer_dir"
-          cat > "$consumer_dir/CMakeLists.txt" <<'EOF'
-          cmake_minimum_required(VERSION 3.22)
-          set(YH_LANG CXX CACHE STRING "C or CXX")
-          set(YH_FORM package CACHE STRING "package or sources")
-          set(YH_LIB_TYPE SHARED CACHE STRING "SHARED or STATIC")
-          set(YH_ROOT "" CACHE PATH "YukiIhook source root")
-          if(YH_LANG STREQUAL "C" AND YH_FORM STREQUAL "package" AND YH_LIB_TYPE STREQUAL "SHARED")
-            project(YukiIhookConsumer LANGUAGES C)
-          else()
-            project(YukiIhookConsumer LANGUAGES C CXX)
-          endif()
-          find_package(Threads REQUIRED)
-          if(YH_LANG STREQUAL "C")
-            add_library(core SHARED probe.c)
-            set_target_properties(core PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
-          else()
-            add_library(core SHARED probe.cpp)
-            set_target_properties(core PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-          endif()
-          target_compile_options(core PRIVATE -Wall -Wextra -Wpedantic -Werror)
-          if(YH_FORM STREQUAL "package")
-            find_package(YukiIhook CONFIG REQUIRED)
-            target_link_libraries(core PRIVATE YukiIhook::yukiihook Threads::Threads ${CMAKE_DL_LIBS})
-          else()
-            include("${YH_ROOT}/cmake/YukiIhookSources.cmake")
-            target_sources(core PRIVATE ${YUKIIHOOK_SOURCES})
-            target_include_directories(core PRIVATE ${YUKIIHOOK_INCLUDE_DIRS})
-            target_compile_definitions(core PRIVATE ${YUKIIHOOK_EMBED_DEFINITIONS})
-            target_link_libraries(core PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
-          endif()
-          EOF
-          cat > "$consumer_dir/probe.c" <<'EOF'
-          #include <yukiihook.h>
-          uint32_t probe_abi(void) { return yukiihook_c_get_abi_version(); }
-          EOF
-          cat > "$consumer_dir/probe.cpp" <<'EOF'
-          #include <yukiihook.hpp>
-          uint32_t probe_abi() { return yukiihook::abi_version(); }
-          EOF
-
+          consumer_dir=tests/cmake/consumer
           common=(-G Ninja
             "-DCMAKE_TOOLCHAIN_FILE=$NDK_ROOT/build/cmake/android.toolchain.cmake"
             "-DANDROID_ABI=$ABI"
             "-DANDROID_STL=$STL"
             -DCMAKE_BUILD_TYPE=Release
+            -DYUKIIHOOK_PROFILE="$PROFILE"
             -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH)
 
           for lang in C CXX; do
             cmake -S "$consumer_dir" -B "out/consumer-pkg-$lang" "${common[@]}" \
+              -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
               -DANDROID_PLATFORM=android-23 \
               -DYH_FORM=package -DYH_LANG="$lang" -DYH_LIB_TYPE="$LIBRARY_TYPE" \
               -DCMAKE_PREFIX_PATH="$PWD/package"
             cmake --build "out/consumer-pkg-$lang" --target core --parallel 4
-          done
 
-          # Consume the API 23 installed package from an API 31 consumer.
-          cmake -S "$consumer_dir" -B out/consumer-api31 "${common[@]}" \
-            -DANDROID_PLATFORM=android-31 \
-            -DYH_FORM=package -DYH_LANG=CXX -DYH_LIB_TYPE="$LIBRARY_TYPE" \
-            -DCMAKE_PREFIX_PATH="$PWD/package"
-          cmake --build out/consumer-api31 --target core --parallel 4
+            # Link the same API 23 package from an API 31 consumer.
+            cmake -S "$consumer_dir" -B "out/consumer-api31-$lang" "${common[@]}" \
+              -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+              -DANDROID_PLATFORM=android-31 \
+              -DYH_FORM=package -DYH_LANG="$lang" -DYH_LIB_TYPE="$LIBRARY_TYPE" \
+              -DCMAKE_PREFIX_PATH="$PWD/package"
+            cmake --build "out/consumer-api31-$lang" --target core --parallel 4
+          done
 
           # Verify standalone source-embedding manifest across every ABI and profile.
           if [ "$LIBRARY_TYPE" = STATIC ]; then
-            cmake -S "$consumer_dir" -B out/consumer-src "${common[@]}" \
-              -DANDROID_PLATFORM=android-23 \
-              -DYH_FORM=sources -DYH_LANG=CXX -DYH_LIB_TYPE=STATIC -DYH_ROOT="$PWD" \
-              -DYUKIIHOOK_PROFILE="$PROFILE"
-            cmake --build out/consumer-src --target core --parallel 4
+            for lang in C CXX; do
+              cmake -S "$consumer_dir" -B "out/consumer-src-$lang" "${common[@]}" \
+                -DANDROID_PLATFORM=android-23 \
+                -DYH_FORM=sources -DYH_LANG="$lang" -DYH_LIB_TYPE=STATIC
+              cmake --build "out/consumer-src-$lang" --target core --parallel 4
+            done
           fi
 
-          # Verify multi-prefix API selection and 64-bit + 32-bit shared installation prefix.
+          if [[ "$ABI" == x86* && "$LIBRARY_TYPE" == SHARED && "$PROFILE" == FULL && "$STL" == c++_static ]]; then
+            other_abi=x86
+            if [ "$ABI" = x86 ]; then other_abi=x86_64; fi
+            log=out/consumer-wrong-abi.log
+            if cmake -S "$consumer_dir" -B out/consumer-wrong-abi "${common[@]}" \
+              -DANDROID_ABI="$other_abi" -DANDROID_PLATFORM=android-23 -DYH_LANG=C \
+              -DCMAKE_PREFIX_PATH="$PWD/package" > "$log" 2>&1; then
+              echo "The $other_abi consumer accepted an $ABI-only SDK" >&2
+              exit 1
+            fi
+            grep -F "(missing $other_abi)" "$log"
+          fi
+
+          # Verify API selection across prefixes and all four ABIs in one prefix.
           if [ "$ABI" = arm64-v8a ] && [ "$LIBRARY_TYPE" = STATIC ] && [ "$PROFILE" = FULL ]; then
             cmake -S . -B out/sdk-31 "${common[@]}" \
               -DANDROID_PLATFORM=android-31 \
@@ -388,36 +783,94 @@ jobs:
             cmake --build out/sdk-31 --parallel 4
             cmake --install out/sdk-31 --prefix "$PWD/out/install-31" --component production
 
+            # An incomplete API 31 package must not be treated as API 23.
+            incomplete=out/incomplete/lib/cmake/YukiIhook
+            mkdir -p "$incomplete/$ABI"
+            cp out/install-31/lib/cmake/YukiIhook/*.cmake "$incomplete/"
+            cp out/install-31/lib/cmake/YukiIhook/"$ABI"/*.cmake "$incomplete/$ABI/"
+            cp -R "out/install-31/lib/$ABI" out/incomplete/lib/
             cmake -S "$consumer_dir" -B out/consumer-search "${common[@]}" \
               -DANDROID_PLATFORM=android-23 \
               -DYH_FORM=package -DYH_LANG=CXX -DYH_LIB_TYPE=STATIC \
-              "-DCMAKE_PREFIX_PATH=$PWD/out/install-31;$PWD/package"
+              "-DCMAKE_PREFIX_PATH=$PWD/out/incomplete;$PWD/out/install-31;$PWD/package"
             grep -Fxq "YukiIhook_DIR:PATH=$PWD/package/lib/cmake/YukiIhook" out/consumer-search/CMakeCache.txt
             cmake --build out/consumer-search --target core --parallel 4
 
             cmake --install build --prefix "$PWD/out/install-multi" --component production
-            cmake -S . -B out/sdk-arm32 -G Ninja \
-              -DCMAKE_TOOLCHAIN_FILE="$NDK_ROOT/build/cmake/android.toolchain.cmake" \
-              -DANDROID_ABI=armeabi-v7a \
-              -DANDROID_PLATFORM=android-23 \
-              -DANDROID_STL=c++_static \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DYUKIIHOOK_LIBRARY_TYPE=STATIC
-            cmake --build out/sdk-arm32 --parallel 4
-            cmake --install out/sdk-arm32 --prefix "$PWD/out/install-multi" --component production
-
-            for multi_abi in arm64-v8a armeabi-v7a; do
-              cmake -S "$consumer_dir" -B "out/consumer-multi-$multi_abi" -G Ninja \
-                -DCMAKE_TOOLCHAIN_FILE="$NDK_ROOT/build/cmake/android.toolchain.cmake" \
-                -DANDROID_ABI="$multi_abi" \
-                -DANDROID_PLATFORM=android-23 \
-                -DANDROID_STL=c++_static \
-                -DCMAKE_BUILD_TYPE=Release \
-                -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH \
+            multi_args=(-G Ninja "-DCMAKE_TOOLCHAIN_FILE=$NDK_ROOT/build/cmake/android.toolchain.cmake"
+              -DANDROID_PLATFORM=android-23 -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release)
+            for multi_abi in armeabi-v7a x86_64 x86; do
+              cmake -S . -B "out/sdk-$multi_abi" "${multi_args[@]}" \
+                -DANDROID_ABI="$multi_abi" -DYUKIIHOOK_LIBRARY_TYPE=STATIC
+              cmake --build "out/sdk-$multi_abi" --parallel 4
+              cmake --install "out/sdk-$multi_abi" --prefix "$PWD/out/install-multi" --component production
+            done
+            # Exercise missing configuration exports and missing libraries independently.
+            partial=out/no-config/lib/cmake/YukiIhook
+            exports=out/install-multi/lib/cmake/YukiIhook
+            mkdir -p "$partial" out/no-library/lib
+            cp "$exports"/*.cmake "$partial/"
+            cp -R out/install-multi/lib/cmake out/no-library/lib/
+            for multi_abi in arm64-v8a armeabi-v7a x86_64 x86; do
+              mkdir -p "$partial/$multi_abi"
+              cp -R "out/install-multi/lib/$multi_abi" out/no-config/lib/
+              cp "$exports/$multi_abi"/{android-api.txt,YukiIhookTargets.cmake} "$partial/$multi_abi/"
+              cmake -S "$consumer_dir" -B "out/consumer-multi-$multi_abi" "${multi_args[@]}" \
+                -DANDROID_ABI="$multi_abi" -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH \
                 -DYH_FORM=package -DYH_LANG=CXX -DYH_LIB_TYPE=STATIC \
-                -DCMAKE_PREFIX_PATH="$PWD/out/install-multi"
+                "-DCMAKE_PREFIX_PATH=$PWD/out/no-config;$PWD/out/no-library;$PWD/out/install-multi"
+              grep -Fxq "YukiIhook_DIR:PATH=$PWD/$exports" "out/consumer-multi-$multi_abi/CMakeCache.txt"
               cmake --build "out/consumer-multi-$multi_abi" --target core --parallel 4
             done
+          fi
+
+      - name: Run clang-tidy on C hosts, SDK consumers and Intel C++ tests
+        if: matrix.variant.name == 'shared-libcxx-static'
+        run: |
+          python3 - <<'PY' | xargs -0 -r -n 1 -P 4 clang-tidy -p out/hosts --warnings-as-errors='*'
+          import json
+          from pathlib import Path
+          tests = Path("tests").resolve()
+          entries = json.loads(Path("out/hosts/compile_commands.json").read_text())
+          sources = {Path(e["file"]).resolve() for e in entries} & set(tests.glob("*.c"))
+          required = {
+              tests / "c_host.c",
+              tests / "c_abi_layout.c",
+              tests / "test_target_lib.c",
+              tests / "test_dlopen_lib.c",
+          }
+          if not required <= sources:
+              raise SystemExit(f"Missing C test compile commands: {sorted(required - sources)}")
+          for path in sorted(sources):
+              print(path, end="\0")
+          PY
+          for consumer in out/consumer-pkg out/consumer-api31; do
+            clang-tidy -p "$consumer-C" --warnings-as-errors='*' \
+              tests/cmake/consumer/main.c tests/cmake/consumer/probe.c tests/c_abi_layout.c
+            clang-tidy -p "$consumer-CXX" --warnings-as-errors='*' tests/cmake/consumer/probe.cpp
+          done
+          if [[ "$ABI" == x86* ]]; then
+            # Use each ABI's actual compile commands.
+            python3 - <<'PY' | xargs -0 -r -n 1 -P 4 clang-tidy -p out/hosts --warnings-as-errors='*'
+          import json
+          from pathlib import Path
+          tests = Path("tests").resolve()
+          runtime = Path("cmake/runtime").resolve()
+          entries = json.loads(Path("out/hosts/compile_commands.json").read_text())
+          sources = {Path(e["file"]).resolve() for e in entries} & (
+              set(tests.rglob("*.cpp")) | set(runtime.glob("*.cpp"))
+          )
+          required = {
+              tests / "arch_tests.cpp",
+              tests / "runtime_tests.cpp",
+              tests / "reloc_fuzz.cpp",
+              tests / "engine_tests.cpp",
+          }
+          if not required <= sources:
+              raise SystemExit(f"Missing test compile commands: {sorted(required - sources)}")
+          for path in sorted(sources):
+              print(path, end="\0")
+          PY
           fi
 
       - name: Upload SDK package

@@ -13,6 +13,7 @@
 #include <new>
 
 #include "internal/config.hpp"
+#include "internal/elf_header.hpp"
 #include "internal/raw_sys.hpp"
 #include "internal/sig_guard.hpp"
 #include "internal/xz_minidec.hpp"
@@ -199,12 +200,11 @@ void append_symtab_entries_raw(const uint8_t* sym_bytes, size_t sym_count, const
 #if YUKIIHOOK_ENABLE_DEBUGDATA_XZ
 void collect_debugdata_symbols(const uint8_t* base, size_t size, BuilderState* st) noexcept {
   if (base == nullptr || size < sizeof(ElfW(Ehdr)) || st == nullptr) return;
-  constexpr uint8_t kWantClass = sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32;
 
   const bool read_ok = sig_guard::guarded_run([&]() noexcept {
     ElfW(Ehdr) eh{};
     memcpy(&eh, base, sizeof(eh));
-    if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_ident[EI_CLASS] != kWantClass) return;
+    if (!elf_detail::is_native_header(eh)) return;
 
     if (eh.e_shoff == 0U || eh.e_shentsize != sizeof(ElfW(Shdr)) || eh.e_shnum == 0U ||
         eh.e_shnum > 4096U || static_cast<uint64_t>(eh.e_shoff) > size ||
@@ -237,19 +237,9 @@ void collect_debugdata_symbols(const uint8_t* base, size_t size, BuilderState* s
 }
 #endif
 
-void collect_syms_from_elf_fd(int fd, uint64_t slice_off, uint64_t slice_len, bool want_debugdata,
-                              BuilderState* st) noexcept {
+void collect_syms_from_elf_fd(int fd, uint64_t slice_off, uint64_t slice_len, const ElfW(Ehdr) & eh,
+                              bool want_debugdata, BuilderState* st) noexcept {
   if (fd < 0 || slice_len < sizeof(ElfW(Ehdr)) || st == nullptr) return;
-  constexpr uint8_t kWantClass = sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32;
-  ElfW(Ehdr) eh{};
-  if (!raw_sys::sys_pread64_exact(fd, &eh, sizeof(eh), slice_off)) {
-    st->error = CacheError::kUnavailable;
-    return;
-  }
-  if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_ident[EI_CLASS] != kWantClass) {
-    return;
-  }
-
   if (eh.e_phoff != 0U && eh.e_phentsize == sizeof(ElfW(Phdr)) && eh.e_phnum > 0U &&
       eh.e_phnum <= 64U && static_cast<uint64_t>(eh.e_phoff) <= slice_len &&
       static_cast<uint64_t>(eh.e_phnum) * sizeof(ElfW(Phdr)) <=
@@ -492,9 +482,8 @@ void collect_syms_from_elf_fd(int fd, uint64_t slice_off, uint64_t slice_len, bo
   void* mem = raw_sys::sys_mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE,
                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0U);
   if (mem == MAP_FAILED) return nullptr;
-  arena::apply_arena_vma_naming(mem, map_bytes);
-
   auto* blob = new (mem) CacheBlob();
+  arena::apply_arena_vma_naming(mem, map_bytes, blob->vma_name);
   blob->map_bytes = map_bytes;
   blob->generation = generation;
   blob->key = key;
@@ -665,17 +654,15 @@ class CacheRegistry {
       }
     }
 
-    if (zip_entry[0] == '\0') {
-      uint8_t magic[4]{};
-      if (!raw_sys::sys_pread64_exact(fd, magic, 4U, slice_off) ||
-          memcmp(magic, ELFMAG, SELFMAG) != 0) {
-        (void)raw_sys::sys_close(fd);
-        return {};
-      }
+    ElfW(Ehdr) eh{};
+    if (slice_len < sizeof(eh) || !raw_sys::sys_pread64_exact(fd, &eh, sizeof(eh), slice_off) ||
+        !elf_detail::is_native_header(eh)) {
+      (void)raw_sys::sys_close(fd);
+      return {};
     }
 
     BuilderState builder{};
-    collect_syms_from_elf_fd(fd, slice_off, slice_len, want_debugdata, &builder);
+    collect_syms_from_elf_fd(fd, slice_off, slice_len, eh, want_debugdata, &builder);
     (void)raw_sys::sys_close(fd);
 
     if (builder.error != CacheError::kNone) {

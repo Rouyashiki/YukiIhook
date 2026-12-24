@@ -763,9 +763,7 @@ Error decode(uint32_t bits, uintptr_t address, Instruction* out) {
       supported = is_supported_dp_reg(bits);
     else if ((op0 & 5U) == 4U)
       supported = is_supported_load_store(bits);
-    else if ((op0 & 7U) == 7U)
-      supported = true;
-    else if (op0 == 2U || (op0 == 0U && (bits & 0x80000000U) != 0U))
+    else if ((op0 & 7U) == 7U || op0 == 2U || (op0 == 0U && (bits & 0x80000000U) != 0U))
       supported = true;
     else if (op0 == 10U || op0 == 11U)
       supported = is_supported_branch_sys(bits, &out->is_terminal);

@@ -4,7 +4,7 @@
 #ifndef YUKIIHOOK_SRC_INTERNAL_SIG_GUARD_HPP_
 #define YUKIIHOOK_SRC_INTERNAL_SIG_GUARD_HPP_
 
-#if !(defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__)))
+#if !(defined(__linux__) && (defined(__aarch64__) || defined(__arm__)))
 #include <setjmp.h>
 #endif
 #include <signal.h>
@@ -44,8 +44,10 @@ struct ThreadProbeSlot {
   std::atomic<uint32_t> pid{0U};
   std::atomic<uintptr_t> tp{0U};
   std::atomic<uint32_t> depth{0U};
-#if !(defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__)))
-  sigjmp_buf env_stack[kMaxNestDepth]{};
+#if !(defined(__linux__) && (defined(__aarch64__) || defined(__arm__)))
+  // The active invocation owns the jump buffer. The slot layout is the same
+  // for x86_64 translation units with different compiler hardening flags.
+  std::atomic<sigjmp_buf*> env_stack[kMaxNestDepth]{};
 #endif
   volatile int fault_sig[kMaxNestDepth]{};
   volatile uintptr_t fault_addr[kMaxNestDepth]{};
@@ -108,8 +110,7 @@ void clear_unwound_mte_stack_tags(uintptr_t fault_sp, uintptr_t resume_sp) noexc
 
 [[nodiscard]] bool enter_sigill_chain(SigGuardGlobal& st, pid_t self, uintptr_t cur_sp,
                                       volatile uint64_t* sentinel_slot, uint64_t gen,
-                                      bool fault_on_altstack, bool cur_on_altstack,
-                                      size_t* slot_out) noexcept;
+                                      bool cur_on_altstack, size_t* slot_out) noexcept;
 void leave_sigill_chain(SigGuardGlobal& st, size_t idx, pid_t self) noexcept;
 
 [[nodiscard]] bool guarded_run_erased(NoPltBodyFn body_fn, void* body_arg,
@@ -119,6 +120,7 @@ void leave_sigill_chain(SigGuardGlobal& st, size_t idx, pid_t self) noexcept;
 
 }  // namespace detail
 
+[[nodiscard]] bool recovery_uses_libc() noexcept;
 bool ensure_installed() noexcept;
 [[nodiscard]] bool ensure_sigill_with_first_chance(SigillFirstChanceFn fn) noexcept;
 

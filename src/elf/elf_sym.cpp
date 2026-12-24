@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 
 #if defined(__aarch64__) || defined(__arm__)
 #include <sys/auxv.h>
@@ -18,10 +19,14 @@
 
 #include "internal/arena.hpp"
 #include "internal/bounds.hpp"
+#include "internal/elf_header.hpp"
 #include "internal/raw_sys.hpp"
 #include "internal/sig_guard.hpp"
 #include "internal/sym_cache.hpp"
 #include "internal/system_phdr.hpp"
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+#include "internal/x64_carrier.hpp"
+#endif
 #include "internal/xz_minidec.hpp"
 
 #pragma GCC visibility push(hidden)
@@ -222,7 +227,17 @@ struct MteVmaCache {
   if (ELF32_ST_TYPE(sym.st_info) != STT_GNU_IFUNC || !eval_ifunc) {
     return reinterpret_cast<void*>(raw);
   }
-  if (!bounds_detail::exec_addr_readable(raw & ~uintptr_t{1}, 2U)) {
+#if defined(__arm__)
+  const uintptr_t resolver_pc = raw & ~uintptr_t{1};
+#else
+  const uintptr_t resolver_pc = raw;
+#endif
+#if defined(__x86_64__) || defined(__i386__)
+  constexpr size_t kMinResolverBytes = 1U;
+#else
+  constexpr size_t kMinResolverBytes = 2U;
+#endif
+  if (!bounds_detail::exec_addr_readable(resolver_pc, kMinResolverBytes)) {
     if (ifunc_ok_out != nullptr) *ifunc_ok_out = false;
     return nullptr;
   }
@@ -338,16 +353,8 @@ struct MappedElfSlice {
   return true;
 }
 
-[[nodiscard]] uint64_t bound_raw_elf_slice_len(int fd, uint64_t slice_off,
-                                               uint64_t max_avail) noexcept {
-  ElfW(Ehdr) eh{};
-  if (max_avail < sizeof(eh) || !raw_sys::sys_pread64_exact(fd, &eh, sizeof(eh), slice_off)) {
-    return max_avail;
-  }
-  constexpr uint8_t kWantClass = sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32;
-  if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_ident[EI_CLASS] != kWantClass) {
-    return max_avail;
-  }
+[[nodiscard]] uint64_t bound_raw_elf_slice_len(int fd, uint64_t slice_off, uint64_t max_avail,
+                                               const ElfW(Ehdr) & eh) noexcept {
   uint64_t end_off = sizeof(eh);
   if (eh.e_phoff != 0U && eh.e_phentsize == sizeof(ElfW(Phdr)) && eh.e_phnum > 0U &&
       eh.e_phnum <= 64U) {
@@ -444,10 +451,19 @@ struct MappedElfSlice {
         return false;
       }
       slice_off = cand_off;
-      slice_len = bound_raw_elf_slice_len(fd, slice_off, full_size - slice_off);
+      slice_len = full_size - slice_off;
     }
   }
 
+  ElfW(Ehdr) eh{};
+  if (slice_len < sizeof(eh) || !raw_sys::sys_pread64_exact(fd, &eh, sizeof(eh), slice_off) ||
+      !elf_detail::is_native_header(eh)) {
+    (void)raw_sys::sys_close(fd);
+    return false;
+  }
+  if (zip_entry == nullptr && slice_off != 0) {
+    slice_len = bound_raw_elf_slice_len(fd, slice_off, slice_len, eh);
+  }
   const size_t ps = raw_sys::page_size();
   const uint64_t page_off = slice_off & ~static_cast<uint64_t>(ps - 1U);
   const size_t intra_off = static_cast<size_t>(slice_off - page_off);
@@ -508,8 +524,7 @@ struct DynObjectDefinitions {
     const auto* header = file_bytes(0U, sizeof(eh));
     if (header == nullptr ||
         !sig_guard::safe_read_bytes(reinterpret_cast<uintptr_t>(header), &eh, sizeof(eh)) ||
-        memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
-        eh.e_ident[EI_CLASS] != (sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32))
+        !elf_detail::is_native_header(eh))
       return false;
     if (eh.e_shoff == 0U) return eh.e_shnum == 0U;
     if (eh.e_shentsize != sizeof(ElfW(Shdr))) return false;
@@ -568,7 +583,7 @@ struct DynObjectDefinitions {
                                          ElfW(Sym) * best_sym_out, void** addr_out,
                                          bool allow_clone_suffix, bool include_objects) noexcept {
   if (base == nullptr || size < sizeof(ElfW(Ehdr)) || sym_name == nullptr) return false;
-  constexpr uint8_t kWantClass = sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32;
+
   bool found = false;
   int best_rank = 0;
   ElfW(Sym) best_sym{};
@@ -582,9 +597,9 @@ struct DynObjectDefinitions {
   (void)sig_guard::guarded_run([&]() noexcept {
     ElfW(Ehdr) eh{};
     memcpy(&eh, base, sizeof(eh));
-    if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_ident[EI_CLASS] != kWantClass ||
-        eh.e_shoff == 0 || eh.e_shentsize != sizeof(ElfW(Shdr)) || eh.e_shnum == 0 ||
-        eh.e_shnum > 4096U || static_cast<uint64_t>(eh.e_shoff) > size ||
+    if (!elf_detail::is_native_header(eh) || eh.e_shoff == 0 ||
+        eh.e_shentsize != sizeof(ElfW(Shdr)) || eh.e_shnum == 0 || eh.e_shnum > 4096U ||
+        static_cast<uint64_t>(eh.e_shoff) > size ||
         static_cast<uint64_t>(eh.e_shnum) * sizeof(ElfW(Shdr)) >
             size - static_cast<uint64_t>(eh.e_shoff)) {
       return;
@@ -641,9 +656,9 @@ struct DynObjectDefinitions {
           } else if (!found && allow_clone_suffix && sym_cache::is_code_sym(sym.st_info)) {
             if (cstr_in_bounds(strtab, str_size, sym.st_name) &&
                 sym_cache::matches_clone_name(strtab + sym.st_name, sym_name, want_len)) {
-              const uintptr_t cand_val = static_cast<uintptr_t>(sym.st_value) & ~uintptr_t{1};
-              const uintptr_t best_val =
-                  static_cast<uintptr_t>(best_clone_sym.st_value) & ~uintptr_t{1};
+              const uint64_t cand_val = sym_cache::symbol_address_key(sym.st_value, sym.st_info);
+              const uint64_t best_val =
+                  sym_cache::symbol_address_key(best_clone_sym.st_value, best_clone_sym.st_info);
               const bool better =
                   !found_clone || rank > best_clone_rank ||
                   (rank == best_clone_rank &&
@@ -789,7 +804,6 @@ using EnumerationVersion = EnumerationString<64U, false>;
     yukiihook_c_symbol_visit_fn visitor, void* user_data) noexcept {
   if (base == nullptr || size < sizeof(ElfW(Ehdr)) || visitor == nullptr)
     return EnumerationResult::kComplete;
-  constexpr uint8_t kWantClass = sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32;
   const uint8_t* debugdata_ptr = nullptr;
   size_t debugdata_len = 0U;
 
@@ -806,9 +820,9 @@ using EnumerationVersion = EnumerationString<64U, false>;
   (void)sig_guard::guarded_run([&]() noexcept {
     ElfW(Ehdr) eh{};
     memcpy(&eh, base, sizeof(eh));
-    if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_ident[EI_CLASS] != kWantClass ||
-        eh.e_shoff == 0 || eh.e_shentsize != sizeof(ElfW(Shdr)) || eh.e_shnum == 0 ||
-        eh.e_shnum > 4096U || static_cast<uint64_t>(eh.e_shoff) > size ||
+    if (!elf_detail::is_native_header(eh) || eh.e_shoff == 0 ||
+        eh.e_shentsize != sizeof(ElfW(Shdr)) || eh.e_shnum == 0 || eh.e_shnum > 4096U ||
+        static_cast<uint64_t>(eh.e_shoff) > size ||
         static_cast<uint64_t>(eh.e_shnum) * sizeof(ElfW(Shdr)) >
             size - static_cast<uint64_t>(eh.e_shoff)) {
       return;
@@ -1225,16 +1239,16 @@ void scan_elf_file_for_address(const uint8_t* base, size_t size, uintptr_t load_
                                const sym_cache::LoadSegments& loads,
                                BestAddressMatch* match) noexcept {
   if (base == nullptr || size < sizeof(ElfW(Ehdr)) || match == nullptr) return;
-  constexpr uint8_t kWantClass = sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32;
+
   const uint8_t* debugdata_ptr = nullptr;
   size_t debugdata_len = 0U;
 
   (void)sig_guard::guarded_run([&]() noexcept {
     ElfW(Ehdr) eh{};
     memcpy(&eh, base, sizeof(eh));
-    if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_ident[EI_CLASS] != kWantClass ||
-        eh.e_shoff == 0 || eh.e_shentsize != sizeof(ElfW(Shdr)) || eh.e_shnum == 0 ||
-        eh.e_shnum > 4096U || static_cast<uint64_t>(eh.e_shoff) > size ||
+    if (!elf_detail::is_native_header(eh) || eh.e_shoff == 0 ||
+        eh.e_shentsize != sizeof(ElfW(Shdr)) || eh.e_shnum == 0 || eh.e_shnum > 4096U ||
+        static_cast<uint64_t>(eh.e_shoff) > size ||
         static_cast<uint64_t>(eh.e_shnum) * sizeof(ElfW(Shdr)) >
             size - static_cast<uint64_t>(eh.e_shoff)) {
       return;
@@ -1608,11 +1622,11 @@ bool SymDedupTable::rehash(size_t new_cap) noexcept {
 bool snapshot_mapped_headers(const bounds_detail::ParsedVma& vma, DlImageSnapshot& snap) noexcept {
   ElfW(Ehdr) eh{};
   const size_t len = vma.end - vma.begin;
-  constexpr uint8_t kWantClass = sizeof(void*) == 8U ? ELFCLASS64 : ELFCLASS32;
+
   if (len < sizeof(eh) || !sig_guard::safe_read_bytes(vma.begin, &eh, sizeof(eh)) ||
-      memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_ident[EI_CLASS] != kWantClass ||
-      eh.e_phentsize != sizeof(ElfW(Phdr)) || eh.e_phnum == 0U ||
-      eh.e_phnum > sizeof(snap.phdrs) / sizeof(snap.phdrs[0]) || eh.e_phoff > len)
+      !elf_detail::is_native_header(eh) || eh.e_phentsize != sizeof(ElfW(Phdr)) ||
+      eh.e_phnum == 0U || eh.e_phnum > sizeof(snap.phdrs) / sizeof(snap.phdrs[0]) ||
+      eh.e_phoff > len)
     return false;
   const size_t bytes = size_t{eh.e_phnum} * sizeof(ElfW(Phdr));
   if (bytes > len - eh.e_phoff ||
@@ -1648,10 +1662,12 @@ void copy_dl_image_snapshot(const struct dl_phdr_info* info, const char* resolve
                             uintptr_t min_addr, DlImageSnapshot* out) noexcept {
   out->load_bias = static_cast<uintptr_t>(info->dlpi_addr);
   out->min_addr = min_addr;
-  out->live_phdr = info->dlpi_phdr;
-  out->phnum = info->dlpi_phnum <= 64U ? static_cast<size_t>(info->dlpi_phnum) : 0U;
-  if (out->phnum != 0U) {
-    memcpy(out->phdrs, info->dlpi_phdr, out->phnum * sizeof(ElfW(Phdr)));
+  const auto* phdrs = info->dlpi_phdr;
+  out->live_phdr = phdrs;
+  out->phnum = 0U;
+  if (phdrs != nullptr && info->dlpi_phnum <= std::size(out->phdrs)) {
+    out->phnum = info->dlpi_phnum;
+    memcpy(out->phdrs, phdrs, out->phnum * sizeof(*phdrs));
   }
   out->name[0] = '\0';
   if (resolved_name != nullptr) {
@@ -2572,10 +2588,16 @@ int32_t resolve_symbol_global(const char* lib_name, const char* sym_name, const 
           &sctx);
 
       auto assign_owner_for_addr = [&](const ProvViewSnapshot& snap, void* addr) noexcept {
+#if defined(__arm__)
+        const uintptr_t insn_addr =
+            strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(addr)) & ~uintptr_t{1};
+#else
+        const uintptr_t insn_addr = strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(addr));
+#endif
         const uintptr_t addr_raw =
             out->sym_type == STT_OBJECT
                 ? sig_guard::detail::strip_tbi_addr(reinterpret_cast<uintptr_t>(addr))
-                : strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(addr)) & ~uintptr_t{1};
+                : insn_addr;
         const uintptr_t view_end = snap.mapping_size <= UINTPTR_MAX - snap.mapping_start
                                        ? snap.mapping_start + snap.mapping_size
                                        : UINTPTR_MAX;
@@ -2667,10 +2689,16 @@ int32_t resolve_symbol_global(const char* lib_name, const char* sym_name, const 
 
 #if defined(__linux__)
   if (found && need_dl_owner_fixup && out->address != nullptr) {
+#if defined(__arm__)
+    const uintptr_t insn_addr =
+        strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(out->address)) & ~uintptr_t{1};
+#else
+    const uintptr_t insn_addr = strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(out->address));
+#endif
     const uintptr_t addr_raw =
         out->sym_type == STT_OBJECT
             ? sig_guard::detail::strip_tbi_addr(reinterpret_cast<uintptr_t>(out->address))
-            : strip_pac_insn_ptr(reinterpret_cast<uintptr_t>(out->address)) & ~uintptr_t{1};
+            : insn_addr;
     struct DlOwnerFixupCtx {
       uintptr_t addr_raw;
       ResolvedSymbol* out;
@@ -2684,6 +2712,9 @@ int32_t resolve_symbol_global(const char* lib_name, const char* sym_name, const 
             return 0;
           }
           const uintptr_t bias = static_cast<uintptr_t>(info->dlpi_addr);
+#if defined(__x86_64__) || defined(__i386__)
+          if (x64_carrier::is_carrier_phdr_image(bias, info->dlpi_phdr, info->dlpi_phnum)) return 0;
+#endif
           uintptr_t min_a = UINTPTR_MAX;
           uintptr_t max_a = 0U;
           bool hit = false;
@@ -2767,6 +2798,11 @@ int32_t resolve_symbol_global(const char* lib_name, const char* sym_name, const 
               return 0;
             }
             const uintptr_t bias = static_cast<uintptr_t>(info->dlpi_addr);
+#if defined(__x86_64__) || defined(__i386__)
+            if (x64_carrier::is_carrier_phdr_image(bias, info->dlpi_phdr, info->dlpi_phnum)) {
+              return 0;
+            }
+#endif
             const void* raw_phdr = info->dlpi_phdr;
             for (size_t k = 0U; k != c->seen_count; ++k) {
               if (c->seen_keys[k].load_bias == bias && c->seen_keys[k].live_phdr == raw_phdr) {
@@ -2957,6 +2993,12 @@ int32_t enumerate_symbols_global(const char* lib_name, uint32_t flags,
               info->dlpi_phnum > 64U) {
             return 0;
           }
+#if defined(__x86_64__) || defined(__i386__)
+          if (x64_carrier::is_carrier_phdr_image(static_cast<uintptr_t>(info->dlpi_addr),
+                                                 info->dlpi_phdr, info->dlpi_phnum)) {
+            return 0;
+          }
+#endif
           const char* dname = info->dlpi_name;
           char exe_buf[1024]{};
           if (dname == nullptr || dname[0] == '\0') {
@@ -3084,6 +3126,11 @@ int32_t resolve_address_global(const void* address, uint32_t flags,
             return 0;
           }
           const uintptr_t bias = static_cast<uintptr_t>(info->dlpi_addr);
+#if defined(__x86_64__) || defined(__i386__)
+          if (x64_carrier::is_carrier_phdr_image(bias, info->dlpi_phdr, info->dlpi_phnum)) {
+            return 0;
+          }
+#endif
           bool in_seg = false;
           uintptr_t min_addr = UINTPTR_MAX;
           (void)sig_guard::guarded_run([&]() noexcept {
@@ -3136,16 +3183,24 @@ int32_t resolve_address_global(const void* address, uint32_t flags,
       found_image = true;
       out->image_base = target_vma.begin;
       out->load_bias = 0U;
-      out->flags = target_vma.path[0] == '/'
-                       ? static_cast<uint32_t>(YUKIIHOOK_C_IMAGE_FLAG_FILE_BACKED)
-                       : 0U;
-      if (target_vma.path[0] != '\0') {
-        size_t nlen = strlen(target_vma.path);
-        if (nlen >= sizeof(out->object_path)) nlen = sizeof(out->object_path) - 1U;
-        memcpy(out->object_path, target_vma.path, nlen);
-        out->object_path[nlen] = '\0';
+      bool is_carrier_vma = false;
+#if defined(__x86_64__) || defined(__i386__)
+      is_carrier_vma = x64_carrier::contains_address_range(addr_probe, 1U);
+#endif
+      if (is_carrier_vma) {
+        out->flags = 0U;
+      } else {
+        out->flags = target_vma.path[0] == '/'
+                         ? static_cast<uint32_t>(YUKIIHOOK_C_IMAGE_FLAG_FILE_BACKED)
+                         : 0U;
+        if (target_vma.path[0] != '\0') {
+          size_t nlen = strlen(target_vma.path);
+          if (nlen >= sizeof(out->object_path)) nlen = sizeof(out->object_path) - 1U;
+          memcpy(out->object_path, target_vma.path, nlen);
+          out->object_path[nlen] = '\0';
+        }
       }
-      if (target_vma.inode != 0ULL && target_vma.path[0] == '/') {
+      if (!is_carrier_vma && target_vma.inode != 0ULL && target_vma.path[0] == '/') {
         bounds_detail::RawProcReader reader("/proc/self/maps");
         if (reader.valid()) {
           char line[1536];

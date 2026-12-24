@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "arch/x86.hpp"
 #include "internal/arena.hpp"
 #include "internal/config.hpp"
 #include "yukiihook.h"
@@ -22,6 +23,10 @@
 namespace yukiihook {
 
 enum class PoolCommitMode : uint8_t { kImmediate = 0, kDeferToTx = 1 };
+
+// Result for an exclusively owned, unqueued slot receipt. Generation identifies
+// the pool page, not arbitrary slot ABA. Neither success result admits execution.
+enum class SlotReleaseResult : uint8_t { kConsumed, kNoLongerOwned, kRetained };
 
 namespace alloc_detail {
 
@@ -34,7 +39,17 @@ __attribute__((always_inline)) inline void copy_executable_bytes(void* destinati
                                                                  const uint8_t* source,
                                                                  size_t size) {
   auto* dst = static_cast<volatile uint8_t*>(destination);
-  for (size_t i = 0; i != size; ++i) dst[i] = source[i];
+  for (size_t i = 0; i != size; ++i) {
+#if defined(__x86_64__) || defined(__i386__)
+    // Executable mappings are instruction storage. Compiler-inserted stores can
+    // touch a sanitizer's read-only code shadow before reaching the real byte.
+    // The caller still owns quiescence, fault recovery and instruction sync.
+    const uint8_t value = source[i];
+    asm volatile("movb %1,%0" : "=m"(dst[i]) : "q"(value) : "memory");
+#else
+    dst[i] = source[i];
+#endif
+  }
 }
 
 struct ReclaimPolicyState {
@@ -52,7 +67,8 @@ static_assert(std::is_trivially_destructible_v<ReclaimPolicyState>,
 [[nodiscard]] uint64_t ready_ns_after(uint64_t grace_ns) noexcept;
 
 struct ScopedAsyncSignalMask {
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
   uint64_t saved_kset = 0ULL;
 #else
   sigset_t saved{};
@@ -83,6 +99,24 @@ enum class DeadInitKind : uint8_t { kNone = 0, kLinkerBootstrap = 1, kAndroidVmI
                                                          uint32_t seg_lo, uint32_t sym_lo,
                                                          uint32_t sym_hi, uint32_t cave_begin,
                                                          uint32_t cave_end) noexcept;
+
+struct IntelCodeRange {
+  uint64_t begin = 0;
+  uint64_t end = 0;
+};
+
+// Conservatively checks static references using complete, sorted ELF function
+// extents. Exact aliases are allowed. Uncovered bytes must be 90/CC/00 padding;
+// unknown instructions, indirect transfers and inconsistent extents reject the
+// proof. This does not establish that the excluded function is dead: its phase,
+// active-thread and image-lifetime checks remain the caller's responsibility.
+// Returns true on a reference OR insufficient evidence. Buffers must be readable.
+[[nodiscard]] bool intel_buffer_has_external_ref_to_cave(arch::x86::Mode mode, const uint8_t* bytes,
+                                                         size_t size, uint64_t address,
+                                                         const IntelCodeRange* functions,
+                                                         size_t count, uint64_t sym_begin,
+                                                         uint64_t sym_end, uint64_t cave_begin,
+                                                         uint64_t cave_end) noexcept;
 
 class BorrowedRegionRegistry {
  public:
@@ -170,6 +204,15 @@ struct PoolPage {
   bool dead_init_cave = false;
 };
 
+struct UnpooledPage {
+  void* base = nullptr;
+  size_t page_size = 0;
+  uint64_t generation = 0;
+  int exec_prot = 0;
+  bool is_rx = false;
+  bool unusable = false;
+};
+
 struct RetiredSlot {
   void* addr = nullptr;
   bool pooled = false;
@@ -250,8 +293,8 @@ class SlotPoolCore {
     uint16_t head_page_cap;
     uint16_t dyn_page_cap;
     uint16_t inline_retired_cap;
-    uint32_t head_pages_off;
-    uint32_t inline_retired_off;
+    const pool_detail::PoolPage* (*head_pages)(const SlotPoolCore&) noexcept;
+    pool_detail::RetiredSlot* (*inline_retired)(SlotPoolCore&) noexcept;
   };
 
   constexpr SlotPoolCore() noexcept = default;
@@ -280,6 +323,13 @@ class SlotPoolCore {
                                       uint64_t expected_gen, bool single_thread,
                                       uint16_t ret_guard_lo_off, uint16_t ret_guard_hi_off);
   void release_slot_expected(const Config& cfg, void* addr, bool pooled, uint64_t expected_gen);
+  // Does not drain unrelated retired slots. A pooled receipt needs its nonzero
+  // generation and exact slot start. Retained keeps the caller's cleanup ledger;
+  // failed scrub/permission/sync/munmap is not consumption. A callback fork stops
+  // checked cleanup, but callers must still check process/fork ownership before
+  // interpreting any result or clearing their fields.
+  [[nodiscard]] SlotReleaseResult release_slot_expected_checked(const Config& cfg, void* addr,
+                                                                bool pooled, uint64_t expected_gen);
   [[nodiscard]] uint64_t query_slot_generation(const Config& cfg, const void* addr) noexcept;
   void notify_parent_forked(const Config& cfg) noexcept;
   void sanitize_after_fork_child(const Config& cfg, pid_t parent_tid, pid_t child_tid) noexcept;
@@ -309,16 +359,10 @@ class SlotPoolCore {
   struct ConstSegmentCursor;
 
   [[nodiscard]] pool_detail::PoolPage* head_pages(const Config& cfg) noexcept {
-    return reinterpret_cast<pool_detail::PoolPage*>(reinterpret_cast<uint8_t*>(this) +
-                                                    cfg.head_pages_off);
+    return const_cast<pool_detail::PoolPage*>(cfg.head_pages(*this));
   }
   [[nodiscard]] const pool_detail::PoolPage* head_pages(const Config& cfg) const noexcept {
-    return reinterpret_cast<const pool_detail::PoolPage*>(reinterpret_cast<const uint8_t*>(this) +
-                                                          cfg.head_pages_off);
-  }
-  [[nodiscard]] pool_detail::RetiredSlot* inline_retired(const Config& cfg) noexcept {
-    return reinterpret_cast<pool_detail::RetiredSlot*>(reinterpret_cast<uint8_t*>(this) +
-                                                       cfg.inline_retired_off);
+    return cfg.head_pages(*this);
   }
   [[nodiscard]] SegmentCursor first_segment(const Config& cfg) noexcept;
   [[nodiscard]] ConstSegmentCursor first_segment_const(const Config& cfg) const noexcept;
@@ -339,9 +383,15 @@ class SlotPoolCore {
   [[nodiscard]] static bool page_empty(const pool_detail::PoolPage& page) noexcept;
   [[nodiscard]] pool_detail::PoolPage* find_page_by_slot_locked(const Config& cfg,
                                                                 const void* slot_addr) noexcept;
+  [[nodiscard]] pool_detail::UnpooledPage* find_unpooled_page_locked(
+      const void* slot_addr) noexcept;
+  [[nodiscard]] const pool_detail::UnpooledPage* find_unpooled_page_locked(
+      const void* slot_addr) const noexcept;
+  [[nodiscard]] pool_detail::UnpooledPage* allocate_unpooled_page_locked() noexcept;
   void prune_empty_segments_locked() noexcept;
   [[nodiscard]] pool_detail::PoolPage* allocate_page_entry_locked(const Config& cfg) noexcept;
-  void release_slot_locked(const Config& cfg, void* addr, bool pooled, uint64_t expected_gen);
+  SlotReleaseResult release_slot_locked(const Config& cfg, void* addr, bool pooled,
+                                        uint64_t expected_gen, bool checked = false);
   void enqueue_retired_locked(const Config& cfg,
                               const pool_detail::RetiredSlot& slot_entry) noexcept;
   [[nodiscard]] bool verify_peer_ret_guards_locked(const Config& cfg,
@@ -363,9 +413,11 @@ class SlotPoolCore {
                                                       void* accept_ctx) noexcept;
   [[nodiscard]] uint64_t alloc_generation_locked() noexcept;
 
+  static constexpr size_t kMaxUnpooledPages = 64U;
   arena::InternalMutex mutex_{};
   std::atomic<bool> needs_patch_lock_{false};
   pool_detail::DynPageSegment* next_segment_ = nullptr;
+  pool_detail::UnpooledPage unpooled_pages_[kMaxUnpooledPages]{};
   size_t retired_count_ = 0U;
   uint32_t draining_in_progress_ = 0U;
   pool_detail::RetiredChunk* overflow_head_ = nullptr;
@@ -401,15 +453,11 @@ class SlotPool {
   static_assert(MaxPages > 0U && MaxPages <= UINT16_MAX, "MaxPages must fit within uint16_t");
 
  public:
-  static constexpr size_t kMaxSlotsPerPage = SlotPoolCore::kMaxSlotsPerPage;
 #if YUKIIHOOK_PROFILE_LITE
-  static constexpr size_t kHeadPages = (MaxPages > 8U) ? 8U : MaxPages;
   static constexpr size_t kInlineRetired = 32U;
 #else
-  static constexpr size_t kHeadPages = MaxPages;
   static constexpr size_t kInlineRetired = 256U;
 #endif
-  static constexpr uint64_t kDefaultGraceNs = SlotPoolCore::kDefaultGraceNs;
 
   [[nodiscard]] SlotPoolCore* core_ptr() noexcept { return &storage_.core; }
   [[nodiscard]] static constexpr const SlotPoolCore::Config& pool_config() noexcept {
@@ -459,12 +507,13 @@ class SlotPool {
     return storage_.core.finalize_foreign_tx_pages(kConfig, keep_tid);
   }
   void retire_slot_expected(void* addr, bool pooled, uint64_t expected_gen, bool defer,
-                            uint64_t grace_ns = kDefaultGraceNs, uint16_t ret_guard_lo_off = 0U,
-                            uint16_t ret_guard_hi_off = 0U) {
+                            uint64_t grace_ns = SlotPoolCore::kDefaultGraceNs,
+                            uint16_t ret_guard_lo_off = 0U, uint16_t ret_guard_hi_off = 0U) {
     storage_.core.retire_slot_expected(kConfig, addr, pooled, expected_gen, defer, grace_ns,
                                        ret_guard_lo_off, ret_guard_hi_off);
   }
-  void retire_slot(void* addr, bool pooled, bool defer, uint64_t grace_ns = kDefaultGraceNs) {
+  void retire_slot(void* addr, bool pooled, bool defer,
+                   uint64_t grace_ns = SlotPoolCore::kDefaultGraceNs) {
     retire_slot_expected(addr, pooled, 0U, defer, grace_ns);
   }
   void retire_published_slot_expected(void* addr, bool pooled, uint64_t expected_gen,
@@ -479,6 +528,10 @@ class SlotPool {
   void release_slot(void* addr, bool pooled) { retire_slot(addr, pooled, false); }
   void release_slot_expected(void* addr, bool pooled, uint64_t expected_gen) {
     storage_.core.release_slot_expected(kConfig, addr, pooled, expected_gen);
+  }
+  [[nodiscard]] SlotReleaseResult release_slot_expected_checked(void* addr, bool pooled,
+                                                                uint64_t expected_gen) {
+    return storage_.core.release_slot_expected_checked(kConfig, addr, pooled, expected_gen);
   }
   [[nodiscard]] uint64_t query_slot_generation(const void* addr) noexcept {
     return storage_.core.query_slot_generation(kConfig, addr);
@@ -531,26 +584,41 @@ class SlotPool {
   }
 
  private:
+  static constexpr size_t head_page_capacity() noexcept {
+    return YUKIIHOOK_PROFILE_LITE && MaxPages > 8U ? 8U : MaxPages;
+  }
+
   struct Storage {
     SlotPoolCore core{};
-    pool_detail::PoolPage head_pages[kHeadPages]{};
+    pool_detail::PoolPage head_pages[head_page_capacity()]{};
     pool_detail::RetiredSlot retired[kInlineRetired]{};
   };
   static_assert(std::is_standard_layout_v<Storage>, "SlotPool::Storage must be standard-layout");
   static_assert(offsetof(Storage, core) == 0U, "SlotPool::Storage must place SlotPoolCore at 0");
   static_assert(kInlineRetired > 0U && kInlineRetired <= UINT16_MAX,
                 "kInlineRetired must fit within uint16_t");
-  static_assert(sizeof(Storage) <= UINT32_MAX,
-                "SlotPool::Storage offsets must fit within uint32_t");
 
+  // The first member of a standard-layout object is pointer-interconvertible with its owner.
+  static const pool_detail::PoolPage* storage_pages(const SlotPoolCore& core) noexcept {
+    return reinterpret_cast<const Storage*>(&core)->head_pages;
+  }
+  static pool_detail::RetiredSlot* storage_retired(SlotPoolCore& core) noexcept {
+    return reinterpret_cast<Storage*>(&core)->retired;
+  }
+
+  // RawExecSlot retains this address. NDK r30 diagnoses the dependent initializer
+  // before instantiation, even though constexpr requires constant initialization.
+  // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
   static constexpr SlotPoolCore::Config kConfig{
       static_cast<uint16_t>(SlotSize),
-      static_cast<uint16_t>(kHeadPages),
+      static_cast<uint16_t>(head_page_capacity()),
       static_cast<uint16_t>(MaxPages),
       static_cast<uint16_t>(kInlineRetired),
-      static_cast<uint32_t>(offsetof(Storage, head_pages)),
-      static_cast<uint32_t>(offsetof(Storage, retired)),
+      storage_pages,
+      storage_retired,
   };
+  static_assert(kConfig.head_page_cap == std::extent_v<decltype(Storage::head_pages)> &&
+                kConfig.inline_retired_cap == std::extent_v<decltype(Storage::retired)>);
 
   Storage storage_{};
 };

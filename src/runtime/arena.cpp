@@ -106,6 +106,9 @@ void InternalRecursiveMutex::lock() noexcept {
 }
 
 void InternalRecursiveMutex::unlock() noexcept {
+  const pid_t self = raw_sys::sys_gettid();
+  const pid_t tag = self > 0 ? self : -1;
+  if (depth_ == 0U || owner_tid_.load(std::memory_order_relaxed) != tag) return;
   if (--depth_ == 0U) {
     owner_tid_.store(0, std::memory_order_release);
     mutex_.unlock();
@@ -158,6 +161,7 @@ struct alignas(16) LargeBlock {
 };
 
 struct ArenaState {
+  static constexpr size_t kMaxStableAnonNames = 32U;
   InternalMutex mutex{};
   std::atomic<pid_t> owner_tid{0};
   SlabHeader* slabs[kNumClasses]{};
@@ -166,9 +170,15 @@ struct ArenaState {
 #if YUKIIHOOK_ENABLE_VMA_NAMING
   std::atomic<bool> name_vmas{true};
   char vma_name[32]{"yukiihook_arena"};
+  // Pre-5.17 Android kernels retain the PR_SET_VMA_ANON_NAME userspace pointer
+  // directly on the VMA, so published names stay pinned in immutable storage.
+  char stable_anon_names[kMaxStableAnonNames][32]{{"yukiihook_arena"}};
+  size_t stable_anon_name_count = 1U;
 #else
   std::atomic<bool> name_vmas{false};
   char vma_name[32]{""};
+  char stable_anon_names[kMaxStableAnonNames][32]{};
+  size_t stable_anon_name_count = 0U;
 #endif
 };
 
@@ -180,26 +190,43 @@ ArenaState& state() noexcept {
   return instance;
 }
 
+[[nodiscard]] const char* intern_stable_anon_name_locked(ArenaState& st) noexcept {
+  if (!st.name_vmas.load(std::memory_order_relaxed) || st.vma_name[0] == '\0') return nullptr;
+  for (size_t i = 0U; i < st.stable_anon_name_count; ++i) {
+    if (strcmp(st.stable_anon_names[i], st.vma_name) == 0) {
+      return st.stable_anon_names[i];
+    }
+  }
+  if (st.stable_anon_name_count >= ArenaState::kMaxStableAnonNames) return nullptr;
+  char* slot = st.stable_anon_names[st.stable_anon_name_count];
+  memset(slot, 0, sizeof(st.stable_anon_names[0]));
+  size_t len = 0U;
+  while (len + 1U < sizeof(st.stable_anon_names[0]) && st.vma_name[len] != '\0') {
+    slot[len] = st.vma_name[len];
+    ++len;
+  }
+  slot[len] = '\0';
+  ++st.stable_anon_name_count;
+  return slot;
+}
+
 class ScopedEdgeSignalMask {
  public:
   ScopedEdgeSignalMask() noexcept {
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && defined(SYS_rt_sigprocmask)
     constexpr uint64_t kSyncMask = (uint64_t{1} << (SIGSEGV - 1)) | (uint64_t{1} << (SIGBUS - 1)) |
                                    (uint64_t{1} << (SIGILL - 1)) | (uint64_t{1} << (SIGFPE - 1)) |
                                    (uint64_t{1} << (SIGTRAP - 1)) | (uint64_t{1} << (SIGABRT - 1));
     const uint64_t block = ~kSyncMask;
-    active_ = raw_sys::raw_call6(__NR_rt_sigprocmask, 0U /* SIG_BLOCK */,
-                                 reinterpret_cast<uintptr_t>(&block),
-                                 reinterpret_cast<uintptr_t>(&prev_mask_), sizeof(prev_mask_)) == 0;
+    active_ = raw_sys::sys_sigprocmask64(SIG_BLOCK, &block, &prev_mask_);
 #endif
   }
   ~ScopedEdgeSignalMask() noexcept { restore(); }
   void restore() noexcept {
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && defined(SYS_rt_sigprocmask)
     if (active_) {
       active_ = false;
-      (void)raw_sys::raw_call6(__NR_rt_sigprocmask, 2U /* SIG_SETMASK */,
-                               reinterpret_cast<uintptr_t>(&prev_mask_), 0U, sizeof(prev_mask_));
+      (void)raw_sys::sys_sigprocmask64(SIG_SETMASK, &prev_mask_, nullptr);
     }
 #endif
   }
@@ -325,12 +352,13 @@ class ScopedArenaMutex {
   return kNumClasses;
 }
 
-void* map_internal_pages(size_t bytes, const ArenaState& st) noexcept {
+void* map_internal_pages(size_t bytes, ArenaState& st) noexcept {
   void* mem = raw_sys::sys_mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
                                 -1, 0U);
   if (mem == MAP_FAILED) return nullptr;
-  if (st.name_vmas.load(std::memory_order_relaxed) && st.vma_name[0] != '\0') {
-    raw_sys::sys_set_vma_anon_name(mem, bytes, st.vma_name);
+  const char* anon_name = intern_stable_anon_name_locked(st);
+  if (anon_name != nullptr) {
+    raw_sys::sys_set_vma_anon_name(mem, bytes, anon_name);
   }
   return mem;
 }
@@ -396,6 +424,7 @@ void configure_arena_vma_naming(bool enable, const char* custom_name) noexcept {
   if (!lock.acquired()) return;
   st.name_vmas.store(enable, std::memory_order_relaxed);
   if (custom_name != nullptr) {
+    memset(st.vma_name, 0, sizeof(st.vma_name));
     size_t len = 0;
     while (len + 1U < sizeof(st.vma_name) && custom_name[len] != '\0') {
       st.vma_name[len] = custom_name[len];
@@ -405,18 +434,17 @@ void configure_arena_vma_naming(bool enable, const char* custom_name) noexcept {
   }
 }
 
-void apply_arena_vma_naming(void* addr, size_t bytes) noexcept {
+void apply_arena_vma_naming(void* addr, size_t bytes, char (&mapping_name)[32]) noexcept {
   if (addr == nullptr || bytes == 0U) return;
   detail::ArenaState& st = detail::state();
   if (!st.name_vmas.load(std::memory_order_relaxed)) return;
-  char local_name[32]{};
   {
     detail::ScopedArenaMutex lock(st);
     if (!lock.acquired()) return;
     if (!st.name_vmas.load(std::memory_order_relaxed) || st.vma_name[0] == '\0') return;
-    memcpy(local_name, st.vma_name, sizeof(local_name));
+    memcpy(mapping_name, st.vma_name, sizeof(mapping_name));
   }
-  raw_sys::sys_set_vma_anon_name(addr, bytes, local_name);
+  raw_sys::sys_set_vma_anon_name(addr, bytes, mapping_name);
 }
 
 void* alloc_bytes(size_t size) noexcept {

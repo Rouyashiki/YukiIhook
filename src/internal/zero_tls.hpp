@@ -26,16 +26,16 @@ namespace yukiihook::zero_tls {
   asm("mrc p15, 0, %0, c13, c0, 3" : "=r"(tp));
 #elif defined(__x86_64__) && defined(__linux__)
   asm("mov %%fs:0, %0" : "=r"(tp));
+#elif defined(__i386__) && defined(__linux__)
+  tp = reinterpret_cast<uintptr_t>(__builtin_thread_pointer());
 #endif
   return tp;
 }
 
 [[nodiscard]] inline bool tid_is_dead_in_process(uint32_t cur_pid, pid_t tid) noexcept {
   if (tid <= 0) return true;
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
-  const long rc = raw_sys::raw_call6(__NR_tgkill, static_cast<uintptr_t>(cur_pid),
-                                     static_cast<uintptr_t>(tid), 0U);
-  return rc == -ESRCH;
+#if defined(__linux__)
+  return raw_sys::sys_tgkill(static_cast<pid_t>(cur_pid), tid, 0) == -ESRCH;
 #else
   (void)cur_pid;
   return false;
@@ -51,6 +51,7 @@ class ThreadTable {
                 "PayloadT must remain trivially destructible");
 
   static constexpr uint32_t kClaimingLow = 0xffffffffU;
+  static constexpr uint32_t kRetainedLow = 0xfffffffeU;
 
   [[nodiscard]] static constexpr uint64_t pack_owner(uint32_t gen, uint32_t tid_low) noexcept {
     return (static_cast<uint64_t>(gen) << 32U) | static_cast<uint64_t>(tid_low);
@@ -114,6 +115,60 @@ class ThreadTable {
       }
     }
     return nullptr;
+  }
+
+  // Child-only, before new threads start. Preserve the surviving payload at
+  // its exact address: an interrupted callback may still hold that pointer.
+  // Foreign live continuations retain their storage and cleanup ownership;
+  // ordinary dead-slot reclamation must not recycle them based on TID alone.
+  // This path does not allocate or invoke cleanup on a retained payload.
+  template <typename KeepForeign>
+  [[nodiscard]] PayloadT* rebind_after_fork_child(pid_t parent_tid, KeepForeign&& keep_foreign,
+                                                  bool run_cleanup = true) noexcept {
+    const pid_t self = raw_sys::sys_gettid();
+    if (parent_tid <= 0 || self <= 0) return nullptr;
+    const uint32_t pid = current_pid();
+    const uintptr_t tp = hw_thread_tp();
+    overflow_walkers_.store(0U, std::memory_order_relaxed);
+    PayloadT* survivor = nullptr;
+    auto should_keep_foreign = [&](pid_t foreign_owner, Slot& s) noexcept -> bool {
+      if constexpr (std::is_invocable_v<KeepForeign&, pid_t, PayloadT&>) {
+        return keep_foreign(foreign_owner, s.value);
+      } else {
+        return keep_foreign(s.value);
+      }
+    };
+    auto rebind = [&](Slot& slot) noexcept {
+      const uint64_t state = slot.owner_state.load(std::memory_order_relaxed);
+      const pid_t owner = unpack_tid(state);
+      const uint32_t generation = unpack_gen(state) + 1U;
+      if (owner == parent_tid && survivor == nullptr) {
+        survivor = &slot.value;
+        slot.pid.store(pid, std::memory_order_relaxed);
+        slot.tp.store(tp, std::memory_order_relaxed);
+        slot.owner_state.store(pack_owner(generation, static_cast<uint32_t>(self)),
+                               std::memory_order_release);
+      } else if (owner < 0) {
+        // In particular, do not reinterpret a half-published claiming slot as
+        // an ordinary retained payload that a later empty-payload trim allows.
+        slot.pid.store(pid, std::memory_order_relaxed);
+        slot.tp.store(0U, std::memory_order_relaxed);
+        slot.owner_state.store(pack_owner(generation, static_cast<uint32_t>(owner)),
+                               std::memory_order_release);
+      } else if (owner > 0 && should_keep_foreign(owner, slot)) {
+        slot.pid.store(pid, std::memory_order_relaxed);
+        slot.tp.store(0U, std::memory_order_relaxed);
+        slot.owner_state.store(pack_owner(generation, kRetainedLow), std::memory_order_release);
+      } else {
+        reset_slot_unsafe(slot, run_cleanup);
+      }
+    };
+    for (size_t i = 0U; i != InlineCap; ++i) rebind(inline_slots_[i]);
+    for (Segment* seg = overflow_head_.load(std::memory_order_relaxed); seg != nullptr;
+         seg = seg->next.load(std::memory_order_relaxed)) {
+      for (size_t i = 0U; i != Segment::kCap; ++i) rebind(seg->slots[i]);
+    }
+    return survivor;
   }
 
   [[nodiscard]] PayloadT* get_or_create(bool allow_alloc = true) noexcept {
@@ -238,6 +293,27 @@ class ThreadTable {
   }
 
   template <typename Fn>
+  void for_each_populated_slot(Fn&& fn) noexcept {
+    const uint32_t cur_pid = current_pid();
+    auto visit = [&](Slot& s) noexcept {
+      const uint64_t st = s.owner_state.load(std::memory_order_acquire);
+      const pid_t owner = unpack_tid(st);
+      if ((owner > 0 || static_cast<uint32_t>(owner) == kRetainedLow) &&
+          s.pid.load(std::memory_order_acquire) == cur_pid) {
+        fn(owner, s.value);
+      }
+    };
+    for (size_t i = 0U; i != InlineCap; ++i) visit(inline_slots_[i]);
+    if (overflow_head_.load(std::memory_order_acquire) != nullptr) {
+      ScopedOverflowWalk walk(overflow_walkers_);
+      for (Segment* seg = overflow_head_.load(std::memory_order_acquire); seg != nullptr;
+           seg = seg->next.load(std::memory_order_acquire)) {
+        for (size_t i = 0U; i != Segment::kCap; ++i) visit(seg->slots[i]);
+      }
+    }
+  }
+
+  template <typename Fn>
   void for_each_live_slot_with_tp(Fn&& fn) noexcept {
     const uint32_t cur_pid = current_pid();
     auto visit = [&](Slot& s) noexcept {
@@ -276,7 +352,7 @@ class ThreadTable {
       }
       s.tp.store(0U, std::memory_order_release);
       on_dead(s.value);
-      if constexpr (CleanupFn != nullptr) {
+      if (CleanupFn != nullptr) {
         CleanupFn(s.value);
       }
       s.value = PayloadT{};
@@ -334,7 +410,11 @@ class ThreadTable {
       uint64_t cur_st = s.owner_state.load(std::memory_order_acquire);
       const pid_t owner = unpack_tid(cur_st);
       if (owner == 0) return;
-      if (owner < 0) {
+      // The caller's quiescent trim permission and an empty retained payload
+      // allow storage inherited from a finished foreign continuation to retire.
+      // An interrupted claim has no such proof and must remain quarantined.
+      if (owner < 0 && (static_cast<uint32_t>(owner) != kRetainedLow || !can_unlink_overflow ||
+                        !is_idle(s.value))) {
         all_clear = false;
         return;
       }
@@ -356,7 +436,7 @@ class ThreadTable {
         return;
       }
       s.tp.store(0U, std::memory_order_release);
-      if constexpr (CleanupFn != nullptr) {
+      if (CleanupFn != nullptr) {
         CleanupFn(s.value);
       }
       s.value = PayloadT{};
@@ -431,22 +511,19 @@ class ThreadTable {
     uint64_t prev_mask = 0ULL;
     bool active = false;
     ScopedClaimSignalMask() noexcept {
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && defined(SYS_rt_sigprocmask)
       constexpr uint64_t kSyncMask =
           (uint64_t{1} << (SIGSEGV - 1)) | (uint64_t{1} << (SIGBUS - 1)) |
           (uint64_t{1} << (SIGILL - 1)) | (uint64_t{1} << (SIGFPE - 1)) |
           (uint64_t{1} << (SIGTRAP - 1)) | (uint64_t{1} << (SIGABRT - 1));
       const uint64_t block = ~kSyncMask;
-      active = raw_sys::raw_call6(__NR_rt_sigprocmask, 0U /* SIG_BLOCK */,
-                                  reinterpret_cast<uintptr_t>(&block),
-                                  reinterpret_cast<uintptr_t>(&prev_mask), sizeof(prev_mask)) == 0;
+      active = raw_sys::sys_sigprocmask64(SIG_BLOCK, &block, &prev_mask);
 #endif
     }
     ~ScopedClaimSignalMask() noexcept {
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && defined(SYS_rt_sigprocmask)
       if (active) {
-        (void)raw_sys::raw_call6(__NR_rt_sigprocmask, 2U /* SIG_SETMASK */,
-                                 reinterpret_cast<uintptr_t>(&prev_mask), 0U, sizeof(prev_mask));
+        (void)raw_sys::sys_sigprocmask64(SIG_SETMASK, &prev_mask, nullptr);
       }
 #endif
     }
@@ -470,7 +547,7 @@ class ThreadTable {
                                 uint32_t gen) noexcept {
     // Clear tp before resetting payload so concurrent readers cannot match stale metadata.
     s.tp.store(0U, std::memory_order_release);
-    if constexpr (CleanupFn != nullptr) {
+    if (CleanupFn != nullptr) {
       CleanupFn(s.value);
     }
     s.value = PayloadT{};
@@ -481,10 +558,8 @@ class ThreadTable {
 
   static void reset_slot_unsafe(Slot& s, bool run_cleanup) noexcept {
     const uint64_t cur_st = s.owner_state.load(std::memory_order_relaxed);
-    if constexpr (CleanupFn != nullptr) {
-      if (run_cleanup && unpack_tid(cur_st) > 0) {
-        CleanupFn(s.value);
-      }
+    if (CleanupFn != nullptr && run_cleanup && unpack_tid(cur_st) > 0) {
+      CleanupFn(s.value);
     }
     s.value = PayloadT{};
     s.tp.store(0U, std::memory_order_relaxed);
@@ -529,11 +604,14 @@ class ThreadTable {
         return v;
       }
     }
-    for (Segment* seg = overflow_head_.load(std::memory_order_acquire); seg != nullptr;
-         seg = seg->next.load(std::memory_order_acquire)) {
-      for (size_t i = 0U; i != Segment::kCap; ++i) {
-        if (PayloadT* v = match_slot_readonly(seg->slots[i], cur_pid, self, tp)) {
-          return v;
+    if (overflow_head_.load(std::memory_order_acquire) != nullptr) {
+      ScopedOverflowWalk walk(overflow_walkers_);
+      for (Segment* seg = overflow_head_.load(std::memory_order_acquire); seg != nullptr;
+           seg = seg->next.load(std::memory_order_acquire)) {
+        for (size_t i = 0U; i != Segment::kCap; ++i) {
+          if (PayloadT* v = match_slot_readonly(seg->slots[i], cur_pid, self, tp)) {
+            return v;
+          }
         }
       }
     }

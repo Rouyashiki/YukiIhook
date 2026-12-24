@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Rouyashiki <https://rouyashiki.org>
+
+set(YUKIIHOOK_CET_RUNTIME_DIR "" CACHE PATH "Prepared Intel Android CET runtime overlay")
+if(NOT YUKIIHOOK_CET_RUNTIME_DIR)
+    return()
+endif()
+if(NOT ANDROID OR NOT YUKIIHOOK_TARGET_IS_INTEL OR
+   NOT YUKIIHOOK_LIBRARY_TYPE STREQUAL "SHARED")
+    message(FATAL_ERROR "YUKIIHOOK_CET_RUNTIME_DIR requires an Intel Android SHARED SDK")
+endif()
+set(_yh_cet_ndk_dir "${CMAKE_ANDROID_NDK}")
+if(NOT _yh_cet_ndk_dir AND DEFINED ANDROID_NDK)
+    set(_yh_cet_ndk_dir "${ANDROID_NDK}")
+endif()
+get_filename_component(_yh_cet_dir "${YUKIIHOOK_CET_RUNTIME_DIR}" ABSOLUTE BASE_DIR "${CMAKE_BINARY_DIR}")
+if(NOT EXISTS "${_yh_cet_dir}/yukiihook-cet-runtime.json" AND NOT IS_ABSOLUTE "${YUKIIHOOK_CET_RUNTIME_DIR}")
+    get_filename_component(_yh_cet_src_dir "${YUKIIHOOK_CET_RUNTIME_DIR}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+    if(EXISTS "${_yh_cet_src_dir}/yukiihook-cet-runtime.json")
+        set(_yh_cet_dir "${_yh_cet_src_dir}")
+    endif()
+    unset(_yh_cet_src_dir)
+endif()
+set(_yh_cet_manifest_file "${_yh_cet_dir}/yukiihook-cet-runtime.json")
+set(_yh_cet_ndk_file "${_yh_cet_ndk_dir}/source.properties")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${_yh_cet_manifest_file}" "${_yh_cet_ndk_file}")
+file(READ "${_yh_cet_manifest_file}" _yh_cet_manifest)
+foreach(_yh_key IN ITEMS abi api ndk_revision llvm_revision)
+    string(JSON _yh_cet_${_yh_key} GET "${_yh_cet_manifest}" "${_yh_key}")
+endforeach()
+foreach(_yh_crt IN ITEMS crtbegin crtend)
+    string(JSON _yh_cet_crt_hash GET "${_yh_cet_manifest}" "${_yh_crt}_sha256")
+    if(_yh_crt STREQUAL "crtbegin")
+        set(_yh_cet_crt_file "${CMAKE_CURRENT_LIST_DIR}/runtime/android_crtbegin.cpp")
+    else()
+        set(_yh_cet_crt_file "${CMAKE_CURRENT_LIST_DIR}/runtime/android_crtend.S")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_yh_cet_crt_file}")
+    file(SHA256 "${_yh_cet_crt_file}" _yh_cet_source_hash)
+    if(NOT _yh_cet_crt_hash STREQUAL _yh_cet_source_hash)
+        message(FATAL_ERROR "CET startup source changed; rebuild the runtime overlay")
+    endif()
+endforeach()
+file(STRINGS "${_yh_cet_ndk_file}" _yh_cet_ndk_line
+    REGEX "^Pkg.Revision[ \t]*=")
+string(REGEX REPLACE "^Pkg.Revision[ \t]*=[ \t]*" "" _yh_cet_ndk "${_yh_cet_ndk_line}")
+set(_yh_cet_target_abi "${CMAKE_ANDROID_ARCH_ABI}")
+if(NOT _yh_cet_target_abi)
+    set(_yh_cet_target_abi "${ANDROID_ABI}")
+endif()
+set(_yh_cet_raw_api "${CMAKE_SYSTEM_VERSION}")
+if(ANDROID_PLATFORM_LEVEL)
+    set(_yh_cet_raw_api "${ANDROID_PLATFORM_LEVEL}")
+elseif(CMAKE_ANDROID_API)
+    set(_yh_cet_raw_api "${CMAKE_ANDROID_API}")
+endif()
+string(REGEX REPLACE "^[Aa][Nn][Dd][Rr][Oo][Ii][Dd]-" "" _yh_cet_target_api "${_yh_cet_raw_api}")
+if(DEFINED "NDK_PLATFORM_ALIAS_${_yh_cet_target_api}")
+    string(REGEX REPLACE "^[Aa][Nn][Dd][Rr][Oo][Ii][Dd]-" "" _yh_cet_target_api
+        "${NDK_PLATFORM_ALIAS_${_yh_cet_target_api}}")
+endif()
+if(_yh_cet_ndk_dir AND EXISTS "${_yh_cet_ndk_dir}/meta/platforms.json")
+    file(READ "${_yh_cet_ndk_dir}/meta/platforms.json" _yh_cet_platforms_json)
+    string(JSON _yh_cet_alias_api ERROR_VARIABLE _yh_cet_alias_err
+        GET "${_yh_cet_platforms_json}" "aliases" "${_yh_cet_target_api}")
+    if(NOT _yh_cet_alias_err AND _yh_cet_alias_api MATCHES "^[0-9]+$")
+        set(_yh_cet_target_api "${_yh_cet_alias_api}")
+    endif()
+    unset(_yh_cet_alias_api)
+    unset(_yh_cet_alias_err)
+    unset(_yh_cet_platforms_json)
+endif()
+unset(_yh_cet_raw_api)
+unset(_yh_cet_ndk_dir)
+if(NOT _yh_cet_abi STREQUAL _yh_cet_target_abi OR
+   NOT _yh_cet_api STREQUAL _yh_cet_target_api OR
+   NOT _yh_cet_ndk_revision STREQUAL _yh_cet_ndk OR
+   NOT _yh_cet_llvm_revision STREQUAL "2d287f51eff2a5fbf84458a33f7fb2493cf67965")
+    message(FATAL_ERROR "CET runtime ABI, API, NDK or LLVM revision does not match this SDK")
+endif()
+set(_yh_cet_files crtbegin_so.o crtend_so.o libunwind.a LICENSE-libunwind.txt)
+if(_yh_cet_target_abi STREQUAL "x86")
+    list(APPEND _yh_cet_files libclang_rt.builtins-i686-android.a LICENSE-compiler-rt.txt)
+endif()
+foreach(_yh_file IN LISTS _yh_cet_files)
+    set(_yh_artifact "${_yh_cet_dir}/${_yh_file}")
+    if(NOT EXISTS "${_yh_artifact}" OR IS_DIRECTORY "${_yh_artifact}")
+        message(FATAL_ERROR "Incomplete CET runtime: ${_yh_file}")
+    endif()
+    file(SIZE "${_yh_artifact}" _yh_size)
+    if(_yh_size EQUAL 0)
+        message(FATAL_ERROR "Empty CET runtime file: ${_yh_file}")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_yh_artifact}")
+endforeach()
+unset(_yh_artifact)
+unset(_yh_size)
+target_link_options(yukiihook PRIVATE "-B${_yh_cet_dir}/")
+target_link_libraries(yukiihook PRIVATE "${_yh_cet_dir}/libunwind.a")
+if(_yh_cet_target_abi STREQUAL "x86")
+    target_link_libraries(yukiihook PRIVATE
+        "${_yh_cet_dir}/libclang_rt.builtins-i686-android.a")
+endif()
+set_property(TARGET yukiihook APPEND PROPERTY LINK_DEPENDS
+    "${_yh_cet_dir}/crtbegin_so.o"
+    "${_yh_cet_dir}/crtend_so.o"
+    "${_yh_cet_manifest_file}"
+    "${CMAKE_CURRENT_LIST_DIR}/CheckCetProperty.cmake")
+add_custom_command(TARGET yukiihook POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" "-DREADELF=${CMAKE_READELF}"
+        "-DFILE=$<TARGET_FILE:yukiihook>" "-DABI=${_yh_cet_target_abi}"
+        -P "${CMAKE_CURRENT_LIST_DIR}/CheckCetProperty.cmake"
+    VERBATIM)
+# The overlay directory can be reused for another ABI or API before install.
+# Keep the validated manifest and its licenses with this SDK build.
+set(_yh_cet_package "${CMAKE_CURRENT_BINARY_DIR}/cet-package")
+configure_file("${_yh_cet_manifest_file}" "${_yh_cet_package}/yukiihook-cet-runtime.json" COPYONLY)
+install(FILES "${_yh_cet_package}/yukiihook-cet-runtime.json"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/YukiIhook/runtime/${_yh_cet_target_abi}"
+    COMPONENT production)
+set(_yh_cet_licenses LICENSE-libunwind.txt)
+if(_yh_cet_target_abi STREQUAL "x86")
+    list(APPEND _yh_cet_licenses LICENSE-compiler-rt.txt)
+endif()
+foreach(_yh_license IN LISTS _yh_cet_licenses)
+    configure_file("${_yh_cet_dir}/${_yh_license}" "${_yh_cet_package}/${_yh_license}" COPYONLY)
+    install(FILES "${_yh_cet_package}/${_yh_license}"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/YukiIhook" COMPONENT production)
+endforeach()
+unset(_yh_cet_licenses)
+unset(_yh_cet_package)
+unset(_yh_cet_dir)

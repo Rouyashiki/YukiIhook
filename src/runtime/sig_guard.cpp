@@ -6,11 +6,224 @@
 #include <sys/syscall.h>
 #include <ucontext.h>
 
+#include <array>
 #include <cerrno>
 #include <cstring>
 
 #include "internal/raw_sys.hpp"
 #include "yukiihook.h"
+
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
+#define YUKIIHOOK_SIG_GUARD_CONTEXT_RESUME 1
+#else
+#define YUKIIHOOK_SIG_GUARD_CONTEXT_RESUME 0
+#endif
+
+#if YUKIIHOOK_ENABLE_SIG_GUARD && YUKIIHOOK_SIG_GUARD_CONTEXT_RESUME && defined(__i386__)
+extern "C" __attribute__((cdecl, regparm(0), visibility("hidden"))) int
+yukiihook_invoke_no_plt_guarded_i386(void* call_args) noexcept;
+
+asm(".pushsection .text.yukiihook_invoke_no_plt_guarded_i386,\"axG\",@progbits,"
+    "yukiihook_invoke_no_plt_guarded_i386,comdat\n"
+    ".weak yukiihook_invoke_no_plt_guarded_i386\n"
+    ".hidden yukiihook_invoke_no_plt_guarded_i386\n"
+    ".type yukiihook_invoke_no_plt_guarded_i386,@function\n"
+    "yukiihook_invoke_no_plt_guarded_i386:\n"
+    ".cfi_startproc\n"
+    ".byte 0xf3,0x0f,0x1e,0xfb\n"  // ENDBR32
+    "pushl %ebp\n"
+    ".cfi_adjust_cfa_offset 4\n"
+    ".cfi_offset %ebp,-8\n"
+    "pushl %ebx\n"
+    ".cfi_adjust_cfa_offset 4\n"
+    ".cfi_offset %ebx,-12\n"
+    "pushl %esi\n"
+    ".cfi_adjust_cfa_offset 4\n"
+    ".cfi_offset %esi,-16\n"
+    "pushl %edi\n"
+    ".cfi_adjust_cfa_offset 4\n"
+    ".cfi_offset %edi,-20\n"
+    "movl 20(%esp),%edx\n"
+    "movl %esp,%ebp\n"
+    ".cfi_def_cfa %ebp,20\n"
+    "andl $-16,%esp\n"
+    "subl $16,%esp\n"
+    "movl %ebp,8(%esp)\n"
+    "movl 0(%edx),%edi\n"
+    "movl 4(%edx),%esi\n"
+    "movl 8(%edx),%ebx\n"
+    "movl 12(%edx),%ecx\n"
+    "movl %ecx,0(%esp)\n"
+    "call .Lyh_sg_get_pc_i386\n"
+    ".Lyh_sg_pc_base_i386:\n"
+    "addl $(1f-.Lyh_sg_pc_base_i386),%eax\n"
+    "movl %eax,0(%edi)\n"
+    "movl %esp,4(%edi)\n"
+    "xorl %ecx,%ecx\n"
+    ".byte 0xf3,0x0f,0x1e,0xc9\n"  // rdsspd %ecx (NOP when SHSTK is off)
+    "movl %ecx,12(%esp)\n"
+    "movl $1,8(%edi)\n"
+    "movl 16(%edx),%eax\n"
+    "incl %eax\n"
+    "movl %eax,0(%esi)\n"
+    "call *%ebx\n"
+    "movl $0,8(%edi)\n"
+    "xorl %eax,%eax\n"
+    "jmp 2f\n"
+    "1:\n"
+    ".byte 0xf3,0x0f,0x1e,0xfb\n"  // ENDBR32
+    "movl 8(%esp),%ebp\n"
+    "cld\n"
+    "movl 12(%esp),%ecx\n"
+    "testl %ecx,%ecx\n"
+    "jz 3f\n"
+    "xorl %edx,%edx\n"
+    ".byte 0xf3,0x0f,0x1e,0xca\n"  // rdsspd %edx
+    "cmpl %ecx,%edx\n"
+    "jae 3f\n"
+    "subl %edx,%ecx\n"
+    "shrl $2,%ecx\n"
+    "jz 3f\n"
+    "4:\n"
+    "cmpl $255,%ecx\n"
+    "jbe 5f\n"
+    "movl $255,%eax\n"
+    "jmp 6f\n"
+    "5:\n"
+    "movl %ecx,%eax\n"
+    "6:\n"
+    ".byte 0xf3,0x0f,0xae,0xe8\n"  // incsspd %eax
+    "subl %eax,%ecx\n"
+    "jnz 4b\n"
+    "3:\n"
+    "movl $1,%eax\n"
+    "2:\n"
+    "movl 8(%esp),%esp\n"
+    ".cfi_def_cfa %esp,20\n"
+    "popl %edi\n"
+    ".cfi_restore %edi\n"
+    ".cfi_adjust_cfa_offset -4\n"
+    "popl %esi\n"
+    ".cfi_restore %esi\n"
+    ".cfi_adjust_cfa_offset -4\n"
+    "popl %ebx\n"
+    ".cfi_restore %ebx\n"
+    ".cfi_adjust_cfa_offset -4\n"
+    "popl %ebp\n"
+    ".cfi_restore %ebp\n"
+    ".cfi_adjust_cfa_offset -4\n"
+    "ret\n"
+    ".cfi_endproc\n"
+    ".size yukiihook_invoke_no_plt_guarded_i386,.-yukiihook_invoke_no_plt_guarded_i386\n"
+    ".Lyh_sg_get_pc_i386:\n"
+    ".cfi_startproc\n"
+    "movl (%esp),%eax\n"
+    "ret\n"
+    ".cfi_endproc\n"
+    ".popsection\n");
+#elif YUKIIHOOK_ENABLE_SIG_GUARD && YUKIIHOOK_SIG_GUARD_CONTEXT_RESUME && defined(__x86_64__)
+extern "C" __attribute__((visibility("hidden"))) int yukiihook_invoke_no_plt_guarded_x64(
+    void* call_args) noexcept;
+
+asm(".pushsection .text.yukiihook_invoke_no_plt_guarded_x64,\"axG\",@progbits,"
+    "yukiihook_invoke_no_plt_guarded_x64,comdat\n"
+    ".weak yukiihook_invoke_no_plt_guarded_x64\n"
+    ".hidden yukiihook_invoke_no_plt_guarded_x64\n"
+    ".type yukiihook_invoke_no_plt_guarded_x64,@function\n"
+    "yukiihook_invoke_no_plt_guarded_x64:\n"
+    ".cfi_startproc\n"
+    ".byte 0xf3,0x0f,0x1e,0xfa\n"  // ENDBR64
+    "pushq %rbp\n"
+    ".cfi_adjust_cfa_offset 8\n"
+    ".cfi_offset %rbp,-16\n"
+    "pushq %rbx\n"
+    ".cfi_adjust_cfa_offset 8\n"
+    ".cfi_offset %rbx,-24\n"
+    "pushq %r12\n"
+    ".cfi_adjust_cfa_offset 8\n"
+    ".cfi_offset %r12,-32\n"
+    "pushq %r13\n"
+    ".cfi_adjust_cfa_offset 8\n"
+    ".cfi_offset %r13,-40\n"
+    "pushq %r14\n"
+    ".cfi_adjust_cfa_offset 8\n"
+    ".cfi_offset %r14,-48\n"
+    "pushq %r15\n"
+    ".cfi_adjust_cfa_offset 8\n"
+    ".cfi_offset %r15,-56\n"
+    "movq %rsp,%rbp\n"
+    ".cfi_def_cfa %rbp,56\n"
+    "andq $-16,%rsp\n"
+    "subq $16,%rsp\n"
+    "movq %rbp,8(%rsp)\n"
+    "movq 0(%rdi),%r12\n"
+    "movq 8(%rdi),%r13\n"
+    "movq 16(%rdi),%rbx\n"
+    "movl 32(%rdi),%r14d\n"
+    "movq 24(%rdi),%rdi\n"
+    "xorl %ecx,%ecx\n"
+    ".byte 0xf3,0x48,0x0f,0x1e,0xc9\n"  // rdsspq %rcx (NOP when SHSTK is off)
+    "movq %rcx,0(%rsp)\n"
+    "leaq 1f(%rip),%rax\n"
+    "movq %rax,0(%r12)\n"
+    "movq %rsp,8(%r12)\n"
+    "movl $1,16(%r12)\n"
+    "leal 1(%r14d),%eax\n"
+    "movl %eax,0(%r13)\n"
+    "callq *%rbx\n"
+    "movl $0,16(%r12)\n"
+    "xorl %eax,%eax\n"
+    "jmp 2f\n"
+    "1:\n"
+    ".byte 0xf3,0x0f,0x1e,0xfa\n"  // ENDBR64
+    "movq 8(%rsp),%rbp\n"
+    "cld\n"
+    "movq 0(%rsp),%rcx\n"
+    "testq %rcx,%rcx\n"
+    "jz 3f\n"
+    "xorl %edx,%edx\n"
+    ".byte 0xf3,0x48,0x0f,0x1e,0xca\n"  // rdsspq %rdx
+    "cmpq %rcx,%rdx\n"
+    "jae 3f\n"
+    "subq %rdx,%rcx\n"
+    "shrq $3,%rcx\n"
+    "jz 3f\n"
+    "4:\n"
+    "movl $255,%eax\n"
+    "cmpq %rax,%rcx\n"
+    "cmovbq %rcx,%rax\n"
+    ".byte 0xf3,0x48,0x0f,0xae,0xe8\n"  // incsspq %rax
+    "subq %rax,%rcx\n"
+    "jnz 4b\n"
+    "3:\n"
+    "movl $1,%eax\n"
+    "2:\n"
+    "movq 8(%rsp),%rsp\n"
+    ".cfi_def_cfa %rsp,56\n"
+    "popq %r15\n"
+    ".cfi_restore %r15\n"
+    ".cfi_adjust_cfa_offset -8\n"
+    "popq %r14\n"
+    ".cfi_restore %r14\n"
+    ".cfi_adjust_cfa_offset -8\n"
+    "popq %r13\n"
+    ".cfi_restore %r13\n"
+    ".cfi_adjust_cfa_offset -8\n"
+    "popq %r12\n"
+    ".cfi_restore %r12\n"
+    ".cfi_adjust_cfa_offset -8\n"
+    "popq %rbx\n"
+    ".cfi_restore %rbx\n"
+    ".cfi_adjust_cfa_offset -8\n"
+    "popq %rbp\n"
+    ".cfi_restore %rbp\n"
+    ".cfi_adjust_cfa_offset -8\n"
+    "ret\n"
+    ".cfi_endproc\n"
+    ".size yukiihook_invoke_no_plt_guarded_x64,.-yukiihook_invoke_no_plt_guarded_x64\n"
+    ".popsection\n");
+#endif
 
 #ifndef SA_EXPOSE_TAGBITS
 #define SA_EXPOSE_TAGBITS 0x00000800
@@ -37,6 +250,8 @@ namespace {
   asm("mrc p15, 0, %0, c13, c0, 3" : "=r"(tp));
 #elif defined(__x86_64__) && defined(__linux__)
   asm("mov %%fs:0, %0" : "=r"(tp));
+#elif defined(__i386__) && defined(__linux__)
+  tp = reinterpret_cast<uintptr_t>(__builtin_thread_pointer());
 #endif
   return tp;
 }
@@ -56,10 +271,8 @@ namespace {
 
 [[nodiscard]] bool probe_tid_is_dead(pid_t tid) noexcept {
   if (tid <= 0) return true;
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
-  const long rc = raw_sys::raw_call6(__NR_tgkill, static_cast<uintptr_t>(raw_sys::sys_getpid()),
-                                     static_cast<uintptr_t>(tid), 0U);
-  return rc == -ESRCH;
+#if defined(__linux__)
+  return raw_sys::sys_tgkill(raw_sys::sys_getpid(), tid, 0) == -ESRCH;
 #else
   (void)tid;
   return false;
@@ -87,20 +300,78 @@ namespace {
   return true;
 }
 
-[[nodiscard]] uint64_t snapshot_sigaction_mask64(int sig, const struct sigaction& sa) noexcept {
-#if defined(__linux__) && defined(__arm__)
-  uint64_t mask64 = 0ULL;
-  if (raw_sys::sys_arm32_get_sigaction_mask64(sig, &mask64)) {
-    return mask64;
+#if defined(__ANDROID__) && defined(__i386__)
+// API 28 added the libc interface that preserves all 64 signals on Android ILP32.
+// A weak reference keeps the same binary loadable on API 23.
+extern "C" int bionic_sigaction64(int, const struct sigaction64*,
+                                  struct sigaction64*) asm("sigaction64")
+    __attribute__((weak, visibility("default")));
+
+template <typename Dst, typename Src>
+void copy_bionic_sigaction(Dst& dst, const Src& src) noexcept {
+  dst.sa_flags = src.sa_flags;
+  if ((src.sa_flags & SA_SIGINFO) != 0) {
+    dst.sa_sigaction = src.sa_sigaction;
+  } else {
+    dst.sa_handler = src.sa_handler;
+  }
+  dst.sa_restorer = src.sa_restorer;
+  constexpr size_t n =
+      sizeof(dst.sa_mask) < sizeof(src.sa_mask) ? sizeof(dst.sa_mask) : sizeof(src.sa_mask);
+  __builtin_memcpy(&dst.sa_mask, &src.sa_mask, n);
+}
+#endif
+
+[[nodiscard]] bool exchange_sigaction(int sig, const struct sigaction* next,
+                                      struct sigaction& previous,
+                                      uint64_t& previous_mask) noexcept {
+#if defined(__ANDROID__) && defined(__i386__)
+  if (bionic_sigaction64 != nullptr) {
+    struct sigaction64 wide_next{}, wide_previous{};
+    if (next != nullptr) copy_bionic_sigaction(wide_next, *next);
+    if (bionic_sigaction64(sig, next != nullptr ? &wide_next : nullptr, &wide_previous) != 0) {
+      return false;
+    }
+    copy_bionic_sigaction(previous, wide_previous);
+    static_assert(sizeof(wide_previous.sa_mask) == sizeof(previous_mask));
+    __builtin_memcpy(&previous_mask, &wide_previous.sa_mask, sizeof(previous_mask));
+    return true;
+  }
+#endif
+#if defined(__linux__) && (defined(__arm__) || defined(__i386__))
+  uint64_t arm_mask = 0U;
+  const bool have_arm_mask = raw_sys::sys_arm32_get_sigaction_mask64(sig, &arm_mask);
+#endif
+  if (sigaction(sig, next, &previous) != 0) return false;
+  previous_mask = 0U;
+  constexpr size_t n = sizeof(previous.sa_mask) < sizeof(previous_mask) ? sizeof(previous.sa_mask)
+                                                                        : sizeof(previous_mask);
+  __builtin_memcpy(&previous_mask, &previous.sa_mask, n);
+#if defined(__linux__) && (defined(__arm__) || defined(__i386__))
+  if (have_arm_mask) previous_mask = arm_mask;
+#endif
+  return true;
+}
+
+void restore_saved_sigaction(int sig, const struct sigaction& saved, uint64_t mask64) noexcept {
+#if defined(__ANDROID__) && defined(__i386__)
+  if (bionic_sigaction64 != nullptr) {
+    struct sigaction64 wide{};
+    copy_bionic_sigaction(wide, saved);
+    __builtin_memcpy(&wide.sa_mask, &mask64, sizeof(mask64));
+    (void)bionic_sigaction64(sig, &wide, nullptr);
+    return;
+  }
+#endif
+  if (sigaction(sig, &saved, nullptr) != 0) return;
+#if defined(__linux__) && (defined(__arm__) || defined(__i386__))
+  if ((saved.sa_flags & SA_SIGINFO) != 0 ||
+      (saved.sa_handler != SIG_DFL && saved.sa_handler != SIG_IGN)) {
+    (void)raw_sys::sys_arm32_widen_sigaction_mask64(sig, mask64);
   }
 #else
-  (void)sig;
+  (void)mask64;
 #endif
-  uint64_t block_bits = 0ULL;
-  const size_t copy_n =
-      sizeof(sa.sa_mask) < sizeof(uint64_t) ? sizeof(sa.sa_mask) : sizeof(uint64_t);
-  __builtin_memcpy(&block_bits, &sa.sa_mask, copy_n);
-  return block_bits;
 }
 
 }  // namespace
@@ -131,9 +402,9 @@ YUKIIHOOK_NO_SANITIZE_MEMTAG void clear_unwound_mte_stack_tags(uintptr_t fault_s
     return;
   }
 #endif
-  register uintptr_t x1_cur asm("x1") = lo;
-  while (x1_cur < hi) {
-    asm volatile(".inst 0xd9201421" /* stg x1, [x1], #16 */ : "+r"(x1_cur) : : "memory");
+  for (uintptr_t cur = lo; cur < hi; cur += 16U) {
+    register uintptr_t x1_cur asm("x1") = cur;
+    asm volatile(".inst 0xd9200821" /* stg x1, [x1] */ : : "r"(x1_cur) : "memory");
   }
 }
 #endif
@@ -164,6 +435,7 @@ __attribute__((noinline, no_stack_protector)) void invoke_on_switched_stack(uint
         "memory");
 }
 #elif defined(__linux__) && defined(__arm__)
+using SwitchedStackThunk = void (*)(void*);
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC push_options
 #pragma GCC target("arm")
@@ -171,7 +443,7 @@ __attribute__((noinline, no_stack_protector))
 #else
 __attribute__((target("arm"), noinline, no_stack_protector))
 #endif
-void invoke_on_switched_stack(uintptr_t new_sp, void (*thunk)(void*), void* ctx) noexcept {
+void invoke_on_switched_stack(uintptr_t new_sp, SwitchedStackThunk thunk, void* ctx) noexcept {
   register uintptr_t r0_arg asm("r0") = reinterpret_cast<uintptr_t>(ctx);
   register uintptr_t r1_fn asm("r1") = reinterpret_cast<uintptr_t>(thunk);
   register uintptr_t r2_sp asm("r2") = new_sp & ~uintptr_t{7U};
@@ -196,16 +468,15 @@ __attribute__((noinline, no_stack_protector)) void invoke_on_switched_stack(uint
   void* arg_io = ctx;
   void (*fn_io)(void*) = thunk;
   uintptr_t sp_in = new_sp & ~uintptr_t{15U};
+  // RBX holds the handler stack across the callback and cannot share either input.
   asm volatile(
-      "pushq %%rbx\n\t"
       "movq %%rsp, %%rbx\n\t"
       "movq %[nsp], %%rsp\n\t"
       "callq *%[fn]\n\t"
-      "movq %%rbx, %%rsp\n\t"
-      "popq %%rbx\n\t"
+      "movq %%rbx, %%rsp"
       : [arg] "+D"(arg_io), [fn] "+r"(fn_io), [nsp] "+r"(sp_in)
       :
-      : "rax", "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3",
+      : "rax", "rbx", "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3",
         "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14",
         "xmm15", "cc", "memory");
 }
@@ -263,7 +534,7 @@ void chain_signal(int sig, siginfo_t* info, void* uctx, const struct sigaction* 
     (void)sigaction(sig, &dfl, nullptr);
     if (reset_done != nullptr) reset_done->store(true, std::memory_order_release);
   };
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && defined(SYS_rt_sigprocmask)
   auto apply_prev_mask = [&](uint64_t* saved_out) noexcept -> bool {
     uint64_t block_bits = prev_mask64;
     if (block_bits == 0ULL) {
@@ -280,9 +551,7 @@ void chain_signal(int sig, siginfo_t* info, void* uctx, const struct sigaction* 
     if (!allow_unblock && sig_bit != 0ULL) {
       block_bits |= sig_bit;
     }
-    if (raw_sys::is_syscall_error(raw_sys::raw_call6(
-            __NR_rt_sigprocmask, 0U /* SIG_BLOCK */, reinterpret_cast<uintptr_t>(&block_bits),
-            reinterpret_cast<uintptr_t>(saved_out), sizeof(uint64_t)))) {
+    if (!raw_sys::sys_sigprocmask64(SIG_BLOCK, &block_bits, saved_out)) {
       return false;
     }
     if (allow_unblock && sig_bit != 0ULL && !prev_explicitly_blocks_sig) {
@@ -292,8 +561,7 @@ void chain_signal(int sig, siginfo_t* info, void* uctx, const struct sigaction* 
   };
   auto restore_prev_mask = [](bool masked, const uint64_t* saved_in) noexcept {
     if (!masked) return;
-    (void)raw_sys::raw_call6(__NR_rt_sigprocmask, 2U /* SIG_SETMASK */,
-                             reinterpret_cast<uintptr_t>(saved_in), 0U, sizeof(uint64_t));
+    (void)raw_sys::sys_sigprocmask64(SIG_SETMASK, saved_in, nullptr);
   };
   using SavedMask = uint64_t;
 #else
@@ -422,6 +690,23 @@ void chain_signal(int sig, siginfo_t* info, void* uctx, const struct sigaction* 
 #endif
 }
 
+[[nodiscard]] int probe_action_flags(const struct sigaction& previous, int extra = 0) noexcept {
+  int flags = SA_SIGINFO | extra | (previous.sa_flags & SA_RESTART);
+  // An ignored signal normally leaves a blocking syscall asleep. Keep the same
+  // restart behavior for internal probes when the host has no handler to run.
+  if (previous.sa_handler == SIG_IGN || previous.sa_handler == SIG_DFL) flags |= SA_RESTART;
+#if defined(__linux__) && defined(__i386__)
+  // IA-32 forwards directly on the signal frame chosen by the kernel.
+  flags |= previous.sa_flags & SA_ONSTACK;
+#else
+  flags |= SA_ONSTACK;
+#endif
+#if defined(__aarch64__) && defined(__linux__)
+  flags |= SA_EXPOSE_TAGBITS;
+#endif
+  return flags;
+}
+
 bool ensure_handlers_installed() noexcept {
   SigGuardGlobal& st = global_state();
   if (st.installed.load(std::memory_order_acquire)) return true;
@@ -443,10 +728,10 @@ bool ensure_handlers_installed() noexcept {
       return true;
     }
     if (segv_is_ours && st.old_segv_valid.load(std::memory_order_acquire)) {
-      (void)sigaction(SIGSEGV, &st.old_segv, nullptr);
+      restore_saved_sigaction(SIGSEGV, st.old_segv, st.old_segv_mask64);
     }
     if (bus_is_ours && st.old_bus_valid.load(std::memory_order_acquire)) {
-      (void)sigaction(SIGBUS, &st.old_bus, nullptr);
+      restore_saved_sigaction(SIGBUS, st.old_bus, st.old_bus_mask64);
     }
     st.install_state.store(0U, std::memory_order_release);
     st.installed.store(false, std::memory_order_release);
@@ -454,12 +739,10 @@ bool ensure_handlers_installed() noexcept {
 
   // Snapshot prior actions before entering install_state == 1 so a concurrent fork() mid-install
   // never observes zero-initialized SIG_DFL in old_segv / old_bus.
-  if (sigaction(SIGSEGV, nullptr, &st.old_segv) == 0) {
-    st.old_segv_mask64 = snapshot_sigaction_mask64(SIGSEGV, st.old_segv);
+  if (exchange_sigaction(SIGSEGV, nullptr, st.old_segv, st.old_segv_mask64)) {
     st.old_segv_valid.store(true, std::memory_order_release);
   }
-  if (sigaction(SIGBUS, nullptr, &st.old_bus) == 0) {
-    st.old_bus_mask64 = snapshot_sigaction_mask64(SIGBUS, st.old_bus);
+  if (exchange_sigaction(SIGBUS, nullptr, st.old_bus, st.old_bus_mask64)) {
     st.old_bus_valid.store(true, std::memory_order_release);
   }
 
@@ -468,32 +751,30 @@ bool ensure_handlers_installed() noexcept {
   struct sigaction sa{};
   sa.sa_sigaction = probe_signal_handler;
   sigemptyset(&sa.sa_mask);
-  sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
-#if defined(__aarch64__) && defined(__linux__)
-  sa.sa_flags |= SA_EXPOSE_TAGBITS;
-#endif
+  sa.sa_flags = probe_action_flags(st.old_segv);
   st.installer_tid.store(raw_sys::sys_gettid(), std::memory_order_relaxed);
   st.install_state.store(1U, std::memory_order_release);
   struct sigaction tmp_segv{};
-  const uint64_t segv_mask64_pre = snapshot_sigaction_mask64(SIGSEGV, st.old_segv);
-  if (sigaction(SIGSEGV, &sa, &tmp_segv) != 0) {
+  uint64_t segv_mask64 = 0U;
+  if (!exchange_sigaction(SIGSEGV, &sa, tmp_segv, segv_mask64)) {
     st.install_state.store(0U, std::memory_order_release);
     st.installer_tid.store(0, std::memory_order_relaxed);
     return false;
   }
   st.old_segv = tmp_segv;
-  st.old_segv_mask64 = segv_mask64_pre;
+  st.old_segv_mask64 = segv_mask64;
   st.old_segv_valid.store(true, std::memory_order_release);
   struct sigaction tmp_bus{};
-  const uint64_t bus_mask64_pre = snapshot_sigaction_mask64(SIGBUS, st.old_bus);
-  if (sigaction(SIGBUS, &sa, &tmp_bus) != 0) {
-    (void)sigaction(SIGSEGV, &st.old_segv, nullptr);
+  uint64_t bus_mask64 = 0U;
+  sa.sa_flags = probe_action_flags(st.old_bus);
+  if (!exchange_sigaction(SIGBUS, &sa, tmp_bus, bus_mask64)) {
+    restore_saved_sigaction(SIGSEGV, st.old_segv, st.old_segv_mask64);
     st.install_state.store(0U, std::memory_order_release);
     st.installer_tid.store(0, std::memory_order_relaxed);
     return false;
   }
   st.old_bus = tmp_bus;
-  st.old_bus_mask64 = bus_mask64_pre;
+  st.old_bus_mask64 = bus_mask64;
   st.old_bus_valid.store(true, std::memory_order_release);
   st.segv_reset_done.store(false, std::memory_order_relaxed);
   st.bus_reset_done.store(false, std::memory_order_relaxed);
@@ -527,7 +808,7 @@ bool ensure_sigill_installed() noexcept {
     }
     if (ill_is_ours) {
       if (st.initial_old_ill_valid.load(std::memory_order_acquire)) {
-        (void)sigaction(SIGILL, &st.initial_old_ill, nullptr);
+        restore_saved_sigaction(SIGILL, st.initial_old_ill, st.initial_old_ill_mask64);
       } else {
         struct sigaction dfl{};
         dfl.sa_handler = SIG_DFL;
@@ -550,12 +831,11 @@ bool ensure_sigill_installed() noexcept {
   const uint32_t next_idx = cur_idx ^ 1U;
   const bool first_install = !st.ill_installed.load(std::memory_order_relaxed);
   struct sigaction prior_ill{};
-  const bool have_prior =
-      sigaction(SIGILL, nullptr, &prior_ill) == 0 &&
-      ((prior_ill.sa_flags & SA_SIGINFO) == 0 || prior_ill.sa_sigaction != probe_signal_handler);
   uint64_t prior_ill_mask64 = 0ULL;
+  const bool have_prior =
+      exchange_sigaction(SIGILL, nullptr, prior_ill, prior_ill_mask64) &&
+      ((prior_ill.sa_flags & SA_SIGINFO) == 0 || prior_ill.sa_sigaction != probe_signal_handler);
   if (have_prior) {
-    prior_ill_mask64 = snapshot_sigaction_mask64(SIGILL, prior_ill);
     st.old_ill_slots[next_idx] = prior_ill;
     st.old_ill_mask64_slots[next_idx] = prior_ill_mask64;
     if (first_install && !st.initial_old_ill_valid.load(std::memory_order_relaxed)) {
@@ -570,23 +850,20 @@ bool ensure_sigill_installed() noexcept {
   struct sigaction sa{};
   sa.sa_sigaction = probe_signal_handler;
   sigemptyset(&sa.sa_mask);
-  sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART | SA_NODEFER;
-#if defined(__aarch64__) && defined(__linux__)
-  sa.sa_flags |= SA_EXPOSE_TAGBITS;
-#endif
+  sa.sa_flags = probe_action_flags(st.old_ill_slots[next_idx], SA_NODEFER);
   st.ill_pending_idx.store(next_idx, std::memory_order_release);
   st.ill_installer_tid.store(raw_sys::sys_gettid(), std::memory_order_relaxed);
   st.ill_install_state.store(1U, std::memory_order_release);
   struct sigaction tmp_ill{};
-  if (sigaction(SIGILL, &sa, &tmp_ill) != 0) {
+  uint64_t replaced_mask64 = 0U;
+  if (!exchange_sigaction(SIGILL, &sa, tmp_ill, replaced_mask64)) {
     st.ill_install_state.store(first_install ? 0U : 2U, std::memory_order_release);
     st.ill_installer_tid.store(0, std::memory_order_relaxed);
     return false;
   }
   if ((tmp_ill.sa_flags & SA_SIGINFO) == 0 || tmp_ill.sa_sigaction != probe_signal_handler) {
     st.old_ill_slots[next_idx] = tmp_ill;
-    st.old_ill_mask64_slots[next_idx] =
-        have_prior ? prior_ill_mask64 : snapshot_sigaction_mask64(SIGILL, tmp_ill);
+    st.old_ill_mask64_slots[next_idx] = replaced_mask64;
     if (first_install && !st.initial_old_ill_valid.load(std::memory_order_relaxed)) {
       st.initial_old_ill = tmp_ill;
       st.initial_old_ill_mask64 = st.old_ill_mask64_slots[next_idx];
@@ -870,7 +1147,7 @@ int invoke_no_plt_guarded(NoPltCallArgs* call_args) noexcept {
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC pop_options
 #endif
-#elif defined(__linux__) && defined(__x86_64__)
+#elif defined(__x86_64__) && YUKIIHOOK_SIG_GUARD_CONTEXT_RESUME
 static_assert(offsetof(NoPltResumeState, resume_pc) == 0U, "resume_pc offset");
 static_assert(offsetof(NoPltResumeState, resume_sp) == 8U, "resume_sp offset");
 static_assert(offsetof(NoPltResumeState, active) == 16U, "active offset");
@@ -882,73 +1159,39 @@ static_assert(offsetof(NoPltCallArgs, idx) == 32U, "idx offset");
 
 [[nodiscard]] YUKIIHOOK_NO_SANITIZE_MEMTAG __attribute__((noinline, no_stack_protector)) int
 invoke_no_plt_guarded(NoPltCallArgs* call_args) noexcept {
-  int faulted = 0;
-  NoPltCallArgs* ca_reg = call_args;
-  asm volatile(
-      "pushq %%rbx\n\t"
-      "pushq %%rbp\n\t"
-      "pushq %%r12\n\t"
-      "pushq %%r13\n\t"
-      "pushq %%r14\n\t"
-      "pushq %%r15\n\t"
-      "movq %%rsp, %%r15\n\t"
-      "andq $-16, %%rsp\n\t"
-      "pushq %%r15\n\t"
-      "subq $8, %%rsp\n\t"
-      "movq 0(%[ca]), %%r12\n\t"
-      "movq 8(%[ca]), %%r13\n\t"
-      "movq 16(%[ca]), %%rbx\n\t"
-      "movq 24(%[ca]), %%rdi\n\t"
-      "movl 32(%[ca]), %%r14d\n\t"
-      "leaq 1f(%%rip), %%rax\n\t"
-      "movq %%rax, 0(%%r12)\n\t"
-      "movq %%rsp, 8(%%r12)\n\t"
-      "movl $1, 16(%%r12)\n\t"
-      "leal 1(%%r14d), %%eax\n\t"
-      "movl %%eax, 0(%%r13)\n\t"
-      "callq *%%rbx\n\t"
-      "movl $0, 16(%%r12)\n\t"
-      "xorl %%eax, %%eax\n\t"
-      "jmp 2f\n\t"
-      "1:\n\t"
-      "movl $1, %%eax\n\t"
-      "2:\n\t"
-      "addq $8, %%rsp\n\t"
-      "popq %%rsp\n\t"
-      "popq %%r15\n\t"
-      "popq %%r14\n\t"
-      "popq %%r13\n\t"
-      "popq %%r12\n\t"
-      "popq %%rbp\n\t"
-      "popq %%rbx\n\t"
-      : "=a"(faulted), [ca] "+S"(ca_reg)
-      :
-      : "rdi", "rcx", "rdx", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4",
-        "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14",
-        "xmm15", "cc", "memory");
-  return faulted;
+  return yukiihook_invoke_no_plt_guarded_x64(call_args);
+}
+#elif defined(__i386__) && YUKIIHOOK_SIG_GUARD_CONTEXT_RESUME
+static_assert(offsetof(NoPltResumeState, resume_pc) == 0U, "resume_pc offset");
+static_assert(offsetof(NoPltResumeState, resume_sp) == 4U, "resume_sp offset");
+static_assert(offsetof(NoPltResumeState, active) == 8U, "active offset");
+static_assert(offsetof(NoPltCallArgs, state) == 0U, "state offset");
+static_assert(offsetof(NoPltCallArgs, depth_ptr) == 4U, "depth_ptr offset");
+static_assert(offsetof(NoPltCallArgs, body) == 8U, "body offset");
+static_assert(offsetof(NoPltCallArgs, arg) == 12U, "arg offset");
+static_assert(offsetof(NoPltCallArgs, idx) == 16U, "idx offset");
+
+[[nodiscard]] YUKIIHOOK_NO_SANITIZE_MEMTAG __attribute__((noinline, no_stack_protector)) int
+invoke_no_plt_guarded(NoPltCallArgs* call_args) noexcept {
+  return yukiihook_invoke_no_plt_guarded_i386(call_args);
 }
 #endif
 
 struct ScopedFaultUnblock {
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && defined(SYS_rt_sigprocmask)
   uint64_t prev_mask = 0ULL;
   bool unblocked = false;
   explicit ScopedFaultUnblock(bool allow_sigill) noexcept {
     uint64_t want = (uint64_t{1} << (SIGSEGV - 1)) | (uint64_t{1} << (SIGBUS - 1));
     if (allow_sigill) want |= (uint64_t{1} << (SIGILL - 1));
-    if (raw_sys::raw_call6(__NR_rt_sigprocmask, 0U /* SIG_BLOCK */, 0U,
-                           reinterpret_cast<uintptr_t>(&prev_mask), sizeof(prev_mask)) == 0 &&
-        (prev_mask & want) != 0ULL) {
-      unblocked = raw_sys::raw_call6(__NR_rt_sigprocmask, 1U /* SIG_UNBLOCK */,
-                                     reinterpret_cast<uintptr_t>(&want), 0U, sizeof(want)) == 0;
+    if (raw_sys::sys_sigprocmask64(SIG_BLOCK, nullptr, &prev_mask) && (prev_mask & want) != 0ULL) {
+      unblocked = raw_sys::sys_sigprocmask64(SIG_UNBLOCK, &want, nullptr);
     }
   }
   void restore() noexcept {
     if (unblocked) {
       unblocked = false;
-      (void)raw_sys::raw_call6(__NR_rt_sigprocmask, 2U /* SIG_SETMASK */,
-                               reinterpret_cast<uintptr_t>(&prev_mask), 0U, sizeof(prev_mask));
+      (void)raw_sys::sys_sigprocmask64(SIG_SETMASK, &prev_mask, nullptr);
     }
   }
   ~ScopedFaultUnblock() noexcept { restore(); }
@@ -966,18 +1209,6 @@ struct ScopedFaultUnblock {
   return a_info ? (a.sa_sigaction == b.sa_sigaction) : (a.sa_handler == b.sa_handler);
 }
 
-void restore_saved_sigaction(int sig, const struct sigaction& saved, uint64_t mask64) noexcept {
-  (void)sigaction(sig, &saved, nullptr);
-#if defined(__linux__) && defined(__arm__)
-  if ((saved.sa_flags & SA_SIGINFO) != 0 ||
-      (saved.sa_handler != SIG_DFL && saved.sa_handler != SIG_IGN)) {
-    (void)raw_sys::sys_arm32_widen_sigaction_mask64(sig, mask64);
-  }
-#else
-  (void)mask64;
-#endif
-}
-
 }  // namespace
 #endif  // YUKIIHOOK_ENABLE_SIG_GUARD
 
@@ -988,8 +1219,8 @@ SigGuardGlobal& global_state() noexcept {
 
 #if YUKIIHOOK_ENABLE_SIG_GUARD
 bool enter_sigill_chain(SigGuardGlobal& st, pid_t self, uintptr_t cur_sp,
-                        volatile uint64_t* sentinel_slot, uint64_t gen, bool fault_on_altstack,
-                        bool cur_on_altstack, size_t* slot_out) noexcept {
+                        volatile uint64_t* sentinel_slot, uint64_t gen, bool cur_on_altstack,
+                        size_t* slot_out) noexcept {
   *slot_out = kMaxSigillChainTids;
   if (self <= 0) return true;
   cur_sp = strip_tbi_addr(cur_sp);
@@ -1008,15 +1239,11 @@ bool enter_sigill_chain(SigGuardGlobal& st, pid_t self, uintptr_t cur_sp,
       const uintptr_t prev_sptr = st.ill_chain_sentinel_ptr[idx].load(std::memory_order_acquire);
       const uint64_t prev_gen = st.ill_chain_gen[idx].load(std::memory_order_acquire);
       const bool prev_alt = st.ill_chain_on_altstack[idx].load(std::memory_order_acquire) != 0U;
-      bool stale = false;
-      (void)fault_on_altstack;
-      if (prev_pid != cur_pid || (cur_tp != 0U && prev_tp != 0U && prev_tp != cur_tp)) {
-        stale = true;
-      } else if (prev_sp != 0U && cur_sp != 0U && cur_sp >= prev_sp) {
-        stale = true;
-      } else if (prev_alt && !cur_on_altstack) {
-        stale = true;
-      } else if (prev_sptr != 0U && cur_sp != 0U) {
+      const bool owner_changed =
+          prev_pid != cur_pid || (cur_tp != 0U && prev_tp != 0U && prev_tp != cur_tp);
+      const bool frame_unwound = prev_sp != 0U && cur_sp != 0U && cur_sp >= prev_sp;
+      bool stale = owner_changed || frame_unwound || (prev_alt && !cur_on_altstack);
+      if (!stale && prev_sptr != 0U && cur_sp != 0U) {
         if (prev_sptr <= cur_sp) {
           stale = true;
         } else if ((prev_sptr - cur_sp) < (uintptr_t{16U} << 20U) && (prev_sptr & 7U) == 0U) {
@@ -1123,51 +1350,64 @@ void probe_signal_handler(int sig, siginfo_t* info, void* uctx) {
           uint32_t found = kMaxNestDepth;
           for (uint32_t k = cur_depth; k != 0U; --k) {
             const uint32_t cand = k - 1U;
-            if (slot.armed[cand].load(std::memory_order_acquire) != 0U ||
-                slot.no_plt[cand].active.load(std::memory_order_acquire) != 0U) {
-              found = cand;
-              break;
-            }
+            const bool cand_active = slot.armed[cand].load(std::memory_order_acquire) != 0U ||
+                                     slot.no_plt[cand].active.load(std::memory_order_acquire) != 0U;
+            if (!cand_active) continue;
+            if (sig == SIGILL && slot.catch_sigill[cand] == 0U) continue;
+            found = cand;
+            break;
           }
           if (found < kMaxNestDepth) {
             const uint32_t idx = found;
-            const bool allow_sig = (sig != SIGILL) || (slot.catch_sigill[idx] != 0U);
-            if (allow_sig) {
-              slot.fault_sig[idx] = sig;
-              slot.fault_addr[idx] =
-                  info != nullptr ? reinterpret_cast<uintptr_t>(info->si_addr) : 0U;
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
-              if (uctx != nullptr &&
-                  slot.no_plt[idx].active.exchange(0U, std::memory_order_acq_rel) != 0U) {
-                const uintptr_t resume_pc = slot.no_plt[idx].resume_pc;
-                const uintptr_t resume_sp = slot.no_plt[idx].resume_sp;
-                if (resume_pc != 0U && resume_sp != 0U) {
-                  auto* uc = static_cast<ucontext_t*>(uctx);
-#if defined(__aarch64__)
-                  clear_unwound_mte_stack_tags(static_cast<uintptr_t>(uc->uc_mcontext.sp),
-                                               resume_sp);
-                  uc->uc_mcontext.pc = static_cast<uint64_t>(resume_pc);
-                  uc->uc_mcontext.sp = static_cast<uint64_t>(resume_sp);
-                  uc->uc_mcontext.pstate &= ~uint64_t{0x00000c00U};
-#elif defined(__arm__)
-                  uc->uc_mcontext.arm_pc = static_cast<unsigned long>(resume_pc & ~uintptr_t{1});
-                  uc->uc_mcontext.arm_sp = static_cast<unsigned long>(resume_sp);
-                  uc->uc_mcontext.arm_cpsr &= ~(1UL << 5U);
-                  uc->uc_mcontext.arm_cpsr &= ~0x0600fc00UL;
-#elif defined(__x86_64__)
-                  uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(resume_pc);
-                  uc->uc_mcontext.gregs[REG_RSP] = static_cast<greg_t>(resume_sp);
-#endif
-                  return;
+            slot.fault_sig[idx] = sig;
+            slot.fault_addr[idx] =
+                info != nullptr ? reinterpret_cast<uintptr_t>(info->si_addr) : 0U;
+#if YUKIIHOOK_SIG_GUARD_CONTEXT_RESUME
+            if (uctx != nullptr &&
+                slot.no_plt[idx].active.exchange(0U, std::memory_order_acq_rel) != 0U) {
+              const uintptr_t resume_pc = slot.no_plt[idx].resume_pc;
+              const uintptr_t resume_sp = slot.no_plt[idx].resume_sp;
+              if (resume_pc != 0U && resume_sp != 0U) {
+                for (uint32_t j = idx + 1U; j < cur_depth; ++j) {
+                  slot.armed[j].store(0U, std::memory_order_release);
+                  slot.no_plt[j].active.store(0U, std::memory_order_release);
+                  slot.catch_sigill[j] = 0U;
                 }
-              }
-#else
-              slot.armed[idx].store(0U, std::memory_order_release);
-              slot.depth.store(idx, std::memory_order_release);
-              raw_sys::sys_unblock_signal(sig);
-              siglongjmp(slot.env_stack[idx], 1);
+                slot.depth.store(idx + 1U, std::memory_order_release);
+                auto* uc = static_cast<ucontext_t*>(uctx);
+#if defined(__aarch64__)
+                clear_unwound_mte_stack_tags(static_cast<uintptr_t>(uc->uc_mcontext.sp), resume_sp);
+                uc->uc_mcontext.pc = static_cast<uint64_t>(resume_pc);
+                uc->uc_mcontext.sp = static_cast<uint64_t>(resume_sp);
+                uc->uc_mcontext.pstate &= ~uint64_t{0x00000c00U};
+#elif defined(__arm__)
+                uc->uc_mcontext.arm_pc = static_cast<unsigned long>(resume_pc & ~uintptr_t{1});
+                uc->uc_mcontext.arm_sp = static_cast<unsigned long>(resume_sp);
+                uc->uc_mcontext.arm_cpsr &= ~(1UL << 5U);
+                uc->uc_mcontext.arm_cpsr &= ~0x0600fc00UL;
+#elif defined(__x86_64__)
+                uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(resume_pc);
+                uc->uc_mcontext.gregs[REG_RSP] = static_cast<greg_t>(resume_sp);
+#elif defined(__i386__)
+                uc->uc_mcontext.gregs[REG_EIP] = static_cast<greg_t>(resume_pc);
+                uc->uc_mcontext.gregs[REG_ESP] = static_cast<greg_t>(resume_sp);
 #endif
+                return;
+              }
             }
+#else
+            auto* env = slot.env_stack[idx].load(std::memory_order_relaxed);
+            slot.armed[idx].store(0U, std::memory_order_release);
+            for (uint32_t j = idx + 1U; j < cur_depth; ++j) {
+              slot.armed[j].store(0U, std::memory_order_release);
+              slot.no_plt[j].active.store(0U, std::memory_order_release);
+              slot.catch_sigill[j] = 0U;
+              slot.env_stack[j].store(nullptr, std::memory_order_relaxed);
+            }
+            slot.depth.store(idx, std::memory_order_release);
+            raw_sys::sys_unblock_signal(sig);
+            siglongjmp(*env, 1);
+#endif
           }
         }
         break;
@@ -1183,32 +1423,15 @@ void probe_signal_handler(int sig, siginfo_t* info, void* uctx) {
       }
     }
     const uintptr_t cur_sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
-    bool cur_on_altstack = false;
-    bool fault_on_altstack = false;
     stack_t alt{};
-    if (raw_sys::sys_sigaltstack(nullptr, &alt) == 0 && (alt.ss_flags & SS_ONSTACK) != 0) {
-      cur_on_altstack = true;
-      const uintptr_t alt_lo = reinterpret_cast<uintptr_t>(alt.ss_sp);
-      const uintptr_t alt_hi = alt_lo + alt.ss_size;
-      if (uctx != nullptr && alt_lo < alt_hi) {
-        const auto* uc = static_cast<const ucontext_t*>(uctx);
-        uintptr_t uc_sp = 0U;
-#if defined(__aarch64__) && defined(__linux__)
-        uc_sp = static_cast<uintptr_t>(uc->uc_mcontext.sp);
-#elif defined(__arm__) && defined(__linux__)
-        uc_sp = static_cast<uintptr_t>(uc->uc_mcontext.arm_sp);
-#elif defined(__x86_64__) && defined(__linux__)
-        uc_sp = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RSP]);
-#endif
-        fault_on_altstack = (uc_sp >= alt_lo && uc_sp < alt_hi);
-      }
-    }
+    const bool cur_on_altstack =
+        raw_sys::sys_sigaltstack(nullptr, &alt) == 0 && (alt.ss_flags & SS_ONSTACK) != 0;
     const uint64_t chain_gen =
         st.ill_chain_next_gen.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
     volatile uint64_t chain_sentinel[2] = {kSigillChainSentinelMagic, chain_gen};
     size_t chain_slot = kMaxSigillChainTids;
-    if (!enter_sigill_chain(st, self, cur_sp, chain_sentinel, chain_gen, fault_on_altstack,
-                            cur_on_altstack, &chain_slot)) {
+    if (!enter_sigill_chain(st, self, cur_sp, chain_sentinel, chain_gen, cur_on_altstack,
+                            &chain_slot)) {
       chain_sentinel[0] = 0ULL;
       struct sigaction dfl{};
       dfl.sa_handler = SIG_DFL;
@@ -1276,7 +1499,7 @@ __attribute__((noinline)) bool guarded_run_erased(NoPltBodyFn body_fn, void* bod
 #endif
 
   ScopedFaultUnblock fault_unblock(allow_sigill);
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if YUKIIHOOK_SIG_GUARD_CONTEXT_RESUME
   slot->catch_sigill[idx] = allow_sigill ? 1U : 0U;
   NoPltCallArgs args{&slot->no_plt[idx], &slot->depth, body_fn, body_arg, idx};
   const int faulted = invoke_no_plt_guarded(&args);
@@ -1289,9 +1512,11 @@ __attribute__((noinline)) bool guarded_run_erased(NoPltBodyFn body_fn, void* bod
     }
   }
 #else
+  sigjmp_buf env;
   volatile bool ok = false;
-  if (sigsetjmp(slot->env_stack[idx], 1) == 0) {
+  if (sigsetjmp(env, 1) == 0) {
     slot->catch_sigill[idx] = allow_sigill ? 1U : 0U;
+    slot->env_stack[idx].store(&env, std::memory_order_relaxed);
     slot->armed[idx].store(1U, std::memory_order_release);
     body_fn(body_arg);
     slot->armed[idx].store(0U, std::memory_order_release);
@@ -1304,6 +1529,7 @@ __attribute__((noinline)) bool guarded_run_erased(NoPltBodyFn body_fn, void* bod
     }
     ok = false;
   }
+  slot->env_stack[idx].store(nullptr, std::memory_order_relaxed);
 #endif
   slot->depth.store(idx, std::memory_order_release);
   fault_unblock.restore();
@@ -1319,7 +1545,7 @@ __attribute__((noinline)) bool guarded_run_no_plt_erased(NoPltBodyFn body_fn, vo
                                                          uintptr_t* fault_addr_out,
                                                          bool allow_sigill) noexcept {
   if (fault_addr_out != nullptr) *fault_addr_out = 0U;
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if YUKIIHOOK_SIG_GUARD_CONTEXT_RESUME
   // Caller must invoke ensure_installed() before dropping PROT_EXEC so this path makes zero
   // external PLT calls (no sigaction, sigaltstack, or sigsetjmp).
   if (!global_state().installed.load(std::memory_order_acquire)) {
@@ -1361,7 +1587,7 @@ __attribute__((noinline)) bool guarded_run_no_plt_erased(NoPltBodyFn body_fn, vo
 
 #else  // !YUKIIHOOK_ENABLE_SIG_GUARD
 
-bool enter_sigill_chain(SigGuardGlobal&, pid_t, uintptr_t, volatile uint64_t*, uint64_t, bool, bool,
+bool enter_sigill_chain(SigGuardGlobal&, pid_t, uintptr_t, volatile uint64_t*, uint64_t, bool,
                         size_t* slot_out) noexcept {
   if (slot_out != nullptr) *slot_out = kMaxSigillChainTids;
   return false;
@@ -1392,6 +1618,10 @@ __attribute__((noinline)) bool guarded_run_no_plt_erased(NoPltBodyFn body_fn, vo
 #endif  // YUKIIHOOK_ENABLE_SIG_GUARD
 
 }  // namespace detail
+
+bool recovery_uses_libc() noexcept {
+  return YUKIIHOOK_ENABLE_SIG_GUARD && !YUKIIHOOK_SIG_GUARD_CONTEXT_RESUME;
+}
 
 bool ensure_installed() noexcept {
 #if YUKIIHOOK_ENABLE_SIG_GUARD
@@ -1471,6 +1701,7 @@ bool safe_bytes_equal(uintptr_t src_addr, const void* expected, size_t len) noex
 #if YUKIIHOOK_ENABLE_SIG_GUARD
   if (!detail::global_state().installed.load(std::memory_order_acquire)) {
     uint8_t buf[256];
+    raw_sys::raw_zero_bytes(buf, sizeof(buf));
     const auto* exp = static_cast<const uint8_t*>(expected);
     size_t off = 0U;
     bool all_handled = true;
@@ -1502,6 +1733,7 @@ bool safe_bytes_equal(uintptr_t src_addr, const void* expected, size_t len) noex
   return no_fault && matched;
 #else
   uint8_t buf[256];
+  raw_sys::raw_zero_bytes(buf, sizeof(buf));
   const auto* exp = static_cast<const uint8_t*>(expected);
   size_t off = 0U;
   while (off < len) {
@@ -1528,6 +1760,7 @@ bool safe_bytes_equal_no_plt(uintptr_t src_addr, const void* expected, size_t le
 #if YUKIIHOOK_ENABLE_SIG_GUARD
   if (!detail::global_state().installed.load(std::memory_order_acquire)) {
     uint8_t buf[256];
+    raw_sys::raw_zero_bytes(buf, sizeof(buf));
     const auto* exp = static_cast<const uint8_t*>(expected);
     size_t off = 0U;
     while (off < len) {
@@ -1563,13 +1796,13 @@ bool safe_verify_zero_range(uintptr_t src_addr, size_t len) noexcept {
   if (len == 0U || src_addr == 0U || src_addr > UINTPTR_MAX - len) return false;
 #if YUKIIHOOK_ENABLE_SIG_GUARD
   if (!detail::global_state().installed.load(std::memory_order_acquire)) {
-    uint8_t buf[256];
+    std::array<uint8_t, 256> buf;
     size_t off = 0U;
     bool all_handled = true;
     while (off < len) {
-      const size_t chunk = (len - off) < sizeof(buf) ? (len - off) : sizeof(buf);
+      const size_t chunk = (len - off) < buf.size() ? (len - off) : buf.size();
       bool handled = false;
-      if (!try_passive_read_bytes(src_addr + off, buf, chunk, &handled)) {
+      if (!try_passive_read_bytes(src_addr + off, buf.data(), chunk, &handled)) {
         if (handled) return false;
         all_handled = false;
         break;
@@ -1594,15 +1827,15 @@ bool safe_verify_zero_range(uintptr_t src_addr, size_t len) noexcept {
   });
   return no_fault && all_zero;
 #else
-  uint8_t buf[256];
+  std::array<uint8_t, 256> buf;
   size_t off = 0U;
   while (off < len) {
-    const size_t chunk = (len - off) < sizeof(buf) ? (len - off) : sizeof(buf);
+    const size_t chunk = (len - off) < buf.size() ? (len - off) : buf.size();
     bool handled = false;
-    const bool ok = try_passive_read_bytes(src_addr + off, buf, chunk, &handled);
+    const bool ok = try_passive_read_bytes(src_addr + off, buf.data(), chunk, &handled);
     if (handled) {
       if (!ok) return false;
-    } else if (!passive_read_bytes_fallback_vma(src_addr + off, buf, chunk)) {
+    } else if (!passive_read_bytes_fallback_vma(src_addr + off, buf.data(), chunk)) {
       return false;
     }
     for (size_t i = 0U; i != chunk; ++i) {

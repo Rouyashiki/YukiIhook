@@ -55,6 +55,21 @@ struct yukiihook_c_hook {
   bool restored = false;
   yukiihook::detail::HookPhase phase = yukiihook::detail::HookPhase::Released;
   yukiihook::InstructionSyncPlan sync_plan{};
+#elif defined(__x86_64__) || defined(__i386__)
+  uint8_t* target = nullptr;
+  uint8_t saved[64] = {};
+  uint8_t patch[64] = {};
+  void* trampoline = nullptr;
+  uint64_t trampoline_pool_gen = 0;
+  bool trampoline_pooled = false;
+  bool active = false;
+  bool restored = false;
+  uint8_t patched_size = 0;
+  yukiihook::detail::HookPhase phase = yukiihook::detail::HookPhase::Released;
+  yukiihook::InstructionSyncPlan sync_plan{};
+  void* intel_state = nullptr;
+  // Borrowed from intel_state; the complete installation owns this record.
+  void* intel_original_record = nullptr;
 #else
   void* target = nullptr;
   bool active = false;
@@ -81,6 +96,7 @@ struct yukiihook_c_hook {
   uint16_t copied_size = 0;
   uint16_t tramp_cont_off = 0;
   uint8_t reloc_map_count = 0;
+  uint8_t min_migratable_src_off = 0;
   uint8_t reloc_src_off[64] = {};
   uint16_t reloc_dst_off[64] = {};
   std::atomic<bool> queued_in_tx{false};
@@ -89,6 +105,9 @@ struct yukiihook_c_hook {
   bool embedded_in_chain = false;
   bool bypassed_on_foreign_overwrite = false;
   void* extra_active_pin = nullptr;
+  void* wait_proxy_record = nullptr;
+  void* wait_instrument_record = nullptr;
+  void* wait_extra_pin = nullptr;
   std::atomic<bool> deferred_abandon_queued{false};
   yukiihook_c_hook* deferred_abandon_next = nullptr;
   yukiihook_c_patch_backend backend{};
@@ -236,9 +255,16 @@ void resume_current_transaction(const SuspendedTransactionState& saved) noexcept
 [[nodiscard]] bool in_current_transaction() noexcept;
 using TxLifecycleCallbackFn = void (*)(void* ctx, bool committed) noexcept;
 [[nodiscard]] bool register_tx_lifecycle_callback(TxLifecycleCallbackFn fn, void* ctx) noexcept;
+[[nodiscard]] bool attach_tx_extra_pre_slots(const yukiihook_c_hook* direct_h,
+                                             const yukiihook_c_chain_node* chain_n,
+                                             void** tramp_slot, void* prev_tramp, void** entry_slot,
+                                             void* prev_entry) noexcept;
 
 [[nodiscard]] bool has_active_calls_in_image(uint64_t instance_token, uintptr_t mapping_start,
                                              size_t mapping_size) noexcept;
+[[nodiscard]] bool drain_and_check_intel_retired_in_image(uint64_t instance_token,
+                                                          uintptr_t mapping_start,
+                                                          size_t mapping_size) noexcept;
 [[nodiscard]] bool can_unhook_direct_now(const yukiihook_c_hook* hook) noexcept;
 [[nodiscard]] bool can_unhook_chain_node_now(const yukiihook_c_chain_node* node) noexcept;
 [[nodiscard]] bool can_unhook_chain_now(const void* target, const void* replacement) noexcept;

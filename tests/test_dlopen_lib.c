@@ -4,11 +4,6 @@
 #ifdef _FORTIFY_SOURCE
 #undef _FORTIFY_SOURCE
 #endif
-#define _FORTIFY_SOURCE 0
-
-#if defined(__linux__) && !defined(_GNU_SOURCE)
-#define _GNU_SOURCE
-#endif
 
 #include <dlfcn.h>
 #include <stddef.h>
@@ -27,6 +22,7 @@ typedef int (*has_dtor_cb_fn_t)(void);
 typedef void (*dtor_cb_fn_t)(int, uintptr_t);
 
 static int g_dlopen_ctor_result = 0;
+static unsigned g_dlopen_ctor_count = 0;
 static size_t g_dlopen_ctor_strlen = 0;
 static int g_dlopen_local_arr[8] = {10, 20, 30, 40, 50, 60, 70, 80};
 
@@ -43,12 +39,14 @@ DLOPEN_TEST_EXPORT int yukiihook_dlopen_ctor_probe(int x) {
 }
 
 DLOPEN_TEST_EXPORT int yukiihook_dlopen_get_ctor_result(void) { return g_dlopen_ctor_result; }
+DLOPEN_TEST_EXPORT unsigned yukiihook_dlopen_get_ctor_count(void) { return g_dlopen_ctor_count; }
 
 DLOPEN_TEST_EXPORT size_t yukiihook_dlopen_get_ctor_strlen(void) { return g_dlopen_ctor_strlen; }
 
 DLOPEN_TEST_EXPORT size_t yukiihook_dlopen_measure_str(const char* s) { return strlen(s); }
 
 __attribute__((constructor)) static void yukiihook_dlopen_test_ctor(void) {
+  ++g_dlopen_ctor_count;
   const char* volatile sample = "payload";
   g_dlopen_ctor_result = yukiihook_dlopen_ctor_probe(10);
   g_dlopen_ctor_strlen = strlen(sample);
@@ -70,6 +68,101 @@ DLOPEN_TEST_EXPORT int yukiihook_dlopen_mul(int a, int b) {
   volatile int y = b;
   return x * y;
 }
+
+__attribute__((visibility("hidden"), noinline)) int yukiihook_dlopen_hidden(int x) {
+  __asm__ volatile(".rept 24\nnop\n.endr" : "+r"(x));
+  return x + 9;
+}
+
+DLOPEN_TEST_EXPORT int yukiihook_dlopen_call_hidden(int x) { return yukiihook_dlopen_hidden(x); }
+
+#if defined(__x86_64__)
+__asm__(
+    ".text\n.p2align 4\n"
+    ".type yh_dlopen_call_leaf,@function\nyh_dlopen_call_leaf:\n"
+    ".cfi_startproc\nmov $37,%eax\nret\n.cfi_endproc\n"
+    ".size yh_dlopen_call_leaf,.-yh_dlopen_call_leaf\n"
+    ".globl yukiihook_dlopen_native_call\n"
+    ".type yukiihook_dlopen_native_call,@function\nyukiihook_dlopen_native_call:\n"
+    ".cfi_startproc\nendbr64\npush %rbp\n.cfi_adjust_cfa_offset 8\n"
+    ".cfi_offset %rbp,-16\ncall yh_dlopen_call_leaf\npop %rbp\n"
+    ".cfi_adjust_cfa_offset -8\n.cfi_restore %rbp\nret\n.cfi_endproc\n"
+    ".size yukiihook_dlopen_native_call,.-yukiihook_dlopen_native_call\n");
+#elif defined(__i386__)
+__asm__(
+    ".text\n.p2align 4\n"
+    ".type yh_dlopen_call_leaf,@function\nyh_dlopen_call_leaf:\n"
+    ".cfi_startproc\nmov $37,%eax\nret\n.cfi_endproc\n"
+    ".size yh_dlopen_call_leaf,.-yh_dlopen_call_leaf\n"
+    ".globl yukiihook_dlopen_native_call\n"
+    ".type yukiihook_dlopen_native_call,@function\nyukiihook_dlopen_native_call:\n"
+    ".cfi_startproc\nendbr32\ncall yh_dlopen_call_leaf\nret\n.cfi_endproc\n"
+    ".size yukiihook_dlopen_native_call,.-yukiihook_dlopen_native_call\n");
+#endif
+
+#if defined(__x86_64__)
+__asm__(
+    ".text\n.p2align 4\n"
+    ".globl yukiihook_dlopen_no_cfi\n"
+    ".type yukiihook_dlopen_no_cfi,@function\n"
+    "yukiihook_dlopen_no_cfi:\n"
+    "endbr64\n"
+    ".rept 16\nnop\n.endr\n"
+    "leal 41(%rdi),%eax\n"
+    "ret\n"
+    ".size yukiihook_dlopen_no_cfi,.-yukiihook_dlopen_no_cfi\n");
+#elif defined(__i386__)
+__asm__(
+    ".text\n.p2align 4\n"
+    ".globl yukiihook_dlopen_no_cfi\n"
+    ".type yukiihook_dlopen_no_cfi,@function\n"
+    "yukiihook_dlopen_no_cfi:\n"
+    "endbr32\n"
+    ".rept 16\nnop\n.endr\n"
+    "movl 4(%esp),%eax\n"
+    "addl $41,%eax\n"
+    "ret\n"
+    ".size yukiihook_dlopen_no_cfi,.-yukiihook_dlopen_no_cfi\n");
+#endif
+
+DLOPEN_TEST_EXPORT int yukiihook_dlopen_version_one(int x) {
+  __asm__ volatile(".rept 24\nnop\n.endr" : "+r"(x));
+  return x + 11;
+}
+DLOPEN_TEST_EXPORT int yukiihook_dlopen_version_two(int x) { return x + 22; }
+__asm__(
+    ".symver yukiihook_dlopen_version_one,yukiihook_dlopen_versioned@YUKIIHOOK_TEST_1\n"
+    ".symver yukiihook_dlopen_version_two,yukiihook_dlopen_versioned@@YUKIIHOOK_TEST_2\n");
+DLOPEN_TEST_EXPORT int yukiihook_dlopen_call_version_one(int x) {
+  return yukiihook_dlopen_version_one(x);
+}
+
+#define DLOPEN_BUDGET_TARGET(index)                               \
+  DLOPEN_TEST_EXPORT int yukiihook_dlopen_budget_##index(int x) { \
+    __asm__ volatile(".rept 24\nnop\n.endr" : "+r"(x));           \
+    return x + 100 + (index);                                     \
+  }
+DLOPEN_BUDGET_TARGET(0)
+DLOPEN_BUDGET_TARGET(1)
+DLOPEN_BUDGET_TARGET(2)
+DLOPEN_BUDGET_TARGET(3)
+DLOPEN_BUDGET_TARGET(4)
+DLOPEN_BUDGET_TARGET(5)
+DLOPEN_BUDGET_TARGET(6)
+DLOPEN_BUDGET_TARGET(7)
+DLOPEN_BUDGET_TARGET(8)
+DLOPEN_BUDGET_TARGET(9)
+DLOPEN_BUDGET_TARGET(10)
+DLOPEN_BUDGET_TARGET(11)
+DLOPEN_BUDGET_TARGET(12)
+DLOPEN_BUDGET_TARGET(13)
+DLOPEN_BUDGET_TARGET(14)
+DLOPEN_BUDGET_TARGET(15)
+DLOPEN_BUDGET_TARGET(16)
+DLOPEN_BUDGET_TARGET(17)
+DLOPEN_BUDGET_TARGET(18)
+DLOPEN_BUDGET_TARGET(19)
+#undef DLOPEN_BUDGET_TARGET
 
 DLOPEN_TEST_EXPORT int yukiihook_dlopen_mid_instr(int x) {
 #if defined(__aarch64__) || defined(__arm__)

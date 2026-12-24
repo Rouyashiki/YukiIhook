@@ -9,12 +9,16 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#if defined(__GLIBC__)
+#include <gnu/libc-version.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
 
 #include "arch/arm32.hpp"
 #include "internal/bounds.hpp"
+#include "internal/elf_header.hpp"
 #include "internal/lifecycle.hpp"
 #include "internal/patch_backend.hpp"
 #include "internal/quiesce.hpp"
@@ -42,6 +46,8 @@
 #define __NR_memfd_create 385
 #elif defined(__x86_64__)
 #define __NR_memfd_create 319
+#elif defined(__i386__)
+#define __NR_memfd_create 356
 #endif
 #endif
 
@@ -51,9 +57,41 @@
 
 namespace yukiihook {
 
+namespace {
+[[nodiscard]] uintptr_t pool_code_address(uintptr_t value) noexcept {
+  const uintptr_t raw = strip_pac_insn_ptr(value);
+#if defined(__arm__)
+  return raw & ~uintptr_t{1};
+#else
+  return raw;
+#endif
+}
+}  // namespace
+
 namespace alloc_detail {
 
 namespace {
+
+[[nodiscard]] bool intel_padding_byte(uint8_t byte) noexcept {
+  return byte == 0x90U || byte == 0xccU || byte == 0U;
+}
+
+[[nodiscard]] bool verify_gap_padding(uintptr_t address, size_t size) noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+  if (size == 0U || address > UINTPTR_MAX - size) return false;
+  bool padding = false;
+  const bool readable = sig_guard::guarded_run([&]() noexcept {
+    const auto* bytes = reinterpret_cast<const uint8_t*>(address);
+    for (size_t i = 0; i != size; ++i) {
+      if (!intel_padding_byte(bytes[i])) return;
+    }
+    padding = true;
+  });
+  return readable && padding;
+#else
+  return sig_guard::safe_verify_zero_range(address, size);
+#endif
+}
 
 struct Gap {
   uintptr_t begin = 0;
@@ -61,14 +99,21 @@ struct Gap {
 };
 
 struct PoolPolicyState {
+  static constexpr size_t kMaxStableAnonNames = 32U;
   arena::InternalMutex mutex{};
   uint32_t mapping_mode = YUKIIHOOK_C_POOL_MAP_AUTO;
 #if YUKIIHOOK_ENABLE_VMA_NAMING
   uint32_t name_vmas = 1U;
   char vma_name[32]{"yukiihook"};
+  // Pre-5.17 Android kernels retain the PR_SET_VMA_ANON_NAME userspace pointer
+  // directly on the VMA, so published names stay pinned in immutable storage.
+  char stable_anon_names[kMaxStableAnonNames][32]{{"yukiihook"}};
+  size_t stable_anon_name_count = 1U;
 #else
   uint32_t name_vmas = 0U;
   char vma_name[32]{""};
+  char stable_anon_names[kMaxStableAnonNames][32]{};
+  size_t stable_anon_name_count = 0U;
 #endif
 };
 
@@ -80,13 +125,37 @@ static_assert(std::is_trivially_destructible_v<PoolPolicyState>,
   return state;
 }
 
-void snapshot_pool_policy(uint32_t* mode_out, bool* name_vmas_out, char name_out[32]) noexcept {
+[[nodiscard]] const char* intern_stable_anon_name_locked(PoolPolicyState& st) noexcept {
+  if (st.name_vmas == 0U || st.vma_name[0] == '\0') return nullptr;
+  for (size_t i = 0U; i < st.stable_anon_name_count; ++i) {
+    if (strcmp(st.stable_anon_names[i], st.vma_name) == 0) {
+      return st.stable_anon_names[i];
+    }
+  }
+  if (st.stable_anon_name_count >= PoolPolicyState::kMaxStableAnonNames) return nullptr;
+  char* slot = st.stable_anon_names[st.stable_anon_name_count];
+  memset(slot, 0, sizeof(st.stable_anon_names[0]));
+  size_t len = 0U;
+  while (len + 1U < sizeof(st.stable_anon_names[0]) && st.vma_name[len] != '\0') {
+    slot[len] = st.vma_name[len];
+    ++len;
+  }
+  slot[len] = '\0';
+  ++st.stable_anon_name_count;
+  return slot;
+}
+
+void snapshot_pool_policy(uint32_t* mode_out, bool* name_vmas_out, char name_out[32],
+                          const char** stable_anon_name_out = nullptr) noexcept {
   PoolPolicyState& st = pool_policy_state();
   arena::LockGuard<arena::InternalMutex> lock(st.mutex);
   *mode_out = st.mapping_mode;
-  *name_vmas_out = st.name_vmas != 0U;
+  if (name_vmas_out != nullptr) *name_vmas_out = st.name_vmas != 0U;
   memcpy(name_out, st.vma_name, 32U);
   name_out[31] = '\0';
+  if (stable_anon_name_out != nullptr) {
+    *stable_anon_name_out = intern_stable_anon_name_locked(st);
+  }
 }
 
 std::atomic<int>& memfd_exec_support_state() noexcept {
@@ -187,7 +256,7 @@ void sanitize_memfd_fork_tracker_after_fork_child() noexcept {
 }
 
 [[nodiscard]] bool addr_in_page_span(uintptr_t pc, uintptr_t page_base, size_t page_size) noexcept {
-  const uintptr_t raw = strip_pac_insn_ptr(pc) & ~uintptr_t{1};
+  const uintptr_t raw = pool_code_address(pc);
   return raw >= page_base && raw < page_base + page_size;
 }
 
@@ -246,7 +315,7 @@ void sanitize_memfd_fork_tracker_after_fork_child() noexcept {
     return -1;
   }
 #if defined(__NR_memfd_create) && defined(__linux__) && \
-    (defined(__arm__) || defined(__aarch64__) || defined(__x86_64__))
+    (defined(__arm__) || defined(__aarch64__) || defined(__x86_64__) || defined(__i386__))
 #if YUKIIHOOK_ENABLE_VMA_NAMING
   constexpr const char* kDefaultFdName = "yukiihook";
 #else
@@ -383,7 +452,6 @@ void sanitize_memfd_fork_tracker_after_fork_child() noexcept {
         if (!ioctl_ok) break;
         if (!found || vma.begin >= search_end) {
           record_gap(cursor, search_end);
-          cursor = search_end;
           break;
         }
         if (vma.begin > cursor) {
@@ -391,7 +459,6 @@ void sanitize_memfd_fork_tracker_after_fork_child() noexcept {
           record_gap(cursor, g_end);
         }
         if (vma.end >= search_end) {
-          cursor = search_end;
           break;
         }
         const uintptr_t aligned_end = vma.end <= UINTPTR_MAX - (page_size - 1U)
@@ -412,7 +479,6 @@ void sanitize_memfd_fork_tracker_after_fork_child() noexcept {
   if (!have_gaps) {
     bounds_detail::RawProcReader reader("/proc/self/maps");
     if (reader.valid()) {
-      have_gaps = true;
       uintptr_t cursor = min_page;
       char line[512];
       while (reader.next_line(line, sizeof(line))) {
@@ -495,14 +561,22 @@ struct ScopedUserspacePatchLock {
   }
 };
 
-[[nodiscard]] bool has_system_partition_prefix(const char* path) noexcept {
-  if (path == nullptr || path[0] != '/') return false;
+[[nodiscard]] bool has_deleted_suffix(const char* path) noexcept {
+  if (path == nullptr) return true;
   const size_t len = strlen(path);
-  if (len >= 10U && memcmp(path + len - 10U, " (deleted)", 10U) == 0) return false;
+  return len >= 10U && memcmp(path + len - 10U, " (deleted)", 10U) == 0;
+}
+
+[[nodiscard]] bool has_system_partition_prefix(const char* path) noexcept {
+  if (path == nullptr || path[0] != '/' || has_deleted_suffix(path)) return false;
   return strncmp(path, "/apex/", 6U) == 0 || strncmp(path, "/system/", 8U) == 0 ||
          strncmp(path, "/system_ext/", 12U) == 0 || strncmp(path, "/vendor/", 8U) == 0 ||
          strncmp(path, "/odm/", 5U) == 0 || strncmp(path, "/lib/", 5U) == 0 ||
-         strncmp(path, "/lib64/", 7U) == 0 || strncmp(path, "/usr/lib/", 9U) == 0 ||
+         strncmp(path, "/lib32/", 7U) == 0 || strncmp(path, "/lib64/", 7U) == 0 ||
+         strncmp(path, "/usr/lib/", 9U) == 0 || strncmp(path, "/usr/lib32/", 11U) == 0 ||
+         strncmp(path, "/usr/lib64/", 11U) == 0 ||
+         strncmp(path, "/usr/i386-linux-gnu/lib/", 24U) == 0 ||
+         strncmp(path, "/usr/x86_64-linux-gnu/lib/", 26U) == 0 ||
          strncmp(path, "/usr/aarch64-linux-gnu/lib/", 27U) == 0 ||
          strncmp(path, "/usr/arm-linux-gnueabihf/lib/", 29U) == 0;
 }
@@ -514,8 +588,33 @@ struct ScopedUserspacePatchLock {
   return strcmp(base, "libc.so") == 0 || strcmp(base, "libc.so.6") == 0 ||
          strcmp(base, "libdl.so") == 0 || strcmp(base, "libdl.so.2") == 0 ||
          strcmp(base, "libm.so") == 0 || strcmp(base, "libm.so.6") == 0 ||
+         strcmp(base, "libpthread.so.0") == 0 || strcmp(base, "libgcc_s.so.1") == 0 ||
          strcmp(base, "linker") == 0 || strcmp(base, "linker64") == 0 ||
          strncmp(base, "ld-linux", 8U) == 0;
+}
+
+[[nodiscard]] bool in_active_runtime_libc_dir(const char* path) noexcept {
+#if defined(__GLIBC__)
+  if (path == nullptr || path[0] != '/' || has_deleted_suffix(path)) return false;
+  bounds_detail::ParsedVma vma{};
+  if (!bounds_detail::query_covering_vma(reinterpret_cast<uintptr_t>(::gnu_get_libc_version()),
+                                         &vma) ||
+      vma.path[0] != '/' || has_deleted_suffix(vma.path) || !is_core_immortal_basename(vma.path)) {
+    return false;
+  }
+  const char* slash = strrchr(vma.path, '/');
+  if (slash == nullptr) return false;
+  const size_t dir_len = static_cast<size_t>(slash - vma.path) + 1U;
+  return strlen(path) > dir_len && memcmp(path, vma.path, dir_len) == 0 &&
+         strchr(path + dir_len, '/') == nullptr;
+#else
+  (void)path;
+  return false;
+#endif
+}
+
+[[nodiscard]] bool is_trusted_system_path(const char* path) noexcept {
+  return has_system_partition_prefix(path) || in_active_runtime_libc_dir(path);
 }
 
 #if YUKIIHOOK_ENABLE_SYMBOL_HOOK
@@ -593,7 +692,7 @@ __attribute__((noinline)) bool peer_stacks_reference_inverted_range(uintptr_t in
         while (*p == ' ') ++p;
         ++field;
       }
-      const uintptr_t pc = strip_pac_insn_ptr(static_cast<uintptr_t>(kstkeip)) & ~uintptr_t{1};
+      const uintptr_t pc = pool_code_address(static_cast<uintptr_t>(kstkeip));
       if (pc >= (~inv_lo) && pc < (~inv_hi)) {
         busy = true;
         break;
@@ -607,15 +706,15 @@ __attribute__((noinline)) bool peer_stacks_reference_inverted_range(uintptr_t in
         continue;
       }
       constexpr size_t kMaxStackScanBytes = 2097152U;
-      const uintptr_t end =
-          (vma.end - sp > kMaxStackScanBytes) ? (sp + kMaxStackScanBytes) : vma.end;
+      const uintptr_t vma_hi = raw_sys::clamp_stack_vma_end(vma.begin, vma.end, sp);
+      const uintptr_t end = (vma_hi - sp > kMaxStackScanBytes) ? (sp + kMaxStackScanBytes) : vma_hi;
       bool hit = false;
 #if YUKIIHOOK_ENABLE_SIG_GUARD
       raw_sys::ScopedMteTagCheckOverride mte_tco;
       const bool ok = sig_guard::guarded_run([sp, end, inv_lo, inv_hi, &hit]() noexcept {
         for (uintptr_t a = sp; a + sizeof(uintptr_t) <= end; a += sizeof(uintptr_t)) {
           const uintptr_t w = raw_sys::raw_load_untagged_uptr(a);
-          const uintptr_t code = strip_pac_insn_ptr(w) & ~uintptr_t{1};
+          const uintptr_t code = pool_code_address(w);
           if (code >= (~inv_lo) && code < (~inv_hi)) {
             hit = true;
             return;
@@ -633,7 +732,7 @@ __attribute__((noinline)) bool peer_stacks_reference_inverted_range(uintptr_t in
           break;
         }
         for (size_t i = 0U; i != n; ++i) {
-          const uintptr_t code = strip_pac_insn_ptr(words[i]) & ~uintptr_t{1};
+          const uintptr_t code = pool_code_address(words[i]);
           if (code >= (~inv_lo) && code < (~inv_hi)) {
             hit = true;
             break;
@@ -710,7 +809,7 @@ __attribute__((noinline)) bool peer_stacks_reference_inverted_range(uintptr_t in
           kstkeip = (kstkeip * 10ULL) + static_cast<uint64_t>(*p - '0');
           ++p;
         }
-        const uintptr_t pc = static_cast<uintptr_t>(kstkeip) & ~uintptr_t{1};
+        const uintptr_t pc = pool_code_address(static_cast<uintptr_t>(kstkeip));
         if (pc >= start && pc < end) {
           busy = true;
           break;
@@ -740,10 +839,10 @@ __attribute__((noinline)) bool peer_stacks_reference_inverted_range(uintptr_t in
   return false;
 }
 
-[[nodiscard]] bool no_external_code_refs_to_cave(uintptr_t seg_lo, uintptr_t seg_hi,
-                                                 uintptr_t sym_lo, uintptr_t sym_hi,
-                                                 uintptr_t cave_begin,
-                                                 uintptr_t cave_end) noexcept {
+[[maybe_unused, nodiscard]] bool no_external_code_refs_to_cave(uintptr_t seg_lo, uintptr_t seg_hi,
+                                                               uintptr_t sym_lo, uintptr_t sym_hi,
+                                                               uintptr_t cave_begin,
+                                                               uintptr_t cave_end) noexcept {
   if (seg_lo >= seg_hi || cave_begin >= cave_end) return false;
 #if defined(__aarch64__)
   bool clean = false;
@@ -831,6 +930,64 @@ __attribute__((noinline)) bool peer_stacks_reference_inverted_range(uintptr_t in
   return false;
 #endif
 }
+
+#if defined(__x86_64__) || defined(__i386__)
+[[nodiscard]] bool no_external_intel_image_refs(uintptr_t load_bias, const ElfW(Phdr) * phdrs,
+                                                size_t phnum, const sym_cache::CacheBlob& blob,
+                                                uintptr_t sym_lo, uintptr_t sym_hi,
+                                                uintptr_t cave_begin, uintptr_t cave_end) noexcept {
+  constexpr size_t kMaxSymbols = 65536U;
+  constexpr uint64_t kMaxScanBytes = uint64_t{32U} * 1024U * 1024U;
+  if (blob.sym_count == 0U || blob.sym_count > kMaxSymbols) return false;
+  struct ScopedRanges {
+    IntelCodeRange* data;
+    ~ScopedRanges() { arena::free_bytes(data); }
+  } ranges{static_cast<IntelCodeRange*>(
+      arena::alloc_bytes(static_cast<size_t>(blob.sym_count) * sizeof(IntelCodeRange)))};
+  if (ranges.data == nullptr) return false;
+  bool proven = false;
+  const bool readable = sig_guard::guarded_run([&]() noexcept {
+    uint64_t total_bytes = 0U;
+    bool have_code = false;
+    for (size_t p = 0; p < phnum; ++p) {
+      const auto& ph = phdrs[p];
+      if (ph.p_type != PT_LOAD || (ph.p_flags & PF_X) == 0U || ph.p_memsz == 0U) continue;
+      if ((ph.p_flags & PF_R) == 0U || ph.p_vaddr > UINTPTR_MAX - load_bias ||
+          ph.p_memsz > UINTPTR_MAX - (load_bias + ph.p_vaddr) ||
+          ph.p_memsz > kMaxScanBytes - total_bytes)
+        return;
+      total_bytes += ph.p_memsz;
+      const uintptr_t begin = load_bias + static_cast<uintptr_t>(ph.p_vaddr);
+      const uintptr_t end = begin + static_cast<uintptr_t>(ph.p_memsz);
+      size_t count = 0U;
+      for (uint32_t i = 0; i < blob.sym_count; ++i) {
+        const auto& symbol = blob.syms()[i];
+        if (!sym_cache::is_code_sym(symbol.info) || symbol.shndx == SHN_UNDEF) continue;
+        const uint64_t bias = symbol.shndx == SHN_ABS ? 0U : load_bias;
+        if (symbol.value > UINTPTR_MAX - bias || symbol.size > UINTPTR_MAX - (bias + symbol.value))
+          return;
+        const uint64_t first = bias + symbol.value;
+        const uint64_t last = first + symbol.size;
+        if (first >= end || (last <= begin && first < begin)) continue;
+        if (symbol.size == 0U || first < begin || last > end) return;
+        new (&ranges.data[count++]) IntelCodeRange{first, last};
+      }
+      std::sort(ranges.data, ranges.data + count,
+                [](const IntelCodeRange& a, const IntelCodeRange& b) {
+                  return a.begin < b.begin || (a.begin == b.begin && a.end < b.end);
+                });
+      constexpr auto mode = sizeof(void*) == 8U ? arch::x86::Mode::kX64 : arch::x86::Mode::kX86;
+      if (intel_buffer_has_external_ref_to_cave(
+              mode, reinterpret_cast<const uint8_t*>(begin), static_cast<size_t>(end - begin),
+              begin, ranges.data, count, sym_lo, sym_hi, cave_begin, cave_end))
+        return;
+      have_code = true;
+    }
+    proven = have_code;
+  });
+  return readable && proven;
+}
+#endif
 #endif  // YUKIIHOOK_ENABLE_SYMBOL_HOOK
 
 struct ElfGapCandidate {
@@ -869,6 +1026,9 @@ struct ElfGapCandidate {
       bool covers_preferred = false;
       for (size_t i = 0; i != phnum; ++i) {
         if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0U) continue;
+        if (phdrs[i].p_vaddr > UINTPTR_MAX - load_bias ||
+            phdrs[i].p_memsz > UINTPTR_MAX - (load_bias + phdrs[i].p_vaddr))
+          return;
         const uintptr_t sb = load_bias + static_cast<uintptr_t>(phdrs[i].p_vaddr);
         const uintptr_t se = sb + static_cast<uintptr_t>(phdrs[i].p_memsz);
         if (sb >= se) continue;
@@ -877,7 +1037,9 @@ struct ElfGapCandidate {
         if (preferred >= sb && preferred < se) covers_preferred = true;
       }
       if ((!covers_preferred && !immortal_dso) || img_lo >= img_hi) return;
-      if (img_hi <= min_addr || img_lo > max_addr) return;
+      if (img_hi > UINTPTR_MAX - (page_size - 1U) ||
+          ((img_hi + page_size - 1U) & ~(page_size - 1U)) <= min_addr || img_lo > max_addr)
+        return;
 
       for (size_t i = 0; i != phnum; ++i) {
         if (phdrs[i].p_type != PT_LOAD || (phdrs[i].p_flags & (PF_X | PF_R)) != (PF_X | PF_R) ||
@@ -886,51 +1048,77 @@ struct ElfGapCandidate {
         }
         const uintptr_t seg_end = load_bias + static_cast<uintptr_t>(phdrs[i].p_vaddr) +
                                   static_cast<uintptr_t>(phdrs[i].p_memsz);
+        if (seg_end > UINTPTR_MAX - (page_size - 1U)) continue;
         const uintptr_t page_end = (seg_end + page_size - 1U) & ~(page_size - 1U);
         uintptr_t gap_limit = page_end;
         for (size_t j = 0; j != phnum; ++j) {
           if (j == i || phdrs[j].p_type != PT_LOAD || phdrs[j].p_memsz == 0U) continue;
           const uintptr_t other_begin = load_bias + static_cast<uintptr_t>(phdrs[j].p_vaddr);
+          const uintptr_t other_end = other_begin + static_cast<uintptr_t>(phdrs[j].p_memsz);
+          if (other_begin < seg_end && other_end > seg_end) gap_limit = seg_end;
           if (other_begin >= seg_end && other_begin < gap_limit) {
             gap_limit = other_begin;
           }
         }
+#if defined(__x86_64__) || defined(__i386__)
+        const uintptr_t gap_begin = std::max(seg_end, min_addr);
+#else
         const uintptr_t gap_begin = (seg_end + 15U) & ~uintptr_t{15U};
+#endif
         if (gap_limit <= gap_begin || gap_limit - gap_begin < slot_size) continue;
         const uintptr_t page_base = page_end - page_size;
         if (gap_begin < page_base) continue;
         const size_t slots = std::min((gap_limit - gap_begin) / slot_size, max_slots_per_page);
         if (slots == 0U) continue;
+#if defined(__x86_64__) || defined(__i386__)
+        const uintptr_t cand_end = gap_limit;
+#else
         const uintptr_t cand_end = gap_begin + (slots * slot_size);
+#endif
         if (cand_end <= min_addr || gap_begin > max_addr) continue;
         bounds_detail::ParsedVma vma{};
         if (!bounds_detail::query_covering_vma(page_base, &vma) || !vma.is_private ||
             vma.is_deleted || (vma.prot & (PROT_READ | PROT_EXEC)) != (PROT_READ | PROT_EXEC) ||
-            page_base < vma.begin) {
+            page_base < vma.begin || page_end > vma.end) {
           continue;
         }
         const uint64_t page_file_off = vma.offset + static_cast<uint64_t>(page_base - vma.begin);
+#if defined(__x86_64__) || defined(__i386__)
+        // Byte-granular placements need independent receipts: a grid rooted at
+        // the first candidate would hide other rel8-reachable or unaligned runs.
+        const size_t candidates = static_cast<size_t>(gap_limit - gap_begin - slot_size) + 1U;
+        for (size_t s = 0; s != candidates; ++s) {
+          const uintptr_t slot_addr = gap_begin + s;
+#else
         for (size_t s = 0; s != slots; ++s) {
           const uintptr_t slot_addr = gap_begin + (s * slot_size);
+#endif
           if (slot_addr < min_addr || slot_addr > max_addr || !accept_fn(slot_addr, accept_ctx)) {
             continue;
           }
           if (borrowed_region_registry().overlaps(slot_addr, slot_addr + slot_size)) continue;
           const uintptr_t dist =
               slot_addr < preferred ? preferred - slot_addr : slot_addr - preferred;
-          if (dist < best.dist && sig_guard::safe_verify_zero_range(slot_addr, slot_size)) {
-            best = {gap_begin,
-                    page_base,
-                    slots,
-                    instance_token,
-                    inode != 0ULL ? inode : vma.inode,
-                    page_file_off,
-                    inode != 0ULL ? dev_maj : vma.dev_major,
-                    inode != 0ULL ? dev_min : vma.dev_minor,
-                    img_lo,
-                    img_hi,
-                    dist,
-                    immortal_dso && !covers_preferred};
+          if (dist < best.dist && verify_gap_padding(slot_addr, slot_size)) {
+            best = {
+#if defined(__x86_64__) || defined(__i386__)
+                slot_addr,
+                page_base,
+                1U,
+#else
+                gap_begin,
+                page_base,
+                slots,
+#endif
+                instance_token,
+                inode != 0ULL ? inode : vma.inode,
+                page_file_off,
+                inode != 0ULL ? dev_maj : vma.dev_major,
+                inode != 0ULL ? dev_min : vma.dev_minor,
+                img_lo,
+                img_hi,
+                dist,
+                immortal_dso && !covers_preferred};
           }
         }
       }
@@ -952,7 +1140,8 @@ struct ElfGapCandidate {
       uintptr_t min_addr;
       uintptr_t max_addr;
       uintptr_t preferred;
-    } dctx{&consider_phdrs, min_addr, max_addr, preferred};
+      size_t page_size;
+    } dctx{&consider_phdrs, min_addr, max_addr, preferred, page_size};
     (void)system_phdr::iterate(
         [](struct dl_phdr_info* info, size_t, void* raw) -> int {
           if (info == nullptr || info->dlpi_phdr == nullptr || info->dlpi_phnum == 0U ||
@@ -968,7 +1157,10 @@ struct ElfGapCandidate {
             const uintptr_t sb = lb + static_cast<uintptr_t>(info->dlpi_phdr[i].p_vaddr);
             const uintptr_t se = sb + static_cast<uintptr_t>(info->dlpi_phdr[i].p_memsz);
             if (c->preferred >= sb && c->preferred < se) covers_pref = true;
-            if (se >= c->min_addr && sb <= c->max_addr) near_window = true;
+            if (se <= UINTPTR_MAX - (c->page_size - 1U) &&
+                ((se + c->page_size - 1U) & ~(c->page_size - 1U)) > c->min_addr &&
+                sb <= c->max_addr)
+              near_window = true;
           }
           if (!near_window) return 0;
           const bool immortal =
@@ -993,7 +1185,7 @@ struct ElfGapCandidate {
         const bool same_target_file =
             have_vma && target_vma.inode != 0ULL && vma.inode == target_vma.inode &&
             vma.dev_major == target_vma.dev_major && vma.dev_minor == target_vma.dev_minor;
-        const bool cand_immortal_path = !same_target_file && has_system_partition_prefix(vma.path);
+        const bool cand_immortal_path = !same_target_file && is_trusted_system_path(vma.path);
         if (!same_target_file && !cand_immortal_path) continue;
         uintptr_t load_bias = 0;
         const ElfW(Phdr)* phdrs = nullptr;
@@ -1002,9 +1194,9 @@ struct ElfGapCandidate {
         (void)sig_guard::guarded_run([&]() noexcept {
           if (vma.end - vma.begin < sizeof(ElfW(Ehdr))) return;
           const auto* eh = reinterpret_cast<const ElfW(Ehdr)*>(vma.begin);
-          constexpr uint8_t kWantClass = sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32;
-          if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != kWantClass ||
-              eh->e_phentsize != sizeof(ElfW(Phdr)) || eh->e_phnum == 0U || eh->e_phnum > 64U) {
+
+          if (!elf_detail::is_native_header(*eh) || eh->e_phentsize != sizeof(ElfW(Phdr)) ||
+              eh->e_phnum == 0U || eh->e_phnum > 64U) {
             return;
           }
           const size_t ph_bytes = static_cast<size_t>(eh->e_phnum) * sizeof(ElfW(Phdr));
@@ -1059,6 +1251,7 @@ struct DeadInitCaveCandidate {
   uintptr_t sym_hi = 0;
   uintptr_t dist = UINTPTR_MAX;
   DeadInitKind kind = DeadInitKind::kNone;
+  bool intel_refs_proven = false;
 };
 
 [[nodiscard]] __attribute__((noinline)) DeadInitCaveCandidate find_best_dead_init_cave_candidate(
@@ -1117,7 +1310,8 @@ struct DeadInitCaveCandidate {
         const bool exact_vma_start =
             fvma.begin == img_lo && strstr(info->dlpi_name, "!/") == nullptr;
         sym_cache::ScopedBlobRef blob_ref = sym_cache::acquire_cached_elf(
-            info->dlpi_name, exact_vma_start ? fvma.offset : 0ULL, exact_vma_start, true);
+            info->dlpi_name, exact_vma_start ? fvma.offset : 0ULL, exact_vma_start, true,
+            fvma.inode, fvma.dev_major, fvma.dev_minor);
         const sym_cache::CacheBlob* blob = blob_ref.get();
         if (blob == nullptr) return 0;
 
@@ -1132,10 +1326,12 @@ struct DeadInitCaveCandidate {
           const DeadInitKind kind = classify_dead_init_symbol(strtab + sym.name_off);
           if (kind == DeadInitKind::kNone) continue;
           const uintptr_t sym_lo =
-              (sym.shndx == SHN_ABS ? static_cast<uintptr_t>(sym.value)
-                                    : (lb + static_cast<uintptr_t>(sym.value))) &
-              ~uintptr_t{1};
+              pool_code_address(sym.shndx == SHN_ABS ? static_cast<uintptr_t>(sym.value)
+                                                     : (lb + static_cast<uintptr_t>(sym.value)));
           const uintptr_t sym_hi = sym_lo + static_cast<uintptr_t>(sym.size);
+          if (sym_hi <= sym_lo || sym.size > UINTPTR_MAX ||
+              (sym.shndx != SHN_ABS && sym.value > UINTPTR_MAX - lb))
+            continue;
           if (c->preferred >= sym_lo && c->preferred < sym_hi) continue;
           uintptr_t exec_lo = 0U;
           uintptr_t exec_hi = 0U;
@@ -1153,8 +1349,13 @@ struct DeadInitCaveCandidate {
             }
           }
           if (exec_lo >= exec_hi) continue;
+#if defined(__x86_64__) || defined(__i386__)
+          const uintptr_t raw_begin = std::max(sym_lo + 16U, c->min_addr);
+          const uintptr_t raw_end = sym_hi - 16U;
+#else
           const uintptr_t raw_begin = (sym_lo + 16U + 15U) & ~uintptr_t{15U};
           const uintptr_t raw_end = (sym_hi - 16U) & ~uintptr_t{15U};
+#endif
           if (raw_end <= raw_begin || raw_end - raw_begin < c->slot_size) continue;
           const uintptr_t page_base = raw_begin & ~(c->page_size - 1U);
           const uintptr_t page_end = page_base + c->page_size;
@@ -1171,18 +1372,49 @@ struct DeadInitCaveCandidate {
           }
           const uint64_t page_file_off =
               cvma.offset + static_cast<uint64_t>(page_base - cvma.begin);
+#if defined(__x86_64__) || defined(__i386__)
+          // Prove the complete candidate run once, rather than re-scanning the
+          // image for every possible byte-aligned receipt within that run.
+          if (!no_external_intel_image_refs(lb, info->dlpi_phdr, info->dlpi_phnum, *blob, sym_lo,
+                                            sym_hi, raw_begin, cave_end))
+            continue;
+          const size_t candidates = static_cast<size_t>(cave_end - raw_begin - c->slot_size) + 1U;
+          for (size_t s = 0U; s != candidates; ++s) {
+            const uintptr_t cand = raw_begin + s;
+#else
           for (size_t s = 0U; s != slots; ++s) {
             const uintptr_t cand = raw_begin + (s * c->slot_size);
+#endif
             if (cand < c->min_addr || cand > c->max_addr || !c->accept_fn(cand, c->accept_ctx)) {
               continue;
             }
             if (borrowed_region_registry().overlaps(cand, cand + c->slot_size)) continue;
             const uintptr_t dist = cand < c->preferred ? c->preferred - cand : cand - c->preferred;
             if (dist < c->best->dist) {
+#if defined(__x86_64__) || defined(__i386__)
+              *c->best = {cand,
+                          cand + c->slot_size,
+                          page_base,
+                          1U,
+                          cvma.inode,
+                          page_file_off,
+                          cvma.dev_major,
+                          cvma.dev_minor,
+                          img_lo,
+                          img_hi,
+                          exec_lo,
+                          exec_hi,
+                          sym_lo,
+                          sym_hi,
+                          dist,
+                          kind,
+                          true};
+#else
               *c->best = {raw_begin,  cave_end,      page_base,      slots,
                           cvma.inode, page_file_off, cvma.dev_major, cvma.dev_minor,
                           img_lo,     img_hi,        exec_lo,        exec_hi,
                           sym_lo,     sym_hi,        dist,           kind};
+#endif
             }
           }
         }
@@ -1193,15 +1425,163 @@ struct DeadInitCaveCandidate {
   if (best.cave_begin == 0U || best.slot_count == 0U) return {};
   if (!dead_init_phase_completed(best.kind, best.img_lo, best.img_hi)) return {};
   if (any_thread_pc_in_range(best.sym_lo, best.sym_hi)) return {};
+#if defined(__x86_64__) || defined(__i386__)
+  if (!best.intel_refs_proven) return {};
+#else
   if (!no_external_code_refs_to_cave(best.exec_lo, best.exec_hi, best.sym_lo, best.sym_hi,
                                      best.cave_begin, best.cave_end)) {
     return {};
   }
+#endif
   return best;
 #endif
 }
 
 }  // namespace
+
+bool intel_buffer_has_external_ref_to_cave(arch::x86::Mode mode, const uint8_t* bytes, size_t size,
+                                           uint64_t address, const IntelCodeRange* functions,
+                                           size_t count, uint64_t sym_begin, uint64_t sym_end,
+                                           uint64_t cave_begin, uint64_t cave_end) noexcept {
+  using namespace arch::x86;
+  constexpr size_t kMaxScanBytes = size_t{32U} * 1024U * 1024U;
+  constexpr size_t kMaxFunctions = 65536U;
+  const uint64_t mask = mode == Mode::kX64 ? UINT64_MAX : UINT32_MAX;
+  if ((mode != Mode::kX64 && mode != Mode::kX86) || bytes == nullptr || size == 0U ||
+      size > kMaxScanBytes || address > mask || size > mask - address || functions == nullptr ||
+      count == 0U || count > kMaxFunctions || sym_begin >= sym_end || sym_end > mask ||
+      cave_begin < sym_begin || cave_end > sym_end || cave_begin >= cave_end) {
+    return true;
+  }
+  const uint64_t end = address + size;
+  for (size_t i = 0U; i < count; ++i) {
+    const auto& function = functions[i];
+    if (function.begin < address || function.begin >= function.end || function.end > end)
+      return true;
+    if (i != 0U && function.begin < functions[i - 1U].end &&
+        (function.begin != functions[i - 1U].begin || function.end != functions[i - 1U].end))
+      return true;
+  }
+  const auto overlaps = [&](uint64_t target, uint64_t width) noexcept {
+    return target < cave_end && (target > mask - width || target + width > cave_begin);
+  };
+  const auto padding = [&](uint64_t begin, uint64_t limit) noexcept {
+    for (uint64_t pc = begin; pc < limit; ++pc) {
+      if (!intel_padding_byte(bytes[static_cast<size_t>(pc - address)])) return false;
+    }
+    return true;
+  };
+  uint64_t cursor = address;
+  size_t decode_budget = kMaxScanBytes;
+  bool have_excluded_function = false;
+  for (size_t i = 0; i < count; ++i) {
+    const auto& function = functions[i];
+    if (function.begin < address || function.begin >= function.end || function.end > end)
+      return true;
+    if (i != 0U && function.begin == functions[i - 1U].begin &&
+        function.end == functions[i - 1U].end)
+      continue;
+    if (function.begin < cursor || !padding(cursor, function.begin)) return true;
+    cursor = function.end;
+    if (function.begin == sym_begin && function.end == sym_end) {
+      have_excluded_function = true;
+      continue;
+    }
+    if (function.begin < sym_end && sym_begin < function.end) return true;
+
+    bool terminal = false;
+    for (uint64_t pc = function.begin; pc < function.end;) {
+      const auto* instruction = bytes + static_cast<size_t>(pc - address);
+      DecodedInsn decoded{};
+      if (decode_budget-- == 0U ||
+          decode_one(mode, instruction, static_cast<size_t>(function.end - pc), pc, &decoded) !=
+              Error::kNone ||
+          decoded.length == 0U)
+        return true;
+      const bool legacy = decoded.encoding == Encoding::kLegacy;
+      const bool ff = legacy && decoded.map == 0U && decoded.opcode == 0xffU;
+      const uint8_t group =
+          decoded.modrm_offset != 0U ? (instruction[decoded.modrm_offset] >> 3U) & 7U : 0U;
+      // Unknown register/GOT targets cannot establish an absence of incoming
+      // edges. The direct-edge check below never treats a pointer slot as a PC.
+      if (ff && group >= 2U && group <= 5U) return true;
+      const bool direct =
+          decoded.relative_ip_size != 0U && !decoded.is_rip_relative &&
+          (decoded.reference == Reference::kBranch || decoded.reference == Reference::kCall);
+      if (direct) {
+        if (overlaps(decoded.target, 1U)) return true;
+        if (decoded.target >= address && decoded.target < end) {
+          // Direct transfers within a function must land at real instruction
+          // boundaries; cross-function transfers must use a declared entry.
+          bool boundary = false;
+          if (decoded.target >= function.begin && decoded.target < function.end) {
+            uint64_t check = function.begin;
+            while (check < decoded.target) {
+              DecodedInsn prior{};
+              if (decode_budget-- == 0U ||
+                  decode_one(mode, bytes + static_cast<size_t>(check - address),
+                             static_cast<size_t>(decoded.target - check), check,
+                             &prior) != Error::kNone ||
+                  prior.length == 0U)
+                return true;
+              check += prior.length;
+            }
+            boundary = check == decoded.target;
+          } else {
+            const auto* found = std::lower_bound(
+                functions, functions + count, decoded.target,
+                [](const IntelCodeRange& range, uint64_t target) { return range.begin < target; });
+            boundary = found != functions + count && found->begin == decoded.target;
+          }
+          if (!boundary) return true;
+        }
+      }
+      if (decoded.reference == Reference::kAddress && overlaps(decoded.target, 1U)) return true;
+      const bool memory = decoded.modrm_offset != 0U && instruction[decoded.modrm_offset] < 0xc0U &&
+                          !decoded.is_endbr;
+      const bool moffs =
+          legacy && decoded.map == 0U && decoded.opcode >= 0xa0U && decoded.opcode <= 0xa3U;
+      const bool nop = legacy && decoded.map == 1U && decoded.opcode == 0x1fU;
+      // Segmented moffs has no ModR/M. Its encoded offset cannot prove the
+      // effective address without the executing thread's segment base.
+      if ((memory || moffs) && !nop && decoded.reference == Reference::kNone) return true;
+      if (decoded.reference == Reference::kMemory) {
+        // Register bit indexes and architectural state saves have no bounded
+        // access width here. Other decoded scalar/vector operands fit 128 B.
+        if (legacy && decoded.map == 1U &&
+            (decoded.opcode == 0xaeU || decoded.opcode == 0xc7U || decoded.opcode == 0xa3U ||
+             decoded.opcode == 0xabU || decoded.opcode == 0xb3U || decoded.opcode == 0xbbU))
+          return true;
+        if (overlaps(decoded.target,
+                     decoded.is_pointer_load ? (mode == Mode::kX64 ? 8U : 4U) : 128U))
+          return true;
+      }
+      if (legacy && decoded.map == 0U &&
+          ((decoded.opcode >= 0xa4U && decoded.opcode <= 0xa7U) ||
+           (decoded.opcode >= 0xaaU && decoded.opcode <= 0xafU) || decoded.opcode == 0xd7U))
+        return true;  // Implicit string/XLAT operands have no static address.
+      if (!direct && decoded.imm_size >= 4U) {
+        uint64_t immediate = 0U;
+        for (size_t j = 0U; j < decoded.imm_size; ++j)
+          immediate |= uint64_t{instruction[decoded.imm_offset + j]} << (j * 8U);
+        if (overlaps(immediate, 128U)) return true;
+        if (mode == Mode::kX64 && decoded.imm_size == 4U &&
+            (immediate & UINT64_C(0x80000000)) != 0U &&
+            overlaps(immediate | UINT64_C(0xffffffff00000000), 128U))
+          return true;
+      }
+      terminal =
+          decoded.is_ret ||
+          (direct && decoded.map == 0U && (decoded.opcode == 0xe9U || decoded.opcode == 0xebU)) ||
+          (legacy && decoded.map == 1U && decoded.opcode == 0x0bU) ||
+          (legacy && decoded.map == 0U && decoded.opcode == 0xccU);
+      pc += decoded.length;
+    }
+    if (!terminal) return true;  // No fallthrough into an unowned padding range.
+  }
+  if (sym_begin < end && address < sym_end && !have_excluded_function) return true;
+  return !padding(cursor, end);
+}
 
 uint64_t monotonic_ns() { return raw_sys::sys_clock_monotonic_ns(); }
 
@@ -1233,7 +1613,8 @@ uint64_t ready_ns_after(uint64_t grace_ns) noexcept {
 
 void ScopedAsyncSignalMask::engage() noexcept {
   if (active) return;
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
   constexpr uint64_t kUnblockedFaults =
       (uint64_t{1} << (SIGSEGV - 1)) | (uint64_t{1} << (SIGBUS - 1)) |
       (uint64_t{1} << (SIGILL - 1)) | (uint64_t{1} << (SIGFPE - 1)) |
@@ -1267,7 +1648,8 @@ void ScopedAsyncSignalMask::engage() noexcept {
 void ScopedAsyncSignalMask::restore() noexcept {
   if (!active) return;
   active = false;
-#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__aarch64__) || defined(__arm__) || defined(__x86_64__) || defined(__i386__))
   (void)raw_sys::raw_call6(__NR_rt_sigprocmask, 2U /* SIG_SETMASK */,
                            reinterpret_cast<uintptr_t>(&saved_kset), 0U, sizeof(uint64_t));
 #else
@@ -1277,7 +1659,7 @@ void ScopedAsyncSignalMask::restore() noexcept {
 
 bool is_immortal_system_elf(const char* path, uintptr_t load_bias, const ElfW(Phdr) * phdrs,
                             size_t phnum) noexcept {
-  if (!has_system_partition_prefix(path)) return false;
+  if (!is_trusted_system_path(path)) return false;
   if (is_core_immortal_basename(path)) return true;
   if (phdrs == nullptr || phnum == 0U || phnum > 64U) return false;
   bool nodelete = false;
@@ -1329,7 +1711,8 @@ DeadInitKind classify_dead_init_symbol(const char* name) noexcept {
 
 bool page_contains_patcher_code(uintptr_t page_base, size_t page_size,
                                 uintptr_t caller_ret_pc) noexcept {
-#if defined(__linux__) && (defined(__arm__) || defined(__aarch64__) || defined(__x86_64__))
+#if defined(__linux__) && \
+    (defined(__arm__) || defined(__aarch64__) || defined(__x86_64__) || defined(__i386__))
   const uintptr_t sys_pc = reinterpret_cast<uintptr_t>(raw_sys::raw_call6);
 #else
   const uintptr_t sys_pc = reinterpret_cast<uintptr_t>(mprotect);
@@ -1344,10 +1727,10 @@ bool page_contains_patcher_code(uintptr_t page_base, size_t page_size,
   }
   bounds_detail::ParsedVma vma{};
   if (bounds_detail::query_covering_vma(page_base, &vma)) {
-    const uintptr_t s_raw = strip_pac_insn_ptr(self_pc) & ~uintptr_t{1};
-    const uintptr_t r_raw = strip_pac_insn_ptr(sys_pc) & ~uintptr_t{1};
-    const uintptr_t c_raw = strip_pac_insn_ptr(caller_ret_pc) & ~uintptr_t{1};
-    const uintptr_t h_raw = strip_pac_insn_ptr(sig_pc) & ~uintptr_t{1};
+    const uintptr_t s_raw = pool_code_address(self_pc);
+    const uintptr_t r_raw = pool_code_address(sys_pc);
+    const uintptr_t c_raw = pool_code_address(caller_ret_pc);
+    const uintptr_t h_raw = pool_code_address(sig_pc);
     if ((s_raw >= vma.begin && s_raw < vma.end) || (r_raw >= vma.begin && r_raw < vma.end) ||
         (c_raw >= vma.begin && c_raw < vma.end) || (h_raw >= vma.begin && h_raw < vma.end)) {
       return true;
@@ -1368,17 +1751,18 @@ __attribute__((noinline)) bool current_stack_references_inverted_range(uintptr_t
   }
   bounds_detail::ParsedVma vma{};
   if (!bounds_detail::query_covering_vma(sp, &vma)) return true;
-  if (min_fp > sp && min_fp < vma.end) {
+  const uintptr_t vma_hi = raw_sys::clamp_stack_vma_end(vma.begin, vma.end, sp);
+  if (min_fp > sp && min_fp < vma_hi) {
     sp = min_fp & ~(sizeof(uintptr_t) - 1U);
   }
   constexpr size_t kMaxStackScanBytes = 2097152U;
-  const uintptr_t end = (vma.end - sp > kMaxStackScanBytes) ? (sp + kMaxStackScanBytes) : vma.end;
+  const uintptr_t end = (vma_hi - sp > kMaxStackScanBytes) ? (sp + kMaxStackScanBytes) : vma_hi;
   bool found = false;
   raw_sys::ScopedMteTagCheckOverride mte_tco;
   const bool ok = sig_guard::guarded_run([sp, end, inv_lo, inv_hi, &found]() noexcept {
     for (uintptr_t p = sp; p + sizeof(uintptr_t) <= end; p += sizeof(uintptr_t)) {
       const uintptr_t w = raw_sys::raw_load_untagged_uptr(p);
-      const uintptr_t code = strip_pac_insn_ptr(w) & ~uintptr_t{1};
+      const uintptr_t code = pool_code_address(w);
       if (code >= (~inv_lo) && code < (~inv_hi)) {
         found = true;
         return;
@@ -1971,7 +2355,7 @@ RawExecSlot SlotPoolCore::alloc_near_erased(const Config& cfg, uintptr_t min_add
               continue;
             }
             if (!page.dead_init_cave &&
-                !sig_guard::safe_verify_zero_range(candidate, static_cast<size_t>(cfg.slot_size))) {
+                !alloc_detail::verify_gap_padding(candidate, static_cast<size_t>(cfg.slot_size))) {
               mark_slot_poisoned(page, s);
               continue;
             }
@@ -2006,10 +2390,9 @@ RawExecSlot SlotPoolCore::alloc_near_erased(const Config& cfg, uintptr_t min_add
   }
 
   uint32_t map_mode = YUKIIHOOK_C_POOL_MAP_AUTO;
-  bool name_vmas = true;
   char vma_name[32]{};
-  alloc_detail::snapshot_pool_policy(&map_mode, &name_vmas, vma_name);
-  const char* anon_name = (name_vmas && vma_name[0] != '\0') ? vma_name : nullptr;
+  const char* anon_name = nullptr;
+  alloc_detail::snapshot_pool_policy(&map_mode, nullptr, vma_name, &anon_name);
 
   void* fresh_exec = nullptr;
   void* fresh_write = nullptr;
@@ -2110,10 +2493,9 @@ RawExecSlot SlotPoolCore::alloc_any_erased(const Config& cfg, int exec_prot,
   }
 
   uint32_t map_mode = YUKIIHOOK_C_POOL_MAP_AUTO;
-  bool name_vmas = true;
   char vma_name[32]{};
-  alloc_detail::snapshot_pool_policy(&map_mode, &name_vmas, vma_name);
-  const char* anon_name = (name_vmas && vma_name[0] != '\0') ? vma_name : nullptr;
+  const char* anon_name = nullptr;
+  alloc_detail::snapshot_pool_policy(&map_mode, nullptr, vma_name, &anon_name);
 
   void* fresh_exec = nullptr;
   void* fresh_write = nullptr;
@@ -2179,6 +2561,8 @@ bool SlotPoolCore::commit_slot_raw(const Config& cfg, const RawExecSlot& slot,
   alloc_detail::ScopedUserspacePatchLock patch_lock(need_outer_patch_lock);
   arena::LockGuard<arena::InternalMutex> lock(mutex_);
   PoolPage* pooled_page = slot.is_pooled() ? find_page_by_slot_locked(cfg, slot.get()) : nullptr;
+  pool_detail::UnpooledPage* unpooled_page =
+      !slot.is_pooled() ? find_unpooled_page_locked(slot.get()) : nullptr;
   if (pooled_page != nullptr) {
     if (pooled_page->unusable || pooled_page->invalidated) return false;
     if (pooled_page->write_base != nullptr &&
@@ -2198,7 +2582,8 @@ bool SlotPoolCore::commit_slot_raw(const Config& cfg, const RawExecSlot& slot,
                                                 static_cast<const uint8_t*>(slot.page_base()));
     auto* write_ptr = static_cast<uint8_t*>(write_base) + slot_off;
     alloc_detail::copy_executable_bytes(write_ptr, staging, size);
-    raw_sys::raw_flush_icache_range(reinterpret_cast<uintptr_t>(write_ptr), size);
+    const uintptr_t rw_addr = reinterpret_cast<uintptr_t>(write_ptr);
+    raw_sys::raw_flush_icache_range(rw_addr, rw_addr + size);
 #if defined(__arm__) && !defined(__ANDROID__)
     if (alloc_detail::raw_mprotect(slot.page_base(), slot.page_size(),
                                    slot.exec_prot() | PROT_WRITE)) {
@@ -2250,7 +2635,10 @@ bool SlotPoolCore::commit_slot_raw(const Config& cfg, const RawExecSlot& slot,
     return true;
   }
 
-  const bool shared_rx = pooled_page != nullptr ? pooled_page->is_rx : !slot.is_fresh_page();
+  const bool shared_rx =
+      pooled_page != nullptr
+          ? pooled_page->is_rx
+          : (unpooled_page != nullptr ? unpooled_page->is_rx : !slot.is_fresh_page());
   if (!slot.is_elf_gap() && !shared_rx) {
     alloc_detail::copy_executable_bytes(slot.get(), staging, size);
     const bool protected_rx = alloc_detail::raw_mprotect(slot.page_base(), psize, slot.exec_prot());
@@ -2266,6 +2654,9 @@ bool SlotPoolCore::commit_slot_raw(const Config& cfg, const RawExecSlot& slot,
       pooled_page->tx_owner_tid = 0;
       pooled_page->tx_dirty = false;
       if (!protected_rx) pooled_page->unusable = true;
+    } else if (unpooled_page != nullptr) {
+      unpooled_page->is_rx = protected_rx;
+      if (!protected_rx) unpooled_page->unusable = true;
     }
     if (!protected_rx) {
       return false;
@@ -2310,6 +2701,9 @@ bool SlotPoolCore::commit_slot_raw(const Config& cfg, const RawExecSlot& slot,
     if (pooled_page != nullptr) {
       pooled_page->is_rx = protected_rx;
       if (!protected_rx) pooled_page->unusable = true;
+    } else if (unpooled_page != nullptr) {
+      unpooled_page->is_rx = protected_rx;
+      if (!protected_rx) unpooled_page->unusable = true;
     }
     if (!wrote_ok || !protected_rx || synced != SyncResult::Confirmed) {
       if (indeterminate_out != nullptr) *indeterminate_out = true;
@@ -2331,6 +2725,7 @@ bool SlotPoolCore::commit_slot_raw(const Config& cfg, const RawExecSlot& slot,
         alloc_detail::try_backend_slot_write(saddr, pbase, psize, staging, size, &backend_indet);
     mutex_.lock();
     pooled_page = slot.is_pooled() ? find_page_by_slot_locked(cfg, slot.get()) : nullptr;
+    unpooled_page = !slot.is_pooled() ? find_unpooled_page_locked(slot.get()) : nullptr;
     if (pooled_page != nullptr && pooled_page->generation == pinned_gen &&
         pooled_page->active_backend_writes != 0U) {
       --pooled_page->active_backend_writes;
@@ -2407,6 +2802,9 @@ bool SlotPoolCore::commit_slot_raw(const Config& cfg, const RawExecSlot& slot,
   if (pooled_page != nullptr) {
     pooled_page->is_rx = protected_rx;
     if (!protected_rx || !wrote_ok) pooled_page->unusable = true;
+  } else if (unpooled_page != nullptr) {
+    unpooled_page->is_rx = protected_rx;
+    if (!protected_rx || !wrote_ok) unpooled_page->unusable = true;
   }
   if (!wrote_ok || !protected_rx || synced != SyncResult::Confirmed) {
     if (indeterminate_out != nullptr) *indeterminate_out = true;
@@ -2515,6 +2913,9 @@ void SlotPoolCore::retire_slot_expected(const Config& cfg, void* addr, bool pool
     PoolPage* page = find_page_by_slot_locked(cfg, addr);
     if (page == nullptr || (expected_gen != 0U && page->generation != expected_gen)) return;
     gen = page->generation;
+  } else if (pool_detail::UnpooledPage* upage = find_unpooled_page_locked(addr)) {
+    if (expected_gen != 0U && upage->generation != expected_gen) return;
+    gen = upage->generation;
   }
   const uint64_t ready_ns = alloc_detail::ready_ns_after(grace_ns);
   const RetiredSlot slot_entry{addr, pooled, ret_guard_lo_off, ret_guard_hi_off, ready_ns, gen};
@@ -2546,11 +2947,19 @@ void SlotPoolCore::release_slot_expected(const Config& cfg, void* addr, bool poo
   release_slot_locked(cfg, addr, pooled, expected_gen);
 }
 
+SlotReleaseResult SlotPoolCore::release_slot_expected_checked(const Config& cfg, void* addr,
+                                                              bool pooled, uint64_t expected_gen) {
+  if (addr == nullptr) return SlotReleaseResult::kNoLongerOwned;
+  ScopedPoolLocks lock(this);
+  return release_slot_locked(cfg, addr, pooled, expected_gen, true);
+}
+
 uint64_t SlotPoolCore::query_slot_generation(const Config& cfg, const void* addr) noexcept {
   if (addr == nullptr) return 0U;
   arena::LockGuard<arena::InternalMutex> lock(mutex_);
-  const PoolPage* page = find_page_by_slot_locked(cfg, addr);
-  return page != nullptr ? page->generation : 0U;
+  if (const PoolPage* page = find_page_by_slot_locked(cfg, addr)) return page->generation;
+  const pool_detail::UnpooledPage* upage = find_unpooled_page_locked(addr);
+  return upage != nullptr ? upage->generation : 0U;
 }
 
 void SlotPoolCore::notify_parent_forked(const Config& cfg) noexcept {
@@ -2648,6 +3057,8 @@ bool SlotPoolCore::atomic_patch_live_literal(const Config& cfg, void* slot_addr,
   } patch_lock_guard{};
   arena::LockGuard<arena::InternalMutex> lock(mutex_);
   PoolPage* page = find_page_by_slot_locked(cfg, slot_addr);
+  pool_detail::UnpooledPage* unpooled_page =
+      page == nullptr ? find_unpooled_page_locked(slot_addr) : nullptr;
   if (page != nullptr && page->write_base != nullptr &&
       page->memfd_epoch != alloc_detail::current_memfd_fork_epoch()) {
     page->fork_shared = true;
@@ -2686,7 +3097,9 @@ bool SlotPoolCore::atomic_patch_live_literal(const Config& cfg, void* slot_addr,
   const uintptr_t pstart = dst_addr & ~(ps - 1U);
   const uintptr_t pend = ((dst_addr + sizeof(uintptr_t) - 1U) & ~(ps - 1U)) + ps;
   const size_t plen = pend - pstart;
-  int restore_prot = page != nullptr ? page->exec_prot : (PROT_READ | PROT_EXEC);
+  int restore_prot = page != nullptr ? page->exec_prot
+                                     : (unpooled_page != nullptr ? unpooled_page->exec_prot
+                                                                 : (PROT_READ | PROT_EXEC));
 #if defined(__aarch64__)
   if (page == nullptr && page_preserve_prot_bti(dst_addr, false)) {
     restore_prot |= PROT_BTI;
@@ -2712,6 +3125,9 @@ bool SlotPoolCore::atomic_patch_live_literal(const Config& cfg, void* slot_addr,
     if (page != nullptr) {
       page->is_rx = restored;
       if (!restored) page->unusable = true;
+    } else if (unpooled_page != nullptr) {
+      unpooled_page->is_rx = restored;
+      if (!restored) unpooled_page->unusable = true;
     }
     return wrote && flushed && restored;
   }
@@ -2751,6 +3167,9 @@ bool SlotPoolCore::atomic_patch_live_literal(const Config& cfg, void* slot_addr,
   if (page != nullptr) {
     page->is_rx = restored;
     if (!restored || !wrote_ok) page->unusable = true;
+  } else if (unpooled_page != nullptr) {
+    unpooled_page->is_rx = restored;
+    if (!restored || !wrote_ok) unpooled_page->unusable = true;
   }
   return wrote_ok && restored && flushed;
 }
@@ -2858,6 +3277,9 @@ bool SlotPoolCore::idle(const Config& cfg) {
       if (live != 0ULL) return false;
     }
   }
+  for (size_t i = 0U; i != kMaxUnpooledPages; ++i) {
+    if (unpooled_pages_[i].base != nullptr) return false;
+  }
   return true;
 }
 
@@ -2872,6 +3294,9 @@ bool SlotPoolCore::strictly_empty(const Config& cfg) noexcept {
   for (size_t p = 0U; p != cfg.head_page_cap; ++p) {
     if (hpages[p].base != nullptr) return false;
   }
+  for (size_t i = 0U; i != kMaxUnpooledPages; ++i) {
+    if (unpooled_pages_[i].base != nullptr) return false;
+  }
   return true;
 }
 
@@ -2882,6 +3307,9 @@ size_t SlotPoolCore::active_page_count(const Config& cfg) {
     for (size_t p = 0U; p != seg.count; ++p) {
       if (seg.pages[p].base != nullptr) ++count;
     }
+  }
+  for (size_t i = 0U; i != kMaxUnpooledPages; ++i) {
+    if (unpooled_pages_[i].base != nullptr) ++count;
   }
   return count;
 }
@@ -2915,6 +3343,15 @@ bool SlotPoolCore::contains_address(const Config& cfg, uintptr_t addr, size_t le
           return true;
         }
       }
+    }
+  }
+  for (size_t i = 0U; i != kMaxUnpooledPages; ++i) {
+    const pool_detail::UnpooledPage& upage = unpooled_pages_[i];
+    if (upage.base == nullptr) continue;
+    const uintptr_t pbase = reinterpret_cast<uintptr_t>(upage.base);
+    if (pbase != 0U && pbase <= UINTPTR_MAX - upage.page_size && addr < pbase + upage.page_size &&
+        end > pbase) {
+      return true;
     }
   }
   return false;
@@ -2965,6 +3402,18 @@ void SlotPoolCore::enumerate_mappings_locked(const Config& cfg, uint32_t rx_kind
         emit(rw, ctx);
       }
     }
+  }
+  for (size_t i = 0U; i != kMaxUnpooledPages; ++i) {
+    const pool_detail::UnpooledPage& upage = unpooled_pages_[i];
+    if (upage.base == nullptr) continue;
+    yukiihook_c_owned_mapping rx{};
+    rx.struct_size = sizeof(rx);
+    rx.kind = rx_kind;
+    rx.prot = static_cast<uint32_t>(upage.is_rx ? upage.exec_prot : (PROT_READ | PROT_WRITE));
+    rx.generation = upage.generation;
+    rx.base = reinterpret_cast<uintptr_t>(upage.base);
+    rx.size = upage.page_size;
+    emit(rx, ctx);
   }
 }
 
@@ -3105,6 +3554,36 @@ PoolPage* SlotPoolCore::find_page_by_slot_locked(const Config& cfg,
   return nullptr;
 }
 
+pool_detail::UnpooledPage* SlotPoolCore::find_unpooled_page_locked(const void* slot_addr) noexcept {
+  const uintptr_t raw = reinterpret_cast<uintptr_t>(slot_addr);
+  for (size_t i = 0U; i != kMaxUnpooledPages; ++i) {
+    pool_detail::UnpooledPage& upage = unpooled_pages_[i];
+    if (upage.base == nullptr) continue;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(upage.base);
+    if (raw >= base && raw < base + upage.page_size) return &upage;
+  }
+  return nullptr;
+}
+
+const pool_detail::UnpooledPage* SlotPoolCore::find_unpooled_page_locked(
+    const void* slot_addr) const noexcept {
+  const uintptr_t raw = reinterpret_cast<uintptr_t>(slot_addr);
+  for (size_t i = 0U; i != kMaxUnpooledPages; ++i) {
+    const pool_detail::UnpooledPage& upage = unpooled_pages_[i];
+    if (upage.base == nullptr) continue;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(upage.base);
+    if (raw >= base && raw < base + upage.page_size) return &upage;
+  }
+  return nullptr;
+}
+
+pool_detail::UnpooledPage* SlotPoolCore::allocate_unpooled_page_locked() noexcept {
+  for (size_t i = 0U; i != kMaxUnpooledPages; ++i) {
+    if (unpooled_pages_[i].base == nullptr) return &unpooled_pages_[i];
+  }
+  return nullptr;
+}
+
 void SlotPoolCore::prune_empty_segments_locked() noexcept {
   DynPageSegment* prev = nullptr;
   DynPageSegment* cur = next_segment_;
@@ -3165,23 +3644,53 @@ PoolPage* SlotPoolCore::allocate_page_entry_locked(const Config& cfg) noexcept {
   return &extra->pages()[0];
 }
 
-void SlotPoolCore::release_slot_locked(const Config& cfg, void* addr, bool pooled,
-                                       uint64_t expected_gen) {
-  if (addr == nullptr) return;
+SlotReleaseResult SlotPoolCore::release_slot_locked(const Config& cfg, void* addr, bool pooled,
+                                                    uint64_t expected_gen, bool checked) {
+  if (addr == nullptr) return SlotReleaseResult::kNoLongerOwned;
+  const pid_t release_pid = checked ? raw_sys::sys_getpid() : 0;
+  if (checked && pooled && expected_gen == 0U) return SlotReleaseResult::kRetained;
   const size_t page_size = raw_sys::page_size();
   if (!pooled) {
+    pool_detail::UnpooledPage* upage = find_unpooled_page_locked(addr);
+    if (upage != nullptr) {
+      if (checked && expected_gen == 0U) return SlotReleaseResult::kRetained;
+      if (expected_gen != 0U && upage->generation != expected_gen) {
+        return SlotReleaseResult::kNoLongerOwned;
+      }
+      if (checked &&
+          reinterpret_cast<uintptr_t>(addr) != reinterpret_cast<uintptr_t>(upage->base)) {
+        return SlotReleaseResult::kRetained;
+      }
+      const bool unmapped = raw_sys::sys_munmap(upage->base, upage->page_size);
+      if (checked && !unmapped) return SlotReleaseResult::kRetained;
+#if defined(__aarch64__)
+      anon_bti_registry::remove(reinterpret_cast<uintptr_t>(upage->base));
+#endif
+      *upage = {};
+      return unmapped ? SlotReleaseResult::kConsumed : SlotReleaseResult::kRetained;
+    }
+    if (expected_gen != 0U) return SlotReleaseResult::kNoLongerOwned;
+    if (checked && (page_size == 0U || (reinterpret_cast<uintptr_t>(addr) % page_size) != 0U)) {
+      return SlotReleaseResult::kRetained;
+    }
 #if defined(__aarch64__)
     anon_bti_registry::remove(reinterpret_cast<uintptr_t>(addr));
 #endif
-    (void)raw_sys::sys_munmap(addr, page_size);
-    return;
+    const bool unmapped = raw_sys::sys_munmap(addr, page_size);
+    return unmapped ? SlotReleaseResult::kConsumed : SlotReleaseResult::kRetained;
   }
   PoolPage* page = find_page_by_slot_locked(cfg, addr);
-  if (page == nullptr || (expected_gen != 0U && page->generation != expected_gen)) return;
+  if (page == nullptr || (expected_gen != 0U && page->generation != expected_gen))
+    return SlotReleaseResult::kNoLongerOwned;
   const uint64_t pinned_gen = page->generation;
   const uintptr_t raw = reinterpret_cast<uintptr_t>(addr);
   const uintptr_t base = reinterpret_cast<uintptr_t>(page->base);
   size_t slot = static_cast<size_t>(raw - base) / static_cast<size_t>(cfg.slot_size);
+  if (checked) {
+    if ((raw - base) % static_cast<size_t>(cfg.slot_size) != 0U || slot >= page->slot_count)
+      return SlotReleaseResult::kRetained;
+    if (!slot_used(*page, slot)) return SlotReleaseResult::kNoLongerOwned;
+  }
   if (page->elf_gap) {
     if (page->invalidated) {
       if (page->active_backend_writes == 0U) {
@@ -3189,8 +3698,9 @@ void SlotPoolCore::release_slot_locked(const Config& cfg, void* addr, bool poole
             base, base + (page->slot_count * static_cast<size_t>(cfg.slot_size)));
         *page = PoolPage{};
         prune_empty_segments_locked();
+        return SlotReleaseResult::kNoLongerOwned;
       }
-      return;
+      return SlotReleaseResult::kRetained;
     }
     uint64_t pre_tok = 0U;
     bool have_pre_tok = false;
@@ -3203,17 +3713,20 @@ void SlotPoolCore::release_slot_locked(const Config& cfg, void* addr, bool poole
         have_pre_tok = true;
       }
       mutex_.lock();
+      if (checked && raw_sys::sys_getpid() != release_pid) return SlotReleaseResult::kRetained;
       page = find_page_by_slot_locked(cfg, addr);
-      if (page == nullptr || page->generation != pinned_gen || !page->elf_gap) return;
+      if (page == nullptr || page->generation != pinned_gen || !page->elf_gap)
+        return SlotReleaseResult::kNoLongerOwned;
       slot = static_cast<size_t>(raw - reinterpret_cast<uintptr_t>(page->base)) /
              static_cast<size_t>(cfg.slot_size);
     }
     if (!verify_borrowed_page_vma(*page, false, pre_tok, have_pre_tok)) {
+      if (checked) return SlotReleaseResult::kRetained;
       alloc_detail::borrowed_region_registry().release_in_range(
           base, base + (page->slot_count * static_cast<size_t>(cfg.slot_size)));
       *page = PoolPage{};
       prune_empty_segments_locked();
-      return;
+      return SlotReleaseResult::kNoLongerOwned;
     }
     refresh_borrowed_gap_prot_locked(*page);
     uint8_t fill_buf[kMaxSlotSize]{};
@@ -3226,15 +3739,19 @@ void SlotPoolCore::release_slot_locked(const Config& cfg, void* addr, bool poole
 #endif
     }
     bool scrubbed = false;
+    bool scrub_confirmed = false;
     if (alloc_detail::raw_mprotect(page->page_base, page->page_size,
                                    page->exec_prot | PROT_WRITE)) {
       (void)sig_guard::guarded_run([&]() noexcept {
         alloc_detail::copy_executable_bytes(addr, fill_buf, static_cast<size_t>(cfg.slot_size));
         scrubbed = true;
       });
-      (void)synchronize_instruction_view(raw, static_cast<size_t>(cfg.slot_size),
-                                         SyncOperation::Prepare);
-      if (!alloc_detail::raw_mprotect(page->page_base, page->page_size, page->exec_prot)) {
+      const SyncResult scrub_sync = synchronize_instruction_view(
+          raw, static_cast<size_t>(cfg.slot_size), SyncOperation::Prepare);
+      const bool restored_prot =
+          alloc_detail::raw_mprotect(page->page_base, page->page_size, page->exec_prot);
+      scrub_confirmed = scrubbed && scrub_sync == SyncResult::Confirmed && restored_prot;
+      if (!restored_prot) {
         page->is_rx = false;
         page->unusable = true;
       }
@@ -3248,8 +3765,10 @@ void SlotPoolCore::release_slot_locked(const Config& cfg, void* addr, bool poole
       const bool backend_scrubbed = alloc_detail::try_backend_slot_write(
           raw, pbase, psize, fill_buf, static_cast<size_t>(cfg.slot_size), &scrub_indet);
       mutex_.lock();
+      if (checked && raw_sys::sys_getpid() != release_pid) return SlotReleaseResult::kRetained;
       page = find_page_by_slot_locked(cfg, addr);
-      if (page == nullptr || page->generation != pinned_gen || !page->elf_gap) return;
+      if (page == nullptr || page->generation != pinned_gen || !page->elf_gap)
+        return SlotReleaseResult::kNoLongerOwned;
       if (page->active_backend_writes != 0U) --page->active_backend_writes;
       if (page->invalidated) {
         if (page->active_backend_writes == 0U) {
@@ -3259,13 +3778,15 @@ void SlotPoolCore::release_slot_locked(const Config& cfg, void* addr, bool poole
                   (page->slot_count * static_cast<size_t>(cfg.slot_size)));
           *page = PoolPage{};
           prune_empty_segments_locked();
+          return SlotReleaseResult::kNoLongerOwned;
         }
-        return;
+        return SlotReleaseResult::kRetained;
       }
       slot = static_cast<size_t>(raw - reinterpret_cast<uintptr_t>(page->base)) /
              static_cast<size_t>(cfg.slot_size);
       if (backend_scrubbed) {
         scrubbed = true;
+        scrub_confirmed = true;
       } else if (scrub_indet) {
         page->unusable = true;
       } else {
@@ -3289,9 +3810,10 @@ void SlotPoolCore::release_slot_locked(const Config& cfg, void* addr, bool poole
                 });
                 scrubbed = wrote_ok;
                 const bool prot_ok = alloc_detail::raw_mprotect(page->page_base, psize, orig_prot);
+                bool raw_synced = false;
                 if (prot_ok && wrote_ok) {
-                  (void)raw_sys::raw_flush_icache_range(raw,
-                                                        raw + static_cast<size_t>(cfg.slot_size));
+                  raw_synced = raw_sys::raw_flush_icache_range(
+                      raw, raw + static_cast<size_t>(cfg.slot_size));
                 } else {
                   page->is_rx = prot_ok;
                   page->unusable = true;
@@ -3299,8 +3821,9 @@ void SlotPoolCore::release_slot_locked(const Config& cfg, void* addr, bool poole
                 sig_mask.restore();
                 qguard.release();
                 if (prot_ok && wrote_ok) {
-                  (void)synchronize_instruction_view(raw, static_cast<size_t>(cfg.slot_size),
-                                                     SyncOperation::Prepare);
+                  const SyncResult scrub_sync = synchronize_instruction_view(
+                      raw, static_cast<size_t>(cfg.slot_size), SyncOperation::Prepare);
+                  scrub_confirmed = raw_synced && scrub_sync == SyncResult::Confirmed;
                 }
               } else {
                 sig_mask.restore();
@@ -3314,15 +3837,38 @@ void SlotPoolCore::release_slot_locked(const Config& cfg, void* addr, bool poole
 #endif
       }
     }
-    if (!scrubbed) {
-      return;
+    if (!scrubbed || (checked && !scrub_confirmed)) {
+      return SlotReleaseResult::kRetained;
     }
     alloc_detail::borrowed_region_registry().release_claim(
         raw, raw + static_cast<size_t>(cfg.slot_size));
   }
+  const bool consumed = slot < page->slot_count && slot_used(*page, slot);
   const bool was_bypassed = slot < page->slot_count && (page->bypassed_words[slot >> 6U] &
                                                         (uint64_t{1} << (slot & 63U))) != 0ULL;
   if (slot < page->slot_count) mark_slot(*page, slot, false);
+  if (checked && !page->elf_gap && page_empty(*page)) {
+    const auto retain_mapping = [&]() noexcept {
+      mark_slot(*page, slot, true);
+      if (was_bypassed) page->bypassed_words[slot >> 6U] |= uint64_t{1} << (slot & 63U);
+      page->unusable = true;
+      return SlotReleaseResult::kRetained;
+    };
+    // Preserve the executable identity until every alias has been consumed.
+    // A successful write-alias unmap is recorded immediately, so retry/fork
+    // sanitization cannot replay it against a subsequently reused address.
+    if (page->write_base != nullptr) {
+      if (!raw_sys::sys_munmap(page->write_base, page->page_size)) return retain_mapping();
+      page->write_base = nullptr;
+    }
+    if (!raw_sys::sys_munmap(page->page_base, page->page_size)) return retain_mapping();
+#if defined(__aarch64__)
+    anon_bti_registry::remove(reinterpret_cast<uintptr_t>(page->page_base));
+#endif
+    *page = PoolPage{};
+    prune_empty_segments_locked();
+    return SlotReleaseResult::kConsumed;
+  }
   if (page_empty(*page) && !(page->elf_gap && page->unusable)) {
     if (!page->elf_gap) {
 #if defined(__aarch64__)
@@ -3336,12 +3882,13 @@ void SlotPoolCore::release_slot_locked(const Config& cfg, void* addr, bool poole
   } else if (was_bypassed && next_segment_ != nullptr) {
     prune_empty_segments_locked();
   }
+  return consumed ? SlotReleaseResult::kConsumed : SlotReleaseResult::kNoLongerOwned;
 }
 
 void SlotPoolCore::enqueue_retired_locked(const Config& cfg,
                                           const RetiredSlot& slot_entry) noexcept {
   if (retired_count_ < cfg.inline_retired_cap) {
-    inline_retired(cfg)[retired_count_++] = slot_entry;
+    cfg.inline_retired(*this)[retired_count_++] = slot_entry;
     return;
   }
   RetiredChunk* chunk = overflow_tail_;
@@ -3367,7 +3914,7 @@ __attribute__((noinline)) bool SlotPoolCore::verify_peer_ret_guards_locked(
   for (size_t i = 0U; i != batch_count && ret_range_count < kBatchCap; ++i) {
     const RetiredSlot& item = batch[i];
     if (item.addr == nullptr) continue;
-    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(item.addr) & ~uintptr_t{1};
+    const uintptr_t base_addr = pool_code_address(reinterpret_cast<uintptr_t>(item.addr));
     if (base_addr == 0U || base_addr > UINTPTR_MAX - static_cast<size_t>(cfg.slot_size)) continue;
     uintptr_t ret_lo = 0U;
     uintptr_t ret_hi = 0U;
@@ -3391,7 +3938,8 @@ __attribute__((noinline)) bool SlotPoolCore::verify_peer_ret_guards_locked(
     if (draining_in_progress_ != 0U) --draining_in_progress_;
   }
   volatile uint8_t* p = reinterpret_cast<volatile uint8_t*>(ret_ranges);
-  for (size_t i = 0U; i != sizeof(ret_ranges); ++i) p[i] = 0U;
+  const size_t bytes = sizeof(ret_ranges);
+  for (size_t i = 0U; i != bytes; ++i) p[i] = 0U;
   return peer_clear;
 }
 
@@ -3404,8 +3952,25 @@ void SlotPoolCore::drain_retired_locked(const Config& cfg, bool force) {
     }
   }
   if (retired_count_ == 0U && overflow_head_ == nullptr) return;
+  RetiredSlot* const retired = cfg.inline_retired(*this);
   const uint64_t now = force ? UINT64_MAX : alloc_detail::monotonic_ns();
   const uintptr_t caller_fp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+  const auto still_owned = [&](const RetiredSlot& item) noexcept {
+    if (item.addr == nullptr) return false;
+    // Generation-zero unpooled entries may describe legacy external pages.
+    // Only a tagged receipt proves that an absent/replaced allocation is stale.
+    if (item.generation == 0U) return true;
+    if (!item.pooled) {
+      const auto* page = find_unpooled_page_locked(item.addr);
+      return page != nullptr && page->generation == item.generation;
+    }
+    const auto* page = find_page_by_slot_locked(cfg, item.addr);
+    if (page == nullptr || page->generation != item.generation) return false;
+    const uintptr_t offset =
+        reinterpret_cast<uintptr_t>(item.addr) - reinterpret_cast<uintptr_t>(page->base);
+    const size_t slot = static_cast<size_t>(offset / cfg.slot_size);
+    return offset % cfg.slot_size == 0U && slot < page->slot_count && slot_used(*page, slot);
+  };
   for (;;) {
     constexpr size_t kBatchCap = 64U;
     RetiredSlot batch[kBatchCap]{};
@@ -3420,7 +3985,7 @@ void SlotPoolCore::drain_retired_locked(const Config& cfg, bool force) {
           item.ret_guard_hi_off > slot_sz) {
         return false;
       }
-      const uintptr_t inv_base = ~(reinterpret_cast<uintptr_t>(item.addr) & ~uintptr_t{1});
+      const uintptr_t inv_base = ~pool_code_address(reinterpret_cast<uintptr_t>(item.addr));
       if ((~inv_base) > UINTPTR_MAX - slot_sz) return true;
       return alloc_detail::any_stack_references_inverted_range(
           inv_base - item.ret_guard_lo_off, inv_base - item.ret_guard_hi_off, caller_fp);
@@ -3428,13 +3993,14 @@ void SlotPoolCore::drain_retired_locked(const Config& cfg, bool force) {
 
     size_t write_idx = 0U;
     for (size_t i = 0U; i != retired_count_; ++i) {
-      const RetiredSlot item = inline_retired(cfg)[i];
+      const RetiredSlot item = retired[i];
+      if (!still_owned(item)) continue;
       if (batch_count < kBatchCap &&
           (force || (item.ready_ns != UINT64_MAX && now >= item.ready_ns)) &&
           !slot_on_current_stack(item)) {
         batch[batch_count++] = item;
       } else {
-        inline_retired(cfg)[write_idx++] = item;
+        retired[write_idx++] = item;
       }
     }
     retired_count_ = write_idx;
@@ -3446,12 +4012,13 @@ void SlotPoolCore::drain_retired_locked(const Config& cfg, bool force) {
       size_t c_write = 0U;
       for (size_t i = 0U; i != cur->count; ++i) {
         const RetiredSlot item = cur->items[i];
+        if (!still_owned(item)) continue;
         if (batch_count < kBatchCap &&
             (force || (item.ready_ns != UINT64_MAX && now >= item.ready_ns)) &&
             !slot_on_current_stack(item)) {
           batch[batch_count++] = item;
         } else if (retired_count_ < cfg.inline_retired_cap) {
-          inline_retired(cfg)[retired_count_++] = item;
+          retired[retired_count_++] = item;
         } else {
           cur->items[c_write++] = item;
         }
@@ -3544,6 +4111,11 @@ RawExecSlot SlotPoolCore::register_fresh_page(const Config& cfg, void* fresh_exe
     }
   }
   if (fresh_write != nullptr) {
+    if (!alloc_detail::can_protect_anon_exec(page_size, exec_prot)) {
+      (void)raw_sys::sys_munmap(fresh_write, page_size);
+      (void)raw_sys::sys_munmap(fresh_exec, page_size);
+      return {};
+    }
     (void)raw_sys::sys_munmap(fresh_write, page_size);
     fresh_write = nullptr;
     void* priv_exec = raw_sys::sys_mmap(fresh_exec, page_size, PROT_READ | PROT_WRITE,
@@ -3552,6 +4124,28 @@ RawExecSlot SlotPoolCore::register_fresh_page(const Config& cfg, void* fresh_exe
       (void)raw_sys::sys_munmap(fresh_exec, page_size);
       return {};
     }
+    uint32_t raw_mode = YUKIIHOOK_C_POOL_MAP_AUTO;
+    char vma_name[32]{};
+    const char* anon_name = nullptr;
+    alloc_detail::snapshot_pool_policy(&raw_mode, nullptr, vma_name, &anon_name);
+    if (anon_name != nullptr) raw_sys::sys_set_vma_anon_name(fresh_exec, page_size, anon_name);
+  }
+  uint64_t unpooled_gen = 0U;
+  {
+    ScopedPoolLocks lock(this);
+    pool_detail::UnpooledPage* upage = allocate_unpooled_page_locked();
+    if (upage == nullptr) {
+      (void)raw_sys::sys_munmap(fresh_exec, page_size);
+      return {};
+    }
+    needs_patch_lock_.store(true, std::memory_order_release);
+    unpooled_gen = alloc_generation_locked();
+    upage->base = fresh_exec;
+    upage->page_size = page_size;
+    upage->generation = unpooled_gen;
+    upage->exec_prot = exec_prot;
+    upage->is_rx = false;
+    upage->unusable = false;
   }
 #if defined(__aarch64__)
   if ((exec_prot & PROT_BTI) != 0) {
@@ -3559,7 +4153,7 @@ RawExecSlot SlotPoolCore::register_fresh_page(const Config& cfg, void* fresh_exe
   }
 #endif
   return RawExecSlot(this, &cfg, fresh_exec, fresh_exec, nullptr, page_size, exec_prot, false, true,
-                     false);
+                     false, unpooled_gen);
 }
 
 RawExecSlot SlotPoolCore::try_borrow_elf_gap(const Config& cfg, uintptr_t min_addr,
@@ -3639,7 +4233,7 @@ RawExecSlot SlotPoolCore::try_borrow_elf_gap(const Config& cfg, uintptr_t min_ad
     if (alloc_detail::borrowed_region_registry().overlaps(
             cand, cand + static_cast<size_t>(cfg.slot_size)))
       continue;
-    if (!sig_guard::safe_verify_zero_range(cand, static_cast<size_t>(cfg.slot_size))) {
+    if (!alloc_detail::verify_gap_padding(cand, static_cast<size_t>(cfg.slot_size))) {
       mark_slot_poisoned(*page, s);
       continue;
     }
@@ -3836,6 +4430,7 @@ int32_t set_pool_policy_internal(const yukiihook_c_pool_policy* policy) noexcept
     st.mapping_mode = YUKIIHOOK_C_POOL_MAP_AUTO;
 #if YUKIIHOOK_ENABLE_VMA_NAMING
     st.name_vmas = 1U;
+    memset(st.vma_name, 0, sizeof(st.vma_name));
     memcpy(st.vma_name, "yukiihook", 10U);
     arena::configure_arena_vma_naming(true, "yukiihook_arena");
 #else
@@ -3861,7 +4456,13 @@ int32_t set_pool_policy_internal(const yukiihook_c_pool_policy* policy) noexcept
     arena::LockGuard<arena::InternalMutex> lock(st.mutex);
     st.mapping_mode = policy->mapping_mode;
     st.name_vmas = policy->name_vmas;
-    memcpy(st.vma_name, policy->vma_name, sizeof(st.vma_name));
+    memset(st.vma_name, 0, sizeof(st.vma_name));
+    size_t len = 0U;
+    while (len + 1U < sizeof(st.vma_name) && policy->vma_name[len] != '\0') {
+      st.vma_name[len] = policy->vma_name[len];
+      ++len;
+    }
+    st.vma_name[len] = '\0';
   }
   arena::configure_arena_vma_naming(policy->name_vmas != 0U, policy->vma_name);
   return YUKIIHOOK_C_SUCCESS;

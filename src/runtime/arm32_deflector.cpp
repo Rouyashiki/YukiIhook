@@ -74,16 +74,16 @@ struct CaveSegment {
 };
 
 struct PendingCaveRelease {
-  void* addr = nullptr;
   uint64_t gen = 0U;
+  void* addr = nullptr;
   bool pooled = false;
   bool is_mini = false;
   bool immediate = false;
 };
 
 struct PendingCaveBypassSync {
-  void* addr = nullptr;
   uint64_t gen = 0U;
+  void* addr = nullptr;
   bool pooled = false;
   bool is_mini = false;
   bool bypassed = false;
@@ -265,7 +265,7 @@ void prune_empty_cave_segments_locked(DeflectorRegistry& reg) noexcept {
           if (defer_until > c.min_free_ns) c.min_free_ns = defer_until;
         }
         if (out_byp_sync != nullptr && c.addr != 0U && c.bypassed_refs == c.ref_count) {
-          *out_byp_sync = {reinterpret_cast<void*>(c.addr), c.pool_gen, c.pooled, c.is_mini, true};
+          *out_byp_sync = {c.pool_gen, reinterpret_cast<void*>(c.addr), c.pooled, c.is_mini, true};
           if (have_byp_sync_out != nullptr) *have_byp_sync_out = true;
         }
         return false;
@@ -1023,7 +1023,7 @@ void release_cave_ref(uint32_t cave_id, bool immediate) noexcept {
         for (size_t i = 0U; i != detail::CaveSegment::kCap; ++i) {
           const detail::DeflectorCave& c = seg->caves[i];
           if (c.id == cave_id && c.addr != 0U) {
-            byp_sync = {reinterpret_cast<void*>(c.addr), c.pool_gen, c.pooled, c.is_mini,
+            byp_sync = {c.pool_gen, reinterpret_cast<void*>(c.addr), c.pooled, c.is_mini,
                         (c.ref_count != 0U && c.bypassed_refs == c.ref_count)};
             have_byp_sync = true;
             break;
@@ -1180,7 +1180,7 @@ AcquiredCave acquire_or_alloc_cave(uintptr_t target_address, uintptr_t dispatch_
           cand_mini = c.is_mini;
           need_verify = c.is_borrowed;
           if (was_all_byp && c.addr != 0U) {
-            unbyp = {reinterpret_cast<void*>(c.addr), c.pool_gen, c.pooled, c.is_mini, false};
+            unbyp = {c.pool_gen, reinterpret_cast<void*>(c.addr), c.pooled, c.is_mini, false};
             have_unbyp = true;
           }
           break;
@@ -1313,7 +1313,7 @@ AcquiredCave acquire_or_alloc_cave(uintptr_t target_address, uintptr_t dispatch_
           ++c.ref_count;
           raced_reuse = {c.id, c.addr, false};
           if (was_all_byp && c.addr != 0U) {
-            raced_unbyp = {reinterpret_cast<void*>(c.addr), c.pool_gen, c.pooled, c.is_mini, false};
+            raced_unbyp = {c.pool_gen, reinterpret_cast<void*>(c.addr), c.pooled, c.is_mini, false};
             have_raced_unbyp = true;
           }
           break;
